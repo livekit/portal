@@ -220,6 +220,7 @@ for the method, full results, and delivery gaps observed on the cross-region rou
 
 Apache-2.0. See [LICENSE](LICENSE) for details.
 
+<!--BEGIN_REPO_NAV-->
 <br/><table>
 
 <thead><tr><th colspan="2">LiveKit Ecosystem</th></tr></thead>
@@ -234,3 +235,4 @@ Apache-2.0. See [LICENSE](LICENSE) for details.
 <tr><td>Community</td><td><a href="https://community.livekit.io">Developer Community</a> · <a href="https://livekit.io/join-slack">Slack</a> · <a href="https://x.com/livekit">X</a> · <a href="https://www.youtube.com/@livekit_io">YouTube</a></td></tr>
 </tbody>
 </table>
+<!--END_REPO_NAV-->

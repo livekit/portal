@@ -22,7 +22,7 @@ use livekit_portal_core::types::{
     Action, Observation, Options, Role, State, Values, VideoFrameData,
 };
 use livekit_portal_core::{
-    PortalCore, RemoteCore, RemoteInit, RobotInfo, RobotSchema, SendAction, View,
+    ParticipantSchema, PortalCore, RemoteCore, RemoteInit, RobotInfo, RobotSchema, SendAction, View,
 };
 
 use crate::peer::{Peer, Shared};
@@ -78,6 +78,17 @@ fn on_robot_changed(
     });
 }
 
+/// The schemas an operator or observer is built with. Both are yaml text.
+#[derive(Debug, Clone, Default)]
+pub struct Schemas {
+    /// The schema describing this peer: `meta` and `rpcs`. Stored in the room
+    /// at connect, for every other peer to read.
+    pub schema: Option<String>,
+    /// The robot this peer expects. A robot whose schema differs on the wire
+    /// is rejected, with the differences listed.
+    pub robot_schema: Option<String>,
+}
+
 /// What operators and observers share.
 pub struct Remote {
     peer: Peer,
@@ -92,9 +103,20 @@ impl Deref for Remote {
 }
 
 impl Remote {
-    fn new(role: Role, expected_yaml: Option<String>, options: Options) -> PortalResult<Self> {
-        let core = RemoteCore::new(RemoteInit { role, expected_yaml, options })?;
+    fn new(role: Role, schemas: Schemas, options: Options) -> PortalResult<Self> {
+        let Schemas { schema: own_yaml, robot_schema: expected_yaml } = schemas;
+        let core = RemoteCore::new(RemoteInit { role, expected_yaml, own_yaml, options })?;
         Ok(Self { peer: Peer::new(PortalCore::Remote(core)) })
+    }
+
+    /// This peer's own schema, `None` if it was built without one.
+    pub fn get_schema(&self) -> Option<Arc<ParticipantSchema>> {
+        self.shared.with_core(|core, _| core.get_own_schema()).map(|(_, schema)| schema)
+    }
+
+    /// This peer's own schema as it was written.
+    pub fn get_raw_schema(&self) -> Option<Arc<str>> {
+        self.shared.with_core(|core, _| core.get_own_schema()).map(|(yaml, _)| yaml)
     }
 
     fn participant(&self, info: Arc<RobotInfo>) -> RobotParticipant {
@@ -102,7 +124,7 @@ impl Remote {
     }
 
     /// `None` until the robot is in the room and its schema has arrived.
-    pub fn robot(&self) -> Option<RobotParticipant> {
+    pub fn get_robot_participant(&self) -> Option<RobotParticipant> {
         match &*self.shared.sinks.robot.borrow() {
             RobotState::Ready(info) => Some(self.participant(info.clone())),
             _ => None,
@@ -119,31 +141,35 @@ impl Remote {
     }
 
     /// Waits for the robot, its schema, and the first sync with its clock.
-    /// `RobotRejected` if the schema cannot be used, `NoRobot` on timeout.
-    /// A robot on another protocol version counts as absent.
+    /// `RobotRejected` if the schema cannot be used. On timeout, `NoRobot`
+    /// if no robot showed up and `TimeSyncTimeout` if one did but its clock
+    /// never answered. A robot on another protocol version counts as absent.
     pub async fn find_robot_participant(
         &self,
         timeout: Duration,
     ) -> PortalResult<RobotParticipant> {
+        let deadline = tokio::time::Instant::now() + timeout;
         let mut robot = self.shared.sinks.robot.subscribe();
-        let found = async {
-            let state = robot.wait_for(|state| !matches!(state, RobotState::Unknown)).await;
-            let state = state.map_err(|_| PortalError::NotConnected)?.clone();
-            let info = match state {
-                RobotState::Ready(info) => info,
-                RobotState::Rejected(reason) => return Err(PortalError::RobotRejected(reason)),
-                RobotState::Unknown => return Err(PortalError::NoRobot),
-            };
-            self.wait_time_synced(timeout).await?;
-            Ok(self.participant(info))
+        let known = robot.wait_for(|state| !matches!(state, RobotState::Unknown));
+        let Ok(state) = tokio::time::timeout_at(deadline, known).await else {
+            return Err(PortalError::NoRobot);
         };
-        tokio::time::timeout(timeout, found).await.unwrap_or(Err(PortalError::NoRobot))
+        let info = match state.map_err(|_| PortalError::NotConnected)?.clone() {
+            RobotState::Ready(info) => info,
+            RobotState::Rejected(reason) => return Err(PortalError::RobotRejected(reason)),
+            RobotState::Unknown => return Err(PortalError::NoRobot),
+        };
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        self.wait_time_synced(left).await.map_err(|_| {
+            PortalError::TimeSyncTimeout(u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX))
+        })?;
+        Ok(self.participant(info))
     }
 
     /// The robot's views, with this peer's own added or replacing them.
-    pub fn views(&self) -> Vec<View> {
+    pub fn get_views(&self) -> Vec<View> {
         self.shared
-            .with_core(|core, _| core.remote().map(|remote| remote.views()))
+            .with_core(|core, _| core.remote().map(|remote| remote.get_views()))
             .unwrap_or_default()
     }
 
@@ -162,7 +188,7 @@ impl Remote {
     pub fn get_observation(&self, view: Option<&str>) -> Option<Observation> {
         match view {
             Some(view) => self.shared.sinks.observation_by_view.get(view),
-            None => self.shared.sinks.observation_by_view.get(&self.views().first()?.name),
+            None => self.shared.sinks.observation_by_view.get(&self.get_views().first()?.name),
         }
     }
 
@@ -265,15 +291,13 @@ impl Deref for Operator {
 }
 
 impl Operator {
-    /// Takes whatever schema the robot stored.
+    /// Describes nothing about itself and takes whatever schema the robot stored.
     pub fn new(options: Options) -> PortalResult<Self> {
-        Ok(Self { remote: Remote::new(Role::Operator, None, options)? })
+        Self::with_schemas(Schemas::default(), options)
     }
 
-    /// A robot whose schema differs on the wire is rejected, with the
-    /// differences listed.
-    pub fn with_schema(yaml: impl Into<String>, options: Options) -> PortalResult<Self> {
-        Ok(Self { remote: Remote::new(Role::Operator, Some(yaml.into()), options)? })
+    pub fn with_schemas(schemas: Schemas, options: Options) -> PortalResult<Self> {
+        Ok(Self { remote: Remote::new(Role::Operator, schemas, options)? })
     }
 
     /// `values` may span several groups; each group whose fields are all
@@ -317,10 +341,10 @@ impl Deref for Observer {
 
 impl Observer {
     pub fn new(options: Options) -> PortalResult<Self> {
-        Ok(Self { remote: Remote::new(Role::Observer, None, options)? })
+        Self::with_schemas(Schemas::default(), options)
     }
 
-    pub fn with_schema(yaml: impl Into<String>, options: Options) -> PortalResult<Self> {
-        Ok(Self { remote: Remote::new(Role::Observer, Some(yaml.into()), options)? })
+    pub fn with_schemas(schemas: Schemas, options: Options) -> PortalResult<Self> {
+        Ok(Self { remote: Remote::new(Role::Observer, schemas, options)? })
     }
 }

@@ -183,18 +183,7 @@ pub struct RobotSchema {
 
 impl RobotSchema {
     pub fn parse(yaml: &str) -> Result<Self, SchemaError> {
-        if yaml.len() > MAX_YAML_BYTES {
-            return Err(SchemaError::TooLarge { bytes: yaml.len(), max: MAX_YAML_BYTES });
-        }
-        let parse_error = |e: serde_saphyr::Error| SchemaError::Parse(e.to_string());
-        let RawVersion { version } = serde_saphyr::from_str(yaml).map_err(parse_error)?;
-        if version != SCHEMA_VERSION {
-            return Err(SchemaError::UnsupportedVersion {
-                got: version,
-                supported: SCHEMA_VERSION,
-            });
-        }
-        let raw: RawConfig = serde_saphyr::from_str(yaml).map_err(parse_error)?;
+        let raw = parse_raw(yaml)?;
         Self::try_from(raw)
     }
 
@@ -281,13 +270,6 @@ impl RobotSchema {
             })
         };
         let view = |v: &View| json!({ "name": v.name, "rate": v.rate, "include": v.include, "tick": v.tick });
-        let rpc = |r: &Rpc| {
-            json!({
-                "name": r.name,
-                "params": r.params,
-                "meta": r.meta,
-            })
-        };
         json!({
             "version": SCHEMA_VERSION,
             "meta": self.meta,
@@ -296,22 +278,82 @@ impl RobotSchema {
             "telemetry": self.telemetry.iter().map(field).collect::<Vec<_>>(),
             "videos": self.videos.iter().map(video).collect::<Vec<_>>(),
             "views": self.views.iter().map(view).collect::<Vec<_>>(),
-            "rpcs": self.rpcs.iter().map(rpc).collect::<Vec<_>>(),
+            "rpcs": self.rpcs.iter().map(rpc_json).collect::<Vec<_>>(),
         })
     }
 
     pub fn rpc_tools(&self) -> serde_json::Value {
-        let tools = self.rpcs.iter().map(|rpc| {
-            let description = rpc.meta.get("description").and_then(|d| d.as_str()).unwrap_or("");
-            let empty = serde_json::json!({ "type": "object", "properties": {} });
-            serde_json::json!({
-                "name": rpc.name,
-                "description": description,
-                "parameters": rpc.params.clone().unwrap_or(empty),
-            })
-        });
-        serde_json::Value::Array(tools.collect())
+        rpc_tools(&self.rpcs)
     }
+}
+
+/// How an operator or observer describes itself. The data sections belong to the robot: only it
+/// defines what is on the wire.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ParticipantSchema {
+    pub meta: Meta,
+    pub rpcs: Vec<Rpc>,
+}
+
+impl ParticipantSchema {
+    pub fn parse(yaml: &str) -> Result<Self, SchemaError> {
+        let raw = parse_raw(yaml)?;
+        let robot_only = [
+            ("state", raw.state.is_empty()),
+            ("action", raw.action.is_empty()),
+            ("telemetry", raw.telemetry.is_empty()),
+            ("videos", raw.videos.is_empty()),
+            ("views", raw.views.is_none()),
+        ];
+        if let Some((section, _)) = robot_only.into_iter().find(|(_, absent)| !absent) {
+            return invalid(format!(
+                "it has a `{section}` section, which only a robot's schema may have; an operator's \
+                 or observer's schema holds `meta` and `rpcs`. To check the robot this peer \
+                 expects, pass the file as the robot schema instead"
+            ));
+        }
+        let rpcs: Vec<Rpc> = raw.rpcs.into_iter().map(Rpc::try_from).collect::<Result<_, _>>()?;
+        check_unique(rpcs.iter().map(|r| &r.name), "rpcs")?;
+        Ok(Self { meta: raw.meta, rpcs })
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        let rpcs: Vec<_> = self.rpcs.iter().map(rpc_json).collect();
+        serde_json::json!({ "version": SCHEMA_VERSION, "meta": self.meta, "rpcs": rpcs })
+    }
+
+    pub fn rpc_tools(&self) -> serde_json::Value {
+        rpc_tools(&self.rpcs)
+    }
+}
+
+fn rpc_json(rpc: &Rpc) -> serde_json::Value {
+    serde_json::json!({ "name": rpc.name, "params": rpc.params, "meta": rpc.meta })
+}
+
+fn rpc_tools(rpcs: &[Rpc]) -> serde_json::Value {
+    let tools = rpcs.iter().map(|rpc| {
+        let description = rpc.meta.get("description").and_then(|d| d.as_str()).unwrap_or("");
+        let empty = serde_json::json!({ "type": "object", "properties": {} });
+        serde_json::json!({
+            "name": rpc.name,
+            "description": description,
+            "parameters": rpc.params.clone().unwrap_or(empty),
+        })
+    });
+    serde_json::Value::Array(tools.collect())
+}
+
+fn parse_raw(yaml: &str) -> Result<RawConfig, SchemaError> {
+    if yaml.len() > MAX_YAML_BYTES {
+        return Err(SchemaError::TooLarge { bytes: yaml.len(), max: MAX_YAML_BYTES });
+    }
+    let parse_error = |e: serde_saphyr::Error| SchemaError::Parse(e.to_string());
+    let RawVersion { version } = serde_saphyr::from_str(yaml).map_err(parse_error)?;
+    if version != SCHEMA_VERSION {
+        return Err(SchemaError::UnsupportedVersion { got: version, supported: SCHEMA_VERSION });
+    }
+    serde_saphyr::from_str(yaml).map_err(parse_error)
 }
 
 fn signature(fields: &[Field]) -> Vec<(&str, DType)> {
@@ -645,9 +687,12 @@ fn check_name(name: &str, context: &str) -> Result<(), SchemaError> {
     Ok(())
 }
 
+/// Periods and buffer sizes are computed from a rate, so it is kept where they stay sane.
+const RATE_RANGE: std::ops::RangeInclusive<f64> = 0.01..=10_000.0;
+
 fn check_rate(rate: f64, context: &str) -> Result<(), SchemaError> {
-    if !(rate.is_finite() && rate > 0.0) {
-        return invalid(format!("{context}: `rate` must be above 0"));
+    if !RATE_RANGE.contains(&rate) {
+        return invalid(format!("{context}: `rate` must be from 0.01 to 10000, got {rate}"));
     }
     Ok(())
 }
@@ -787,7 +832,9 @@ rpcs:
         for (yaml, want) in [
             (group("{ group: 'a b', fields: [{ name: a, dtype: u8 }] }"), "group name is"),
             (group("{ group: a..b, fields: [{ name: a, dtype: u8 }] }"), "group name is"),
-            (group("{ group: g, rate: 0, fields: [{ name: a, dtype: u8 }] }"), "`rate` must be above 0"),
+            (group("{ group: g, rate: 0, fields: [{ name: a, dtype: u8 }] }"), "`rate` must be from 0.01 to 10000"),
+            (group("{ group: g, rate: 1e-13, fields: [{ name: a, dtype: u8 }] }"), "`rate` must be from 0.01 to 10000"),
+            (group("{ group: g, rate: 2e6, fields: [{ name: a, dtype: u8 }] }"), "got 2000000"),
             (group("{ group: g, fields: [] }"), "has no fields"),
             (group("{ group: g, fields: [{ name: a, dtype: f16 }] }"), "unknown variant `f16`, expected one of f64, f32"),
             (group("{ group: g, stall_behavior: freeze, fields: [{ name: a, dtype: u8 }] }"), "unknown variant `freeze`, expected one of drop, hold, omit"),
@@ -838,6 +885,31 @@ rpcs:
             ),
         ] {
             let got = err(&yaml);
+            assert!(got.contains(want), "expected '{want}' in '{got}'");
+        }
+    }
+
+    #[test]
+    fn a_participant_schema_is_meta_and_rpcs() {
+        let yaml = "version: 2\nmeta: { description: policy }\nrpcs:\n  - { name: run_task, meta: { description: Run. } }\n";
+        let schema = ParticipantSchema::parse(yaml).unwrap();
+        assert_eq!(schema.meta["description"], "policy");
+        assert_eq!(schema.rpc_tools()[0]["name"], "run_task");
+        assert_eq!(schema.to_json()["rpcs"][0]["meta"]["description"], "Run.");
+        assert_eq!(ParticipantSchema::parse("version: 2\n").unwrap(), ParticipantSchema::default());
+
+        for (yaml, want) in [
+            (
+                "version: 2\nstate:\n  - { name: a, dtype: u8 }\n",
+                "`state` section, which only a robot's",
+            ),
+            ("version: 2\nvideos:\n  - { name: cam, codec: vp8 }\n", "`videos` section"),
+            ("version: 2\nviews: []\n", "`views` section"),
+            ("version: 2\nrpcs:\n  - { name: go }\n  - { name: go }\n", "'go' is declared twice"),
+            ("version: 2\nrpcs:\n  - { name: portal.x }\n", "reserved"),
+            ("version: 3\n", "unsupported schema version"),
+        ] {
+            let got = ParticipantSchema::parse(yaml).unwrap_err().to_string();
             assert!(got.contains(want), "expected '{want}' in '{got}'");
         }
     }

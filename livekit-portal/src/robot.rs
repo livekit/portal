@@ -67,7 +67,7 @@ impl Robot {
 
     /// `values` may span several groups; each group whose fields are all
     /// present is sent, or only `group` when given, at most at its declared
-    /// rate. `timestamp_us` defaults to `now_us()`.
+    /// rate. `timestamp_us` defaults to `get_time_us()`.
     pub fn send_state(
         &self,
         values: &Values,

@@ -88,12 +88,12 @@ IDENTITY = _Converters(
 )
 SESSION = SessionInfo(
     session="room",
-    local_identity="observer",
+    identity="observer",
     schema=RobotSchema.parse(YAML),
     raw_schema=YAML,
     time_sync_source=TimeSyncSource.PORTAL,
     started_at_us=1,
-    now_us=lambda: 1,
+    get_time_us=lambda: 1,
 )
 
 
@@ -150,7 +150,7 @@ def test_stuck_sink_drops_only_frames_and_never_blocks_the_receive_path():
         if i % 20 == 0:
             rec.enqueue("keypoint", i)
     elapsed = time.perf_counter() - start
-    dropped = rec.metrics().frames_dropped
+    dropped = rec.get_metrics().frames_dropped
     gate.set()
     rec.stop()
 
@@ -174,7 +174,7 @@ def test_a_sink_without_write_frame_dropped_still_drops_quietly(caplog):
     rec = _recorder(sink, max_queued_frames=2)
     for i in range(50):
         rec.enqueue("frame", ("cam", SimpleNamespace(timestamp_us=i)))
-    dropped = rec.metrics().frames_dropped
+    dropped = rec.get_metrics().frames_dropped
     gate.set()
     rec.stop()
 
@@ -229,20 +229,20 @@ def test_observer_records_one_sink_at_a_time():
         )
     )
     try:
-        assert obs.metrics().observer.recording is False
+        assert obs.get_metrics().observer.recording is False
         with pytest.raises(RuntimeError, match="boom in open"):
             obs.record_to(MemorySink(fail_on="open"))
-        assert obs.metrics().observer.recording is False
+        assert obs.get_metrics().observer.recording is False
         sink = MemorySink()
         obs.record_to(sink, metrics_interval_s=None)
-        assert obs.metrics().observer.recording is True
+        assert obs.get_metrics().observer.recording is True
         with pytest.raises(RuntimeError, match="already recording"):
             obs.record_to(MemorySink())
         obs.stop_recording()
         obs.stop_recording()
         assert sink.names() == ["open", "close"]
         info = sink.calls[0][1]
-        assert (info.session, info.local_identity) == ("portal", None)
+        assert (info.session, info.identity) == ("portal", None)
         assert list(info.schema.state["default"].fields) == ["j"]
         assert "# joint" in info.raw_schema
         assert info.time_sync_source == TimeSyncSource.PORTAL

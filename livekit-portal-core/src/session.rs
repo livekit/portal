@@ -24,8 +24,7 @@ pub type PeerId = String;
 pub const ROLE_ATTR_KEY: &str = "lk.portal.role";
 pub const PROTOCOL_VERSION_ATTR_KEY: &str = "lk.portal.version";
 pub const ACTIVE_OPERATOR_ATTR_KEY: &str = "lk.portal.active_operator";
-/// Robot only: the name half of its schema ID, so a peer can fetch the schema before any track
-/// appears.
+/// The name half of the peer's schema ID, so another peer can fetch the schema.
 pub const SCHEMA_ATTR_KEY: &str = "lk.portal.schema";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -35,7 +34,7 @@ pub struct Presence {
     pub protocol_version: Option<String>,
     /// Robot only.
     pub active_operator: Option<PeerId>,
-    /// Robot only.
+    /// The name of the schema describing this peer.
     pub schema: Option<String>,
 }
 

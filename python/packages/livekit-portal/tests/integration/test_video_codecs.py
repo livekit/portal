@@ -39,7 +39,7 @@ async def _frames_flow(pair, **options) -> None:
     # Lossy compression and a colour-space round trip: close, not equal.
     assert abs(float(pixels.mean()) - 200) < 12
     assert pair.found.get_schema().videos["cam"].codec == options.get("codec", "vp8")
-    assert pair.operator.metrics().transport.frames_received["cam"] >= 3
+    assert pair.operator.get_metrics().transport.frames_received["cam"] >= 3
     stamps = [f.timestamp_us for f in frames]
     assert stamps == sorted(stamps)
 

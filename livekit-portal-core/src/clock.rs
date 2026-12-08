@@ -32,8 +32,8 @@ const JUMP_AGREEMENT_US: u64 = 100_000;
 /// A backward correction removes at most `elapsed / SLEW_DIVISOR` per step,
 /// so the clock keeps running at no less than 95% of real speed.
 const SLEW_DIVISOR: u64 = 20;
-/// Further behind than this (a resync, or a restarted robot), the clock runs
-/// at half speed instead, so a 10 s step back takes ~22 s to absorb, not ~200 s.
+/// Further behind than this, the clock runs at half speed instead, so 1 s takes ~2 s to
+/// absorb, not ~20 s. Past `JUMP_THRESHOLD_US` it is another timeline and steps.
 const FAST_SLEW_ABOVE_US: u64 = 100_000;
 const FAST_SLEW_DIVISOR: u64 = 2;
 
@@ -221,7 +221,7 @@ impl OffsetEstimator {
 }
 
 /// Forward corrections apply at once; backward ones are absorbed gradually, so time never runs
-/// backwards or stands still.
+/// backwards or stands still on one timeline.
 #[derive(Debug, Default)]
 pub struct MonotonicClock {
     applied_offset_us: i64,
@@ -234,9 +234,11 @@ pub struct MonotonicClock {
 impl MonotonicClock {
     /// The first target applies at once either way: until then the clock is local time, another
     /// timeline, so it switches in one step rather than stamping ahead of the robot while it slews.
+    /// The same for a target far behind: a restarted robot, or one whose clock was set back.
     pub fn set_target(&mut self, offset_us: i64) {
         self.target_offset_us = offset_us;
-        if !self.synced {
+        let behind = self.applied_offset_us.saturating_sub(offset_us);
+        if !self.synced || behind > JUMP_THRESHOLD_US as i64 {
             self.synced = true;
             self.applied_offset_us = offset_us;
             self.last_out_us = None;
@@ -245,7 +247,8 @@ impl MonotonicClock {
         }
     }
 
-    /// Never repeats, and never goes backwards except once, at the first sync.
+    /// Never repeats, and goes backwards only when it changes timeline: at the first sync, and
+    /// when the robot's clock turns out more than `JUMP_THRESHOLD_US` behind.
     pub fn now(&mut self, raw_us: u64) -> u64 {
         let candidate = self.estimate(raw_us);
         let out = self.last_out_us.map_or(candidate, |last| candidate.max(last + 1));
@@ -256,16 +259,19 @@ impl MonotonicClock {
     /// For local measurements such as receive times. Unlike `now`, not bumped to stay unique.
     pub fn estimate(&mut self, raw_us: u64) -> u64 {
         let elapsed = self.last_raw_us.map_or(0, |last| raw_us.saturating_sub(last));
-        self.last_raw_us = Some(raw_us);
-
         let behind = self.applied_offset_us - self.target_offset_us;
+        let mut step = 0;
         if behind > 0 {
             let divisor = match behind as u64 > FAST_SLEW_ABOVE_US {
                 true => FAST_SLEW_DIVISOR,
                 false => SLEW_DIVISOR,
             };
-            let step = (elapsed / divisor).min(behind as u64) as i64;
+            step = (elapsed / divisor).min(behind as u64) as i64;
             self.applied_offset_us -= step;
+        }
+        // Time too short to step by is left to add up, or reading often would never slew.
+        if behind <= 0 || step > 0 || self.last_raw_us.is_none() {
+            self.last_raw_us = Some(raw_us);
         }
         raw_us.saturating_add_signed(self.applied_offset_us)
     }
@@ -395,7 +401,8 @@ impl ClockSync {
             true => SYNCED_PING_INTERVAL_US,
             false => UNSYNCED_PING_INTERVAL_US,
         };
-        self.next_ping_us = Some(next + interval);
+        // After a long pause, not one ping per interval missed.
+        self.next_ping_us = Some((next + interval).max(now_us));
         let robot = robot?;
         if self.outstanding.len() == OUTSTANDING_PINGS {
             self.outstanding.pop_front();
@@ -627,9 +634,19 @@ mod tests {
         let mut clock = MonotonicClock::default();
         clock.set_target(0);
         let before = clock.now(10 * S);
-        clock.set_target(-5 * S as i64);
+        clock.set_target(-(S as i64));
         assert!(clock.now(10 * S + 1) > before);
         assert_eq!(clock.applied_offset_us(), 0);
+    }
+
+    #[test]
+    fn a_clock_far_behind_is_another_timeline_and_steps() {
+        let mut clock = MonotonicClock::default();
+        clock.set_target(0);
+        clock.now(600 * S);
+        // A robot that restarted with its clock 5 minutes back.
+        clock.set_target(-300 * S as i64);
+        assert_eq!(clock.now(600 * S + 1), 300 * S + 1);
     }
 
     fn absorb(behind: u64, min_speed_pct: u64) -> u64 {
@@ -655,6 +672,19 @@ mod tests {
     }
 
     #[test]
+    fn a_backward_correction_is_absorbed_however_often_the_clock_is_read() {
+        let mut clock = MonotonicClock::default();
+        clock.set_target(50 * MS as i64);
+        clock.now(100 * S);
+        clock.set_target(0);
+        // Read every 5 us for 2 s: each step alone rounds to nothing.
+        for i in 1..=400_000 {
+            clock.now(100 * S + i * 5);
+        }
+        assert_eq!(clock.applied_offset_us(), 0);
+    }
+
+    #[test]
     fn small_backward_correction_is_absorbed_gradually() {
         let elapsed = absorb(50 * MS, 95);
         assert!((950 * MS..=1_050 * MS).contains(&elapsed), "{elapsed}");
@@ -662,13 +692,21 @@ mod tests {
 
     #[test]
     fn large_backward_correction_is_absorbed_at_half_speed() {
-        // ~19.8 s at half speed down to 100 ms, then ~2 s at 95%.
-        let elapsed = absorb(10 * S, 50);
-        assert!((21 * S..=23 * S).contains(&elapsed), "{elapsed}");
+        // ~1.8 s at half speed down to 100 ms, then ~2 s at 95%.
+        let elapsed = absorb(S, 50);
+        assert!((3 * S..=5 * S).contains(&elapsed), "{elapsed}");
     }
 
     fn clock(is_reference: bool, source: TimeSyncSource) -> ClockSync {
         ClockSync::new(ClockOptions { is_reference, source })
+    }
+
+    #[test]
+    fn a_late_wake_does_not_ping_for_every_missed_interval() {
+        let mut clock = clock(false, TimeSyncSource::Portal);
+        clock.start_pinging(0);
+        assert!(clock.poll_ping(60 * S, Some("robot")).is_some());
+        assert!(clock.next_ping_us().is_some_and(|next| next >= 60 * S));
     }
 
     #[test]

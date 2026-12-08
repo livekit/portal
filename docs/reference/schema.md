@@ -104,7 +104,7 @@ data track.
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `group` | string | **required** | Letters, digits, `_` and `-`, in segments separated by dots: `arm`, `arm.left`. |
-| `rate` | number | `30` | Samples per second. The sender thins the group to it: the robot for state, the operator for actions. It also sets the default `max_age_ms`. |
+| `rate` | number | `30` | Samples per second, from 0.01 to 10000. The sender thins the group to it: the robot for state, the operator for actions. It also sets the default `max_age_ms`. |
 | `max_age_ms` | int | two periods | How old a sample may be in an observation. On an action group, how long an action stays valid on the robot. |
 | `stall_behavior` | string | `drop` | What a view does with a sample past `max_age_ms`: `drop`, `hold` or `omit`. State groups only: an action group that sets it is rejected. |
 | `fields` | list | **required** | At least one field. |
@@ -191,6 +191,23 @@ The rule a view follows is in [Synchronization](synchronization.md).
 Declaring an RPC does not register it: the robot must call
 `register_rpc_method` for each one before `connect`. See [RPC](api.md#rpc).
 
+## An operator's or observer's schema
+
+The same format with two sections, `meta` and `rpcs`. The other sections say
+what is on the wire, and only the robot does that.
+
+```yaml
+version: 2
+meta: { description: "Pi0 policy, fine-tuned on tabletop pick and place." }
+rpcs:
+  - name: run_task
+    params: { type: object, properties: { prompt: { type: string } }, required: [prompt] }
+    meta: { description: "Run the policy on a task until it reports done." }
+```
+
+Pass it as `Operator(schema="policy.yaml")`. Other peers read it from
+[`get_operator_participants()`](api.md#operators-and-observers).
+
 ## Schema ID
 
 The schema's name is `portal/` followed by the first 8 bytes, in hex, of the
@@ -199,7 +216,7 @@ announces it. Any change to the file, a comment included, gives a new ID.
 
 ## Checking against a local schema
 
-With `Operator(schema="portal.yaml")`, `find_robot_participant()` raises
+With `Operator(robot_schema="portal.yaml")`, `find_robot_participant()` raises
 `PortalError.RobotRejected` for a robot whose schema differs in group names,
 field names, field order, dtypes or telemetry fields. Rates, staleness
 settings, views, RPCs and `meta` are not compared.

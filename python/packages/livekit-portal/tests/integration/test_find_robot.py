@@ -64,9 +64,9 @@ async def test_the_schema_is_fetched_from_the_room(pair):
     assert found.get_schema() == pair.robot.get_schema()
     assert found.get_schema().state["arm"].fields["j1"].meta == {"unit": "rad"}
     assert found.schema_name == ffi.schema_name(YAML)
-    assert pair.operator.robot is found
-    assert pair.operator.views() == [View("policy", 10.0, ["arm", "base"])]
-    assert pair.operator.time_synced()
+    assert pair.operator.get_robot_participant() is found
+    assert pair.operator.get_views() == [View("policy", 10.0, ["arm", "base"])]
+    assert pair.operator.is_time_synced()
 
 
 async def test_declared_rpcs_become_tools(pair, monkeypatch):
@@ -93,10 +93,10 @@ async def test_a_robot_with_another_schema_is_rejected(pair, role, old, new, dif
     assert old in YAML
     pair.schema = YAML
     await pair.start_robot()
-    peer = await pair.add(role(schema=YAML.replace(old, new)), "peer", find=False)
+    peer = await pair.add(role(robot_schema=YAML.replace(old, new)), "peer", find=False)
     with pytest.raises(PortalError.RobotRejected, match=difference):
         await peer.find_robot_participant()
-    assert peer.robot is None
+    assert peer.get_robot_participant() is None
 
 
 OFF_THE_WIRE = [
@@ -115,7 +115,7 @@ async def test_differences_off_the_wire_are_accepted(pair):
         expected = expected.replace(old, new)
     pair.schema = YAML
     await pair.start_robot()
-    op = await pair.add(Operator(schema=expected), "operator", find=False)
+    op = await pair.add(Operator(robot_schema=expected), "operator", find=False)
     found = await op.find_robot_participant()
     assert found.get_raw_schema() == YAML
 
@@ -133,7 +133,7 @@ async def test_a_robot_that_leaves_is_seen_leaving(pair):
     pair.operator.on_robot_changed(changes.append)
     await pair.robot.disconnect()
     assert await wait_for(lambda: changes == [None])
-    assert pair.operator.robot is None
+    assert pair.operator.get_robot_participant() is None
     with pytest.raises(PortalError.NoRobot):
         pair.operator.send_action({"a": 1.0})
     with pytest.raises(PortalError.NoRobot):
@@ -155,7 +155,7 @@ async def test_a_robot_back_with_another_schema_replaces_the_old_one(pair):
     assert await wait_for(lambda: len(changes) == 2)
     gone, new = changes
     assert gone is None
-    assert new is pair.operator.robot and new.schema_name != old.schema_name
+    assert new is pair.operator.get_robot_participant() and new.schema_name != old.schema_name
     assert list(new.get_schema().state["arm"].fields) == ["j", "grip"]
     assert list(old.get_schema().state["arm"].fields) == ["j"]
 
@@ -182,23 +182,23 @@ async def test_on_robot_changed_reports_the_first_schema_too(pair):
     op.on_robot_changed(changes.append)
     await pair.add(op, "operator")
     assert [c.identity for c in changes] == ["robot"]
-    assert changes[0] is op.robot
+    assert changes[0] is op.get_robot_participant()
 
 
 async def test_a_reconnect_with_the_same_schema_keeps_the_schema_name(pair):
     await pair.start()
     name = pair.found.schema_name
     await pair.start_robot()
-    assert await wait_for(lambda: pair.operator.robot is not None)
+    assert await wait_for(lambda: pair.operator.get_robot_participant() is not None)
     found = await pair.operator.find_robot_participant()
     assert found.schema_name == name
 
 
 async def test_an_expected_schema_also_guards_against_a_later_change(pair):
     pair.schema = OLD
-    pair.operator_kwargs = {"schema": OLD}
+    pair.operator_kwargs = {"robot_schema": OLD}
     await pair.start(claim=False)
     await pair.start_robot(NEW)
-    assert await wait_for(lambda: pair.operator.robot is None)
+    assert await wait_for(lambda: pair.operator.get_robot_participant() is None)
     with pytest.raises(PortalError.RobotRejected, match="state group 'arm': fields differ"):
         await pair.operator.find_robot_participant()

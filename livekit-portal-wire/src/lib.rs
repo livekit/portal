@@ -27,8 +27,8 @@ pub use names::{
     parse_track_name, schema_name, track_name,
 };
 pub use schema::{
-    Codec, DEFAULT_VIEW, Field, Group, MAX_YAML_BYTES, Meta, RobotSchema, Rpc, SCHEMA_VERSION,
-    SchemaError, StallBehavior, Video, View,
+    Codec, DEFAULT_VIEW, Field, Group, MAX_YAML_BYTES, Meta, ParticipantSchema, RobotSchema, Rpc,
+    SCHEMA_VERSION, SchemaError, StallBehavior, Video, View,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

@@ -43,14 +43,14 @@ async def test_robot_telemetry_reaches_the_operator(pair):
     t = heard[0]
     assert (t.sender, t.values) == ("robot", SAMPLE)
     assert t.values["estop"] is True and type(t.values["errors"]) is int
-    assert abs(pair.robot.now_us() - t.timestamp_us) < 2_000_000
+    assert abs(pair.robot.get_time_us() - t.timestamp_us) < 2_000_000
     assert pair.operator.get_telemetry("robot").sender == "robot"
     assert pair.operator.get_telemetry("nobody") is None
     assert pair.operator.get_observation() is None
-    assert pair.operator.metrics().transport.telemetry_received >= 1
-    assert pair.robot.metrics().transport.telemetry_sent >= 1
+    assert pair.operator.get_metrics().transport.telemetry_received >= 1
+    assert pair.robot.get_metrics().transport.telemetry_sent >= 1
 
-    stamp = pair.robot.now_us() + 1_000_000
+    stamp = pair.robot.get_time_us() + 1_000_000
     stamped = lambda: pair.robot.send_telemetry(SAMPLE, timestamp_us=stamp)  # noqa: E731
     assert await pump(stamped, lambda: heard[-1].timestamp_us == stamp)
 
@@ -92,7 +92,7 @@ async def test_bad_telemetry_raises(pair):
             peer.send_telemetry({"volts": 1.0})
         with pytest.raises(PortalError.DtypeMismatch, match="'estop' is declared bool"):
             peer.send_telemetry({"estop": 1})
-    assert pair.robot.metrics().transport.telemetry_sent == 0
+    assert pair.robot.get_metrics().transport.telemetry_sent == 0
 
 
 async def test_telemetry_needs_a_telemetry_section(pair):

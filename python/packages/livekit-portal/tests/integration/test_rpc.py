@@ -21,7 +21,7 @@ import pytest
 
 from livekit.portal import Operator, PortalError, Robot, RpcError
 
-from .conftest import URL, schema, wait_for
+from .conftest import identities, schema, wait_for, URL
 
 pytestmark = pytest.mark.asyncio
 
@@ -40,7 +40,7 @@ async def test_a_robot_must_handle_the_rpcs_it_declares(pair):
 
     robot.register_rpc_method("calibrate", lambda data: "ok")
     await robot.connect(URL, pair.token("robot"))
-    assert robot.local_identity() == "robot"
+    assert robot.identity == "robot"
 
 
 async def test_a_declared_rpc_is_called_without_naming_the_robot(pair):
@@ -70,20 +70,20 @@ async def test_the_robot_calls_the_active_operator_by_default(pair):
     await pair.start()
     other = await pair.add(Operator(), "other")
     for op in (pair.operator, other):
-        op.register_rpc_method("confirm", lambda data, op=op: f"{op.local_identity()}:{data.payload}")
-    assert await wait_for(lambda: len(pair.robot.operators()) == 2)
+        op.register_rpc_method("confirm", lambda data, op=op: f"{op.identity}:{data.payload}")
+    assert await wait_for(lambda: len(identities(pair.robot.get_operator_participants())) == 2)
     assert await pair.robot.perform_rpc("confirm", "go") == "operator:go"
     assert await pair.robot.perform_rpc("confirm", "go", destination="other") == "other:go"
 
     await pair.robot.set_active_operator(None)
-    assert await wait_for(lambda: pair.robot.active_operator() is None)
+    assert await wait_for(lambda: pair.robot.get_active_operator() is None)
     with pytest.raises(PortalError.AmbiguousPeer):
         await pair.robot.perform_rpc("confirm")
     await other.disconnect()
-    assert await wait_for(lambda: pair.robot.operators() == ["operator"])
+    assert await wait_for(lambda: identities(pair.robot.get_operator_participants()) == ["operator"])
     assert await pair.robot.perform_rpc("confirm", "go") == "operator:go"
     await pair.operator.disconnect()
-    assert await wait_for(lambda: pair.robot.operators() == [])
+    assert await wait_for(lambda: identities(pair.robot.get_operator_participants()) == [])
     with pytest.raises(PortalError.NoPeer):
         await pair.robot.perform_rpc("confirm")
 

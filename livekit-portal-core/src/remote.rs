@@ -15,12 +15,10 @@
 use std::sync::Arc;
 
 use livekit_portal_wire::{
-    GroupKind, RobotSchema, View, decode_action, decode_group, parse_track_name, schema_name,
-    track_name,
+    GroupKind, RobotSchema, View, decode_action, decode_group, parse_track_name, track_name,
 };
 
-use crate::base::PerformRpc;
-use crate::base::{Base, SendKeypoint, SendTelemetry};
+use crate::base::{Base, OwnSchema, PerformRpc, SendKeypoint, SendTelemetry, check_schema_name};
 use crate::error::{PortalError, PortalResult};
 use crate::frame::FramePayload;
 use crate::groups::{GroupSender, Pack};
@@ -44,6 +42,8 @@ pub struct RemoteInit {
     pub role: Role,
     /// A robot whose groups or fields differ from this is rejected instead of misread.
     pub expected_yaml: Option<String>,
+    /// This peer's own schema: `meta` and `rpcs`.
+    pub own_yaml: Option<String>,
     pub options: Options,
 }
 
@@ -79,13 +79,15 @@ pub struct RemoteCore<F> {
 
 impl<F: FramePayload> RemoteCore<F> {
     pub fn new(init: RemoteInit) -> PortalResult<Self> {
-        let RemoteInit { role, expected_yaml, options } = init;
+        let RemoteInit { role, expected_yaml, own_yaml, options } = init;
         if role == Role::Robot {
             return Err(PortalError::WrongRole(role));
         }
         let expected = expected_yaml.as_deref().map(RobotSchema::parse).transpose()?;
+        let mut base = Base::new(role, options);
+        base.own_schema = own_yaml.map(OwnSchema::parse).transpose()?;
         Ok(Self {
-            base: Base::new(role, options),
+            base,
             expected,
             live: None,
             announced: None,
@@ -104,7 +106,10 @@ impl<F: FramePayload> RemoteCore<F> {
     }
 
     pub fn local_presence(&self) -> Presence {
-        Presence::local(self.base.role)
+        Presence {
+            schema: self.base.own_schema.as_ref().map(|own| own.name.clone()),
+            ..Presence::local(self.base.role)
+        }
     }
 
     pub fn robot(&self) -> Option<&Arc<RobotInfo>> {
@@ -112,7 +117,7 @@ impl<F: FramePayload> RemoteCore<F> {
     }
 
     /// The robot's, with this peer's own added or replacing them.
-    pub fn views(&self) -> Vec<View> {
+    pub fn get_views(&self) -> Vec<View> {
         let Some(live) = &self.live else {
             return self.local_views.clone();
         };
@@ -122,11 +127,14 @@ impl<F: FramePayload> RemoteCore<F> {
     }
 
     pub fn connect(&mut self, input: Connect) -> PortalResult<Vec<Output<F>>> {
-        let local_peer = input.local_peer.clone();
-        for (peer, presence) in input.peers.iter().filter(|(peer, _)| *peer != local_peer) {
+        if self.base.local_peer.is_some() {
+            return Err(PortalError::AlreadyConnected);
+        }
+        for (peer, presence) in input.peers.iter().filter(|(peer, _)| *peer != input.local_peer) {
             self.note_robot(peer, presence);
         }
         self.base.connect(input)?;
+        self.base.announce_own_schema();
         Ok(self.finish())
     }
 
@@ -164,8 +172,12 @@ impl<F: FramePayload> RemoteCore<F> {
                 self.on_frame(peer, track, timestamp_us, payload)
             }
             Input::Packet { kind, from, payload } => self.base.on_packet(kind, from, payload),
-            Input::Schema { peer, name, result } => self.on_schema(peer, name, result),
-            Input::VideoFrame { track, frame } => self.on_video_frame(track, frame),
+            Input::Schema { peer, name, result } => {
+                if !self.base.on_participant_schema(peer, name, result.clone()) {
+                    self.on_schema(peer, name, result);
+                }
+            }
+            Input::VideoFrame { peer, track, frame } => self.on_video_frame(peer, track, frame),
             Input::RpcRequest(RpcRequest { id, .. }) => {
                 let error = RpcError::new(
                     RPC_UNSUPPORTED_METHOD,
@@ -178,6 +190,7 @@ impl<F: FramePayload> RemoteCore<F> {
             Input::PresenceSet { .. } => {}
             Input::LinkRestored => {
                 self.base.link_restored();
+                self.base.announce_own_schema();
                 if let Some(live) = &mut self.live {
                     live.sync.clear();
                 }
@@ -303,6 +316,10 @@ impl<F: FramePayload> RemoteCore<F> {
     fn finish(&mut self) -> Vec<Output<F>> {
         if self.base.roster_events.contains(&RosterEvent::RobotLeft) {
             self.announced = None;
+            // A rejected robot was never live: say it left, so its rejection is not read again.
+            if self.live.is_none() {
+                self.base.emit(Event::RobotChanged(None));
+            }
         }
         let current = self.live.as_ref().map(|l| (&l.info.identity, &l.info.schema_name));
         let announced = self.announced.as_ref().map(|(peer, name)| (peer, name));
@@ -394,13 +411,7 @@ impl<F: FramePayload> RemoteCore<F> {
     }
 
     fn build_live(&mut self, peer: &str, name: &str, yaml: &str) -> PortalResult<Live<F>> {
-        // The server lets a blob be overwritten, so the name is trusted only once the text
-        // hashes to it.
-        if schema_name(yaml) != name {
-            return Err(PortalError::SchemaFetch(format!(
-                "the stored text does not match its name '{name}'"
-            )));
-        }
+        check_schema_name(name, yaml).map_err(PortalError::SchemaFetch)?;
         let schema = RobotSchema::parse(yaml)?;
         if let Some(expected) = &self.expected {
             let differences = expected.wire_differences(&schema);
@@ -518,8 +529,11 @@ impl<F: FramePayload> RemoteCore<F> {
         }
     }
 
-    fn on_video_frame(&mut self, track: &str, frame: F) {
-        let Some(live) = self.live.as_mut().filter(|l| l.info.schema.video(track).is_some()) else {
+    fn on_video_frame(&mut self, peer: &str, track: &str, frame: F) {
+        // Anyone can publish a track named like a camera: only the robot's counts.
+        let is_camera =
+            |l: &&mut Live<F>| l.info.identity == peer && l.info.schema.video(track).is_some();
+        let Some(live) = self.live.as_mut().filter(is_camera) else {
             return;
         };
         self.base.out.push(Output::Emit(Event::VideoFrame {

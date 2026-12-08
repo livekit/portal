@@ -53,7 +53,7 @@ limits and descriptions. `get_raw_schema()` is a description of the robot you
 can hand to a model as context.
 
 An operator that expects a particular robot can pass its own copy,
-`Operator(schema="portal.yaml")`, and a robot whose groups or fields differ is
+`Operator(robot_schema="portal.yaml")`, and a robot whose groups or fields differ is
 rejected.
 
 See [Schema](reference/schema.md) for every key.
@@ -186,7 +186,7 @@ Any participant can read it. An operator or observer changes it with one call,
 and nobody reconnects:
 
 ```python
-await human.set_active_operator(human.local_identity())   # take over
+await human.set_active_operator(human.identity)   # take over
 await human.set_active_operator("policy-v1")               # hand back
 ```
 
@@ -195,7 +195,7 @@ Three behaviors to know:
 - **Control starts unset.** A fresh robot drops every action until an operator
   claims control.
 - **Inactive operators get no error.** Their `send_action` calls succeed and
-  the robot drops the samples. Read `active_operator()` to know whether you are
+  the robot drops the samples. Read `get_active_operator()` to know whether you are
   the one being run.
 - **Control survives a disconnect.** The robot keeps pointing at the same
   identity, so a reconnect resumes control. To move it, someone sets a new

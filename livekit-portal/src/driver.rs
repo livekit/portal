@@ -73,18 +73,21 @@ impl EventLoop {
             // Every video track is received; the core keeps the ones the
             // robot's schema declares.
             RoomEvent::TrackSubscribed {
-                track: RemoteTrack::Video(track), publication, ..
+                track: RemoteTrack::Video(track),
+                publication,
+                participant,
             } if shared.role() != Role::Robot => {
-                let name = publication.name();
-                log::info!("subscribed to video track '{name}'");
+                let (peer, name) = (participant.identity().to_string(), publication.name());
+                log::info!("subscribed to video track '{name}' of '{peer}'");
                 let receiver = VideoReceiver::spawn(VideoReceiverOptions {
+                    peer: peer.clone(),
                     name: name.to_string(),
                     stream: NativeVideoStream::new(track.rtc_track()),
                     shared: shared.clone(),
                     metrics: shared.metrics.track(&name),
                 });
-                if let Some(old) = shared.video_receivers.lock().insert(name.to_string(), receiver)
-                {
+                let key = (peer, name.to_string());
+                if let Some(old) = shared.video_receivers.lock().insert(key, receiver) {
                     old.abort();
                 }
             }
@@ -137,6 +140,13 @@ impl EventLoop {
                 if let Some(conn) = shared.conn() {
                     conn.io.peer_left(identity.as_str());
                 }
+                shared.video_receivers.lock().retain(|(peer, _), receiver| {
+                    let gone = peer == identity.as_str();
+                    if gone {
+                        receiver.abort();
+                    }
+                    !gone
+                });
                 shared.step(Input::PeerLeft { peer: identity.as_str() });
             }
             RoomEvent::Reconnected => {
@@ -144,6 +154,16 @@ impl EventLoop {
                 // `None` until fresh data arrives.
                 shared.sinks.clear_latest();
                 shared.step(Input::LinkRestored);
+                // The core forgets who is in the room, and the SDK reports
+                // only what changed during the outage.
+                let Some(conn) = shared.conn() else {
+                    return;
+                };
+                for participant in conn.room.remote_participants().into_values() {
+                    let identity = participant.identity();
+                    let presence = Presence::from_attributes(&participant.attributes());
+                    shared.step(Input::PresenceChanged { peer: identity.as_str(), presence });
+                }
             }
             _ => {}
         }

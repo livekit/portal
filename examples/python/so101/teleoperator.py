@@ -39,7 +39,7 @@ def main() -> None:
 
             log_step(robot, observation, action)
             if i % fps == 0:
-                print(f"[operator] {log_metrics(robot.metrics())}")
+                print(f"[operator] {log_metrics(robot.get_metrics())}")
     except KeyboardInterrupt:
         print("\n[operator] stopping ...")
     finally:

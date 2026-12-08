@@ -89,15 +89,15 @@ def test_a_missing_file_and_a_wrong_type_fail_plainly(tmp_path):
 
 def test_operators_and_observers_need_no_schema():
     for peer in (Operator(), Observer()):
-        assert peer.robot is None
-        assert peer.views() == []
+        assert peer.get_robot_participant() is None
+        assert peer.get_views() == []
 
 
 def test_an_expected_schema_is_checked_at_construction():
-    Operator(schema=YAML)
-    Observer(schema=AS_DICT)
+    Operator(robot_schema=YAML)
+    Observer(robot_schema=AS_DICT)
     with pytest.raises(PortalError.Schema, match="unknown variant"):
-        Operator(schema=YAML.replace("f32", "f16"))
+        Operator(robot_schema=YAML.replace("f32", "f16"))
 
 
 def test_the_full_example_parses():

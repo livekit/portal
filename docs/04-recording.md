@@ -128,7 +128,7 @@ build a dataset from the human's actions only.
 | Video | Every frame of every camera in the schema. |
 | Actions | Per `action_subscription`: `"none"` (default), `"active"` or `"all"`. |
 | Keypoints, telemetry | Everything in the room. |
-| Metrics | A `metrics()` snapshot every `metrics_interval_s`. |
+| Metrics | A `get_metrics()` snapshot every `metrics_interval_s`. |
 
 A recording holds raw samples, each with its own timestamp, not observations.
 Alignment happens at conversion.
@@ -141,7 +141,7 @@ Alignment happens at conversion.
   uncompressed: about 28 MB/s for a 640x480 camera at 30 fps.
 - **Only video is dropped under backpressure.** Past `max_queued_frames` waiting
   frames (default 64), new frames are dropped and counted in
-  `metrics().observer.frames_dropped`. State, actions and keypoints never are.
+  `get_metrics().observer.frames_dropped`. State, actions and keypoints never are.
 
 ### The archive
 
@@ -155,7 +155,7 @@ Two timelines, both on the robot's clock:
 | `keypoints/<type>` | keypoint timestamp (`payload` as JSON, `sender`) | |
 | `telemetry/<sender>/<field>` | telemetry timestamp. A `/` in the field name nests further | |
 | `recorder/frames_dropped/<track>` | timestamp of a frame the recorder dropped | |
-| `metrics/*` | observer's `now_us()` | |
+| `metrics/*` | observer's `get_time_us()` | |
 | `portal/schema` | static: field order and dtypes, groups, tracks, time sync source, the robot's yaml | |
 
 - **`robot_time` places an action at the observation it answered.**
@@ -300,13 +300,13 @@ class MySink:
 
 | Call | Argument | Fields |
 |---|---|---|
-| `open` | `SessionInfo` | `session` (the room name), `local_identity`, `schema` (a `RobotSchema`), `raw_schema` (the robot's yaml), `time_sync_source`, `started_at_us`, `now_us` |
+| `open` | `SessionInfo` | `session` (the room name), `identity`, `schema` (a `RobotSchema`), `raw_schema` (the robot's yaml), `time_sync_source`, `started_at_us`, `get_time_us` |
 | `write_state` | `State` | `group`, `values`, `timestamp_us`. One call per group sample |
 | `write_frame` | `str`, `VideoFrameData` | `width`, `height`, `data` (RGB24 `bytes`), `timestamp_us` |
 | `write_action` | `Action` | `group`, `values`, `timestamp_us`, `sender`, `active`, `in_reply_to_ts_us` |
 | `write_keypoint` | `Keypoint` | `type`, `payload` (a `dict`), `timestamp_us`, `sender` |
 | `write_telemetry` | `Telemetry` | `values`, `timestamp_us`, `sender` |
-| `write_metrics` | `PortalMetrics` | a `metrics()` snapshot |
+| `write_metrics` | `PortalMetrics` | a `get_metrics()` snapshot |
 
 - **Timestamps are microseconds on the robot's clock.**
 - **Take field order from `session.schema`**, not from the `values` dicts.

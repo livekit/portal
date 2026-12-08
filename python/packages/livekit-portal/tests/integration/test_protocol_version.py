@@ -22,7 +22,7 @@ import pytest
 from livekit.portal import PROTOCOL_VERSION, Operator, PortalError
 from livekit.portal import livekit_portal_ffi as ffi
 
-from .conftest import RawPeer, wait_for
+from .conftest import identities, wait_for, RawPeer
 
 pytestmark = pytest.mark.asyncio
 
@@ -54,7 +54,7 @@ async def test_a_peer_announces_itself_in_its_attributes(pair):
         }
         assert attributes("operator") == {"lk.portal.role": "operator", "lk.portal.version": "4"}
         assert attributes("observer") == {"lk.portal.role": "observer", "lk.portal.version": "4"}
-        assert observer.robot.schema_name == attributes("robot")["lk.portal.schema"]
+        assert observer.get_robot_participant().schema_name == attributes("robot")["lk.portal.schema"]
     finally:
         await raw.disconnect()
 
@@ -76,8 +76,8 @@ async def test_an_operator_on_another_version_is_a_stranger(pair, version):
         assert await wait_for(lambda: heard)
         await asyncio.sleep(0.3)
         assert heard == ["operator"]
-        assert pair.robot.operators() == ["operator"] and pair.operator.operators() == []
-        assert pair.robot.active_operator() == "operator"
+        assert identities(pair.robot.get_operator_participants()) == ["operator"] and identities(pair.operator.get_operator_participants()) == []
+        assert pair.robot.get_active_operator() == "operator"
     finally:
         await raw.disconnect()
 
@@ -89,13 +89,13 @@ async def test_a_peer_on_this_version_is_accepted(pair):
     raw = RawPeer(pair.room, "raw-operator", attributes=_claim("operator", PROTOCOL_VERSION))
     try:
         await raw.connect()
-        assert await wait_for(lambda: "raw-operator" in pair.robot.operators())
+        assert await wait_for(lambda: "raw-operator" in identities(pair.robot.get_operator_participants()))
         await raw.publish("portal_keypoint", KEYPOINT)
         assert await wait_for(lambda: heard == ["raw-operator"])
         await raw.room.local_participant.perform_rpc(
             destination_identity="robot", method=STEER, payload="raw-operator", response_timeout=5.0
         )
-        assert pair.robot.active_operator() == "raw-operator"
+        assert pair.robot.get_active_operator() == "raw-operator"
     finally:
         await raw.disconnect()
 
@@ -109,6 +109,6 @@ async def test_a_robot_on_another_version_is_not_found(pair, version):
         op = await pair.add(Operator(), "operator", find=False)
         with pytest.raises(PortalError.NoRobot):
             await op.find_robot_participant(timeout=1.0)
-        assert op.robot is None
+        assert op.get_robot_participant() is None
     finally:
         await raw.disconnect()

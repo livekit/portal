@@ -98,7 +98,7 @@ def start_viewer(room: str, camera_name: str) -> None:
 def log_step(robot, observation: dict | None, action: dict | None) -> None:
     if ts_us := robot.last_observation_timestamp_us:
         rr.set_time("robot_time", timestamp=ts_us / 1e6)
-        rr.log("metrics/obs_age_ms", rr.Scalars((robot.now_us() - ts_us) / 1e3))
+        rr.log("metrics/obs_age_ms", rr.Scalars((robot.get_time_us() - ts_us) / 1e3))
     for namespace, data in (("observation", observation or {}), ("action", action or {})):
         for k, v in data.items():
             if isinstance(v, np.ndarray):

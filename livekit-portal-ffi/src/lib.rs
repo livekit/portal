@@ -316,6 +316,32 @@ impl From<&core::RobotParticipant> for RobotInfo {
     }
 }
 
+/// An operator or observer, with the schema it stored if it declared one.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ParticipantInfo {
+    pub identity: String,
+    pub role: Role,
+    /// The yaml exactly as the participant wrote it.
+    pub yaml: Option<String>,
+    /// The parsed schema: `meta` and `rpcs`.
+    pub schema_json: Option<String>,
+    /// Its RPCs as a JSON list of tool definitions; `[]` without a schema.
+    pub rpc_tools_json: String,
+}
+
+impl From<&core::Participant> for ParticipantInfo {
+    fn from(participant: &core::Participant) -> Self {
+        let schema = participant.get_schema();
+        Self {
+            identity: participant.identity().to_string(),
+            role: participant.role().into(),
+            yaml: participant.get_raw_schema().map(str::to_string),
+            schema_json: schema.map(|s| s.to_json().to_string()),
+            rpc_tools_json: schema.map_or_else(|| "[]".to_string(), |s| s.rpc_tools().to_string()),
+        }
+    }
+}
+
 /// A view skipped a tick because `stream` was stale and set to `drop`.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ObservationDrop {
@@ -461,7 +487,8 @@ macro_rules! portal_errors {
 
 portal_errors! {
     core {
-        Room, AlreadyConnected, NotConnected, NoRobot, NoPeer, AmbiguousPeer, Schema, SchemaFile,
+        Room, AlreadyConnected, NotConnected, NoRobot, NoPeer, NoParticipant, AmbiguousPeer, Schema,
+        SchemaFile,
         SchemaMismatch, SchemaFetch, RobotRejected, NoTelemetrySchema, UnknownGroup, UnknownField,
         MissingFields, UnknownView, InvalidView, UnknownVideoTrack, WrongFrameSize,
         InvalidFrameDimensions, WrongRole, DtypeMismatch, RpcWithoutHandler, Rpc, TimeSyncTimeout,
@@ -554,6 +581,14 @@ pub fn schema_to_json(yaml: String) -> PortalResult<String> {
 pub fn schema_rpc_tools(yaml: String) -> PortalResult<String> {
     let schema = core::RobotSchema::parse(&yaml).map_err(core::PortalError::from)?;
     Ok(schema.rpc_tools().to_string())
+}
+
+/// An operator's or observer's own schema as one JSON document: `meta` and
+/// `rpcs`. Fails on a robot's schema.
+#[uniffi::export]
+pub fn participant_schema_to_json(yaml: String) -> PortalResult<String> {
+    let schema = core::ParticipantSchema::parse(&yaml).map_err(core::PortalError::from)?;
+    Ok(schema.to_json().to_string())
 }
 
 /// The name a schema is stored under: `portal/` and a hash of the text.
@@ -651,13 +686,16 @@ impl Portal {
 
 #[uniffi::export(async_runtime = "tokio")]
 impl Portal {
-    /// A robot must pass `schema_yaml`. An operator or observer may pass the
-    /// schema it was built for, and then rejects a robot whose schema
-    /// differs on the wire.
+    /// `schema_yaml` describes this peer. A robot must pass it. An operator or
+    /// observer may pass one holding `meta` and `rpcs`.
+    ///
+    /// `robot_schema_yaml` is for an operator or observer: the robot it
+    /// expects. A robot whose schema differs on the wire is then rejected.
     #[uniffi::constructor]
     pub fn new(
         role: Role,
         schema_yaml: Option<String>,
+        robot_schema_yaml: Option<String>,
         options: Options,
         callbacks: Arc<dyn PortalCallbacks>,
     ) -> PortalResult<Arc<Self>> {
@@ -671,14 +709,14 @@ impl Portal {
                 *dtypes.lock() = Arc::new(Dtypes::of(robot.schema()));
                 Inner::Robot(robot)
             }
-            Role::Operator => Inner::Operator(match schema_yaml {
-                Some(yaml) => core::Operator::with_schema(yaml, options)?,
-                None => core::Operator::new(options)?,
-            }),
-            Role::Observer => Inner::Observer(match schema_yaml {
-                Some(yaml) => core::Observer::with_schema(yaml, options)?,
-                None => core::Observer::new(options)?,
-            }),
+            Role::Operator => Inner::Operator(core::Operator::with_schemas(
+                core::Schemas { schema: schema_yaml, robot_schema: robot_schema_yaml },
+                options,
+            )?),
+            Role::Observer => Inner::Observer(core::Observer::with_schemas(
+                core::Schemas { schema: schema_yaml, robot_schema: robot_schema_yaml },
+                options,
+            )?),
         };
 
         let peer = inner.peer();
@@ -796,12 +834,12 @@ impl Portal {
     }
 
     /// The robot, if it is in the room and its schema has arrived.
-    pub fn robot(&self) -> Option<RobotInfo> {
-        self.inner.remote().ok()?.robot().as_ref().map(Into::into)
+    pub fn get_robot_participant(&self) -> Option<RobotInfo> {
+        self.inner.remote().ok()?.get_robot_participant().as_ref().map(Into::into)
     }
 
-    pub fn views(&self) -> Vec<View> {
-        let views = self.inner.remote().map(|remote| remote.views()).unwrap_or_default();
+    pub fn get_views(&self) -> Vec<View> {
+        let views = self.inner.remote().map(|remote| remote.get_views()).unwrap_or_default();
         views.into_iter().map(Into::into).collect()
     }
 
@@ -878,36 +916,36 @@ impl Portal {
         Ok(self.inner.peer().send_keypoint(&kind, payload, timestamp_us).await?)
     }
 
-    pub fn now_us(&self) -> u64 {
-        self.inner.peer().now_us()
+    pub fn get_time_us(&self) -> u64 {
+        self.inner.peer().get_time_us()
     }
 
-    pub fn time_synced(&self) -> bool {
-        self.inner.peer().time_synced()
+    pub fn is_time_synced(&self) -> bool {
+        self.inner.peer().is_time_synced()
     }
 
     pub async fn wait_time_synced(&self, timeout_ms: u64) -> PortalResult<()> {
         Ok(self.inner.peer().wait_time_synced(Duration::from_millis(timeout_ms)).await?)
     }
 
-    pub fn metrics(&self) -> PortalMetrics {
-        self.inner.peer().metrics().into()
+    pub fn get_metrics(&self) -> PortalMetrics {
+        self.inner.peer().get_metrics().into()
     }
 
     pub fn reset_metrics(&self) {
         self.inner.peer().reset_metrics();
     }
 
-    pub fn local_identity(&self) -> Option<String> {
-        self.inner.peer().local_identity()
+    pub fn identity(&self) -> Option<String> {
+        self.inner.peer().identity()
     }
 
     pub fn room_name(&self) -> Option<String> {
         self.inner.peer().room_name()
     }
 
-    pub fn active_operator(&self) -> Option<String> {
-        self.inner.peer().active_operator()
+    pub fn get_active_operator(&self) -> Option<String> {
+        self.inner.peer().get_active_operator()
     }
 
     /// On an operator or observer, asks the robot to set it.
@@ -918,12 +956,33 @@ impl Portal {
         }
     }
 
-    pub fn operators(&self) -> Vec<String> {
-        self.inner.peer().operators()
+    /// The operators in the room, this peer excluded. One that announced a
+    /// schema is listed once the schema has arrived.
+    pub fn get_operator_participants(&self) -> Vec<ParticipantInfo> {
+        self.inner.peer().get_operator_participants().iter().map(Into::into).collect()
     }
 
-    pub fn observers(&self) -> Vec<String> {
-        self.inner.peer().observers()
+    pub fn get_observer_participants(&self) -> Vec<ParticipantInfo> {
+        self.inner.peer().get_observer_participants().iter().map(Into::into).collect()
+    }
+
+    /// Wait for an operator to join and for its schema, if it announced one.
+    pub async fn find_operator_participant(
+        &self,
+        identity: String,
+        timeout_ms: u64,
+    ) -> PortalResult<ParticipantInfo> {
+        let timeout = Duration::from_millis(timeout_ms);
+        Ok((&self.inner.peer().find_operator_participant(&identity, timeout).await?).into())
+    }
+
+    pub async fn find_observer_participant(
+        &self,
+        identity: String,
+        timeout_ms: u64,
+    ) -> PortalResult<ParticipantInfo> {
+        let timeout = Duration::from_millis(timeout_ms);
+        Ok((&self.inner.peer().find_observer_participant(&identity, timeout).await?).into())
     }
 
     pub fn register_rpc_method(&self, method: String, handler: Arc<dyn RpcHandler>) {

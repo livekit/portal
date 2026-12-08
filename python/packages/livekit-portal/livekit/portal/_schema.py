@@ -130,6 +130,26 @@ class RobotSchema:
         return {name: f for g in self.action.values() for name, f in g.fields.items()}
 
 
+@dataclass(frozen=True)
+class ParticipantSchema:
+    """How an operator or observer describes itself. The data sections
+    (`state`, `action`, `videos`, `views`) belong to the robot's schema."""
+
+    meta: Dict[str, Any]
+    rpcs: Dict[str, Rpc]
+
+    @classmethod
+    def parse(cls, schema: SchemaSource) -> "ParticipantSchema":
+        """Parse a schema. Raises `PortalError.Schema` if it is not valid,
+        or if it is a robot's."""
+        return cls._from_json(_ffi.participant_schema_to_json(schema_text(schema)))
+
+    @classmethod
+    def _from_json(cls, text: str) -> "ParticipantSchema":
+        doc = json.loads(text)
+        return cls(meta=doc["meta"], rpcs={r["name"]: Rpc(**r) for r in doc["rpcs"]})
+
+
 def schema_text(schema: SchemaSource) -> str:
     """A dict is written out as JSON, which is yaml too."""
     if isinstance(schema, Mapping):

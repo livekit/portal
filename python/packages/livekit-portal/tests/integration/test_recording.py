@@ -21,7 +21,7 @@ from test_recorder import MemorySink
 
 from livekit.portal import Operator, TimeSyncSource
 
-from .conftest import FOREVER_MS, H, W, frame, group, pump, schema, video, wait_for
+from .conftest import frame, group, identities, pump, schema, video, wait_for, FOREVER_MS, H, W
 
 pytestmark = pytest.mark.asyncio
 
@@ -59,10 +59,10 @@ async def test_observer_records_a_session(pair):
     pair.schema = ROBOT
     await pair.start()
     observer = await pair.observer("recorder", action_subscription="active")
-    assert await wait_for(lambda: observer.active_operator() == "operator")
+    assert await wait_for(lambda: observer.get_active_operator() == "operator")
     sink = MemorySink()
     observer.record_to(sink, metrics_interval_s=0.2)
-    assert observer.metrics().observer.recording is True
+    assert observer.get_metrics().observer.recording is True
 
     assert await pair.operator.send_keypoint("recording", {"task_description": "stack"}) == ["recorder"]
     await _session(pair, seconds=1.5)
@@ -73,7 +73,7 @@ async def test_observer_records_a_session(pair):
     names = sink.names()
     assert names[0] == "open" and names[-1] == "close"
     (info,) = _by_kind(sink, "open")[0]
-    assert (info.session, info.local_identity) == (pair.room, "recorder")
+    assert (info.session, info.identity) == (pair.room, "recorder")
     assert info.schema == pair.robot.get_schema()
     assert info.raw_schema == pair.robot.get_raw_schema()
     assert info.time_sync_source == TimeSyncSource.PORTAL
@@ -100,7 +100,7 @@ async def test_observer_records_a_session(pair):
     assert telemetry == {("robot", 0.5)}
     assert len(_by_kind(sink, "metrics")) >= 2
 
-    m = observer.metrics().observer
+    m = observer.get_metrics().observer
     assert m.recording is False and m.frames_dropped == 0
 
 
@@ -110,7 +110,7 @@ async def test_recorded_actions_follow_the_subscription(pair, subscription):
     await pair.start()
     shadow = await pair.add(Operator(), "shadow")
     observer = await pair.observer("recorder", action_subscription=subscription)
-    assert await wait_for(lambda: len(observer.operators()) == 2)
+    assert await wait_for(lambda: len(identities(observer.get_operator_participants())) == 2)
     sink = MemorySink()
     observer.record_to(sink, metrics_interval_s=None)
     await _session(pair, seconds=1.0, shadow=shadow)
@@ -150,11 +150,11 @@ async def test_recording_puts_every_peer_on_the_robot_clock(pair):
     await pair.start()
     observer = await pair.observer("recorder", action_subscription="active")
     sink = MemorySink()
-    opened = pair.robot.now_us()
+    opened = pair.robot.get_time_us()
     observer.record_to(sink, metrics_interval_s=None)
     await _session(pair, seconds=1.0)
     await observer.send_keypoint("mark")
-    closed = pair.robot.now_us()
+    closed = pair.robot.get_time_us()
     assert await wait_for(lambda: sink.names().count("keypoint") == 1)
     await observer.disconnect()
 

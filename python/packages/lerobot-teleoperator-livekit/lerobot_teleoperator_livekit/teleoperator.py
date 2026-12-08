@@ -248,7 +248,7 @@ class LiveKitTeleoperator(Teleoperator):
         keys are ignored. State and frames of one call share one timestamp."""
         if self._portal is None or not self._connected:
             return
-        timestamp_us = self._portal.now_us()
+        timestamp_us = self._portal.get_time_us()
 
         state = {k: feedback[k] for k in self._state_keys if k in feedback}
         if state:

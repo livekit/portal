@@ -18,6 +18,7 @@ import argparse
 import sys
 from typing import List, Optional
 
+from . import _code_environment as code_environment
 from .convert import _cli as convert
 
 
@@ -25,6 +26,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     parser = argparse.ArgumentParser(prog="livekit-portal")
     subparsers = parser.add_subparsers(dest="command", required=True)
     convert.add_parser(subparsers)
+    code_environment.add_parser(subparsers)
     args = parser.parse_args(argv)
     sys.exit(args.run(args))
 

@@ -22,7 +22,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use livekit_portal::{
-    Observer, Operator, Options, PortalError, Robot, RpcHandler, Source, TypedValue, Values, View,
+    Observer, Operator, Options, PortalError, Robot, RpcHandler, Schemas, Source, TypedValue,
+    Values, View,
 };
 
 const SCHEMA: &str = r#"
@@ -136,8 +137,8 @@ async fn a_session_end_to_end() {
     assert_eq!(found.get_raw_schema(), SCHEMA, "comments and all");
     assert_eq!(found.get_schema(), robot.schema());
     assert!(found.get_raw_schema().contains("# shoulder"));
-    assert!(op.time_synced());
-    let names: Vec<_> = op.views().into_iter().map(|v| v.name).collect();
+    assert!(op.is_time_synced());
+    let names: Vec<_> = op.get_views().into_iter().map(|v| v.name).collect();
     assert_eq!(names, ["fast", "policy"]);
 
     let observer = Observer::new(Options::default()).unwrap();
@@ -170,8 +171,10 @@ async fn a_session_end_to_end() {
     });
 
     op.set_active_operator(Some("op".into())).await.unwrap();
-    until("the robot to name the operator", || robot.active_operator().as_deref() == Some("op"))
-        .await;
+    until("the robot to name the operator", || {
+        robot.get_active_operator().as_deref() == Some("op")
+    })
+    .await;
 
     let op = Arc::new(op);
     let replier = op.clone();
@@ -223,13 +226,13 @@ async fn a_session_end_to_end() {
     robot.send_telemetry(&values(&[("battery", 0.8f32.into())]), None).unwrap();
     until("telemetry", || observer.get_telemetry("robot").is_some()).await;
 
-    let metrics = op.metrics();
+    let metrics = op.get_metrics();
     println!("operator metrics: {metrics:?}");
 
     robot.disconnect().await.unwrap();
-    until("the robot to be gone", || op.robot().is_none()).await;
+    until("the robot to be gone", || op.get_robot_participant().is_none()).await;
     robot.connect(&url, &token(&room, "robot")).await.unwrap();
-    until("the robot to be back", || op.robot().is_some()).await;
+    until("the robot to be back", || op.get_robot_participant().is_some()).await;
 
     op.disconnect().await.unwrap();
     observer.disconnect().await.unwrap();
@@ -246,7 +249,11 @@ async fn a_robot_with_another_schema_is_rejected() {
     robot.connect(&url, &token(&room, "robot")).await.unwrap();
 
     let expected = SCHEMA.replace("{ name: j1, dtype: f32 }", "{ name: j1, dtype: f64 }");
-    let op = Operator::with_schema(expected, Options::default()).unwrap();
+    let op = Operator::with_schemas(
+        Schemas { robot_schema: Some(expected.clone()), ..Default::default() },
+        Options::default(),
+    )
+    .unwrap();
     op.connect(&url, &token(&room, "op")).await.unwrap();
     let Err(PortalError::RobotRejected(reason)) = op.find_robot_participant(WAIT).await else {
         panic!("the robot was not rejected");
@@ -255,7 +262,11 @@ async fn a_robot_with_another_schema_is_rejected() {
     assert!(reason.contains("state group 'arm'"), "{reason}");
 
     let expected = SCHEMA.replace("# shoulder", "# the shoulder joint");
-    let same = Operator::with_schema(expected, Options::default()).unwrap();
+    let same = Operator::with_schemas(
+        Schemas { robot_schema: Some(expected.clone()), ..Default::default() },
+        Options::default(),
+    )
+    .unwrap();
     same.connect(&url, &token(&room, "op2")).await.unwrap();
     same.find_robot_participant(WAIT).await.unwrap();
 
@@ -272,4 +283,78 @@ async fn a_robot_must_handle_the_rpcs_it_declares() {
     let robot = Robot::new(SCHEMA, Options::default()).unwrap();
     let result = robot.connect(&url, &token(&room("rpc"), "robot")).await;
     assert!(matches!(result, Err(PortalError::RpcWithoutHandler { method }) if method == "home"));
+}
+
+async fn control_survives_a_reconnect(full: bool) {
+    let Some(url) = url() else {
+        return;
+    };
+    let room = room(if full { "restart" } else { "resume" });
+    let robot = robot();
+    robot.connect(&url, &token(&room, "robot")).await.unwrap();
+    let op = Operator::new(Options::default()).unwrap();
+    op.connect(&url, &token(&room, "op")).await.unwrap();
+    op.find_robot_participant(WAIT).await.unwrap();
+    op.set_active_operator(Some("op".into())).await.unwrap();
+
+    let action = values(&[("j1_cmd", 1.0f32.into()), ("j2_cmd", 2.0f32.into())]);
+    let drive = || {
+        let _ = op.send_action(&action, None, None, None);
+        !robot.get_action().is_empty()
+    };
+    until("the robot to take actions", drive).await;
+
+    for (who, peer) in [("robot", &*robot), ("operator", &**op)] {
+        peer.simulate_reconnect(full).await.unwrap();
+        // Past the reconnect and the action's max age, so only actions sent after count.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        until(&format!("actions after the {who} reconnected"), drive).await;
+        assert_eq!(robot.get_operator_participants().len(), 1, "after the {who} reconnected");
+        assert!(op.get_robot_participant().is_some(), "after the {who} reconnected");
+        op.set_active_operator(Some("op".into())).await.unwrap();
+    }
+
+    op.disconnect().await.unwrap();
+    robot.disconnect().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn control_survives_a_resumed_connection() {
+    control_survives_a_reconnect(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn control_survives_a_restarted_connection() {
+    control_survives_a_reconnect(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_from_before_a_disconnect_is_read_after_it() {
+    let Some(url) = url() else {
+        return;
+    };
+    let room = room("stale");
+    let robot = robot();
+    robot.connect(&url, &token(&room, "robot")).await.unwrap();
+    let op = Operator::new(Options::default()).unwrap();
+    // A callback still running when the disconnect finishes.
+    let entered = Arc::new(AtomicU64::new(0));
+    let seen = entered.clone();
+    op.on_state(move |_| {
+        if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    });
+    op.connect(&url, &token(&room, "op")).await.unwrap();
+    op.find_robot_participant(WAIT).await.unwrap();
+    let streaming = tokio::spawn(async move {
+        run_robot(&robot, Duration::from_secs(3)).await;
+        robot
+    });
+    until("the first state", || entered.load(Ordering::SeqCst) > 0).await;
+    op.disconnect().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(op.get_state("arm").is_none() && op.get_state("base").is_none());
+
+    streaming.await.unwrap().disconnect().await.unwrap();
 }

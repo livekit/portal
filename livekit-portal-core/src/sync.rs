@@ -25,14 +25,26 @@ use livekit_portal_wire::StallBehavior;
 use crate::frame::FramePayload;
 use crate::types::Source;
 
-/// Per stream, whatever the views are waiting for.
-const MAX_SAMPLES: usize = 128;
+/// A stream keeps at least this many samples, and as many as arrive while a tick of its
+/// slowest view waits. The ceiling bounds memory whatever the schema declares.
+const MIN_SAMPLES: usize = 128;
+const MAX_SAMPLES: usize = 16_384;
 const MIN_WAIT_BUDGET_US: u64 = 150_000;
+/// A stream that broke its declared spacing is trusted again after this many samples that kept it.
+const REGULAR_RUN: u32 = 30;
+/// A sample this much older than its stream's newest is on another timeline: the robot's clock
+/// was set back, or the newest was stamped wrongly far ahead.
+const TIMELINE_GAP_US: u64 = 1_000_000;
 
 /// A sender thins to this, and a view relies on it to know a stream's next sample is not due yet.
 /// 80% of the period, so a loop at the declared rate with up to 20% jitter keeps every sample.
 pub fn min_gap_us(period_us: u64) -> u64 {
-    period_us * 4 / 5
+    period_us.saturating_mul(4) / 5
+}
+
+/// How long a tick waits for a stream that is late.
+fn wait_budget_us(view_period_us: u64) -> u64 {
+    view_period_us.saturating_mul(2).max(MIN_WAIT_BUDGET_US)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,9 +135,13 @@ struct Stream<F> {
     samples: VecDeque<Sample<F>>,
     /// Two samples came closer than `min_gap_us`, so "not due yet" can no longer be trusted.
     irregular: bool,
+    /// Samples in a row at the declared spacing since then. Enough of them earn the trust back.
+    regular_run: u32,
     /// A tick gave up waiting for this stream. None waits for it until it is heard from again.
     stalled: bool,
     placeholder: Option<F>,
+    /// The most samples kept, from the views that read this stream.
+    capacity: usize,
 }
 
 impl<F> Stream<F> {
@@ -163,8 +179,10 @@ impl<F: FramePayload> Sync<F> {
                 spec,
                 samples: VecDeque::new(),
                 irregular: false,
+                regular_run: 0,
                 stalled: false,
                 placeholder: None,
+                capacity: MIN_SAMPLES,
             })
             .collect();
         Self { streams, index, views: Vec::new() }
@@ -204,13 +222,27 @@ impl<F: FramePayload> Sync<F> {
             last_tick_us: None,
             pending: VecDeque::new(),
         });
+        self.size_streams();
         Ok(())
     }
 
     pub fn remove_view(&mut self, name: &str) -> bool {
         let before = self.views.len();
         self.views.retain(|v| v.spec.name != name);
+        self.size_streams();
         self.views.len() != before
+    }
+
+    /// A waiting tick reads the newest sample at or before it, so a stream holds what can
+    /// arrive during the longest wait of the views that read it.
+    fn size_streams(&mut self) {
+        for (i, stream) in self.streams.iter_mut().enumerate() {
+            let waits = self.views.iter().filter(|v| v.streams.contains(&i));
+            let longest_us = waits.map(|v| wait_budget_us(v.spec.period_us)).max().unwrap_or(0);
+            let arriving = longest_us / min_gap_us(stream.spec.period_us).max(1);
+            let needed = usize::try_from(arriving).unwrap_or(MAX_SAMPLES).saturating_add(2);
+            stream.capacity = needed.clamp(MIN_SAMPLES, MAX_SAMPLES);
+        }
     }
 
     pub fn wants(&self, stream: &str) -> bool {
@@ -264,11 +296,24 @@ impl<F: FramePayload> Sync<F> {
         };
         let timestamp_us = sample.timestamp_us;
         let stream = &mut self.streams[index];
+        if stream
+            .newest_us()
+            .is_some_and(|newest| newest.saturating_sub(timestamp_us) > TIMELINE_GAP_US)
+        {
+            log::warn!("'{name}' went back in time by more than 1 s: starting over on its clock");
+            self.clear();
+        }
+        let stream = &mut self.streams[index];
         if let Some(newest_us) = stream.newest_us() {
             if timestamp_us <= newest_us {
                 return Vec::new();
             }
-            if !stream.irregular && timestamp_us - newest_us < min_gap_us(stream.spec.period_us) {
+            let regular = timestamp_us - newest_us >= min_gap_us(stream.spec.period_us);
+            stream.regular_run = if regular { stream.regular_run.saturating_add(1) } else { 0 };
+            if stream.irregular && stream.regular_run >= REGULAR_RUN {
+                stream.irregular = false;
+            }
+            if !stream.irregular && !regular {
                 stream.irregular = true;
                 log::warn!(
                     "'{name}' sent two samples {} us apart, closer than its declared rate allows; \
@@ -279,18 +324,17 @@ impl<F: FramePayload> Sync<F> {
         }
         stream.stalled = false;
         stream.samples.push_back(sample);
-        if stream.samples.len() > MAX_SAMPLES {
+        if stream.samples.len() > stream.capacity {
             stream.samples.pop_front();
         }
 
         for view in self.views.iter_mut().filter(|v| v.ticker == index) {
-            let due = view
-                .last_tick_us
-                .is_none_or(|last| timestamp_us >= last + min_gap_us(view.spec.period_us));
+            let due = view.last_tick_us.is_none_or(|last| {
+                timestamp_us >= last.saturating_add(min_gap_us(view.spec.period_us))
+            });
             if due {
                 view.last_tick_us = Some(timestamp_us);
-                let wait_budget_us = (2 * view.spec.period_us).max(MIN_WAIT_BUDGET_US);
-                let deadline_us = now_us.saturating_add(wait_budget_us);
+                let deadline_us = now_us.saturating_add(wait_budget_us(view.spec.period_us));
                 view.pending.push_back(Tick { timestamp_us, deadline_us });
             }
         }
@@ -309,8 +353,10 @@ impl<F: FramePayload> Sync<F> {
                     let Some(newest_us) = s.newest_us() else {
                         return !s.stalled;
                     };
-                    let due_later = !s.irregular && newest_us + min_gap_us(s.spec.period_us) > t_us;
-                    !(newest_us > t_us || s.stalled || due_later)
+                    let next_us = newest_us.saturating_add(min_gap_us(s.spec.period_us));
+                    let due_later = !s.irregular && next_us > t_us;
+                    // Timestamps only rise, so nothing at or before the tick can still arrive.
+                    !(newest_us >= t_us || s.stalled || due_later)
                 };
                 if !expired && self.views[v].streams.iter().any(|&i| waiting(&self.streams[i])) {
                     break;
@@ -407,16 +453,16 @@ impl<F: FramePayload> Sync<F> {
 
     /// Keeps, per stream, the newest sample at or before the earliest tick that can still read it,
     /// and everything newer. With nothing pending, a view's next tick is no older than its ticker's
-    /// newest sample.
+    /// newest sample, and before the ticker's first sample it can be anywhere.
     fn prune(&mut self) {
         for i in 0..self.streams.len() {
             let bound_us = self
                 .views
                 .iter()
                 .filter(|v| v.streams.contains(&i))
-                .filter_map(|v| {
+                .map(|v| {
                     let pending = v.pending.front().map(|t| t.timestamp_us);
-                    pending.or(self.streams[v.ticker].newest_us())
+                    pending.or(self.streams[v.ticker].newest_us()).unwrap_or(0)
                 })
                 .min()
                 .unwrap_or(u64::MAX);
@@ -568,6 +614,77 @@ mod tests {
         let mut rig = Rig::new(vec![group("arm", 30, Drop)], vec![view("v", 30, &["arm"])]);
         assert_eq!(seen(rig.values("arm", 1000)), [obs("v", 1000, &[("arm", 1000, Live)])]);
         assert_eq!(seen(rig.values("arm", 1033)), [obs("v", 1033, &[("arm", 1033, Live)])]);
+    }
+
+    #[test]
+    fn an_irregular_ticker_does_not_wait_for_itself() {
+        let mut rig = Rig::new(vec![group("arm", 30, Drop)], vec![view("v", 30, &["arm"])]);
+        rig.values("arm", 1000);
+        assert!(rig.values("arm", 1010).is_empty(), "too soon for a tick");
+        assert_eq!(seen(rig.values("arm", 1040)), [obs("v", 1040, &[("arm", 1040, Live)])]);
+    }
+
+    #[test]
+    fn samples_before_the_first_tick_are_kept_for_it() {
+        let streams = vec![group("base", 10, Drop), camera("front", 30, Drop)];
+        let mut rig = Rig::new(streams, vec![view("v", 10, &["base", "front"])]);
+        rig.frame("front", 990);
+        rig.frame("front", 1023);
+        assert_eq!(
+            seen(rig.values("base", 1020)),
+            [obs("v", 1020, &[("base", 1020, Live), ("front", 990, Live)])]
+        );
+    }
+
+    #[test]
+    fn a_stream_that_goes_back_in_time_starts_over() {
+        let mut rig = Rig::new(vec![group("arm", 30, Drop)], vec![view("v", 30, &["arm"])]);
+        rig.values("arm", 500_000);
+        // Late by less than a second is only out of order.
+        assert!(rig.values("arm", 499_500).is_empty());
+        assert_eq!(seen(rig.values("arm", 1000)), [obs("v", 1000, &[("arm", 1000, Live)])]);
+        assert_eq!(seen(rig.values("arm", 1033)), [obs("v", 1033, &[("arm", 1033, Live)])]);
+
+        // One sample stamped at the end of time does not end the view.
+        rig.sync.push_values(PushValues {
+            group: "arm",
+            timestamp_us: u64::MAX,
+            values: vec![0.0, 0.0].into(),
+            now_us: 0,
+        });
+        assert_eq!(seen(rig.values("arm", 1066)), [obs("v", 1066, &[("arm", 1066, Live)])]);
+    }
+
+    #[test]
+    fn a_waiting_tick_keeps_its_sample_of_a_fast_stream() {
+        let streams = vec![group("arm", 100, Drop), camera("front", 30, Hold)];
+        let mut rig = Rig::new(streams, vec![view("v", 1, &["arm", "front"])]);
+        rig.frame("front", 960);
+        // The camera goes quiet, so the tick at 1000 waits its 2 s for it.
+        let during: Vec<_> = (0..200).flat_map(|i| rig.values("arm", 1000 + i * 10)).collect();
+        assert!(during.is_empty());
+        assert_eq!(
+            seen(rig.wake_at(2000))[0],
+            obs("v", 1000, &[("arm", 1000, Live), ("front", 960, Live)])
+        );
+    }
+
+    #[test]
+    fn a_stream_that_keeps_its_rate_again_is_trusted_again() {
+        let streams = vec![group("arm", 30, Drop), group("base", 10, Drop)];
+        let mut rig = Rig::new(streams, vec![view("v", 30, &["arm", "base"])]);
+        rig.values("base", 1000);
+        rig.values("base", 1010);
+        // base broke its spacing, so a tick waits for a newer base sample.
+        assert!(rig.values("arm", 1020).is_empty());
+        for i in 1..=30 {
+            rig.values("base", 1010 + i * 100);
+        }
+        // Thirty at the declared spacing later, "not due yet" holds again.
+        assert_eq!(
+            seen(rig.values("arm", 4020)),
+            [obs("v", 4020, &[("arm", 4020, Live), ("base", 4010, Live)])]
+        );
     }
 
     #[test]

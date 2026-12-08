@@ -35,15 +35,15 @@ use std::sync::Arc;
 
 pub use livekit_portal_wire as wire;
 pub use livekit_portal_wire::{
-    Codec, DType, Field, Group, Meta, PROTOCOL_VERSION, RobotSchema, Rpc, SchemaError,
-    StallBehavior, Video, View,
+    Codec, DType, Field, Group, Meta, PROTOCOL_VERSION, ParticipantSchema, RobotSchema, Rpc,
+    SchemaError, StallBehavior, Video, View,
 };
 
 pub use base::{SendKeypoint, SendTelemetry};
 pub use error::{PortalError, PortalResult};
 pub use frame::FramePayload;
 pub use io::{
-    Connect, Event, Input, OpId, Output, Packet, RobotInfo, RpcId, RpcRequest,
+    Connect, Event, Input, OpId, Output, Packet, ParticipantInfo, RobotInfo, RpcId, RpcRequest,
     SET_ACTIVE_OPERATOR_RPC, Step,
 };
 pub use keypoint::Keypoint;
@@ -143,7 +143,7 @@ impl<F: FramePayload> PortalCore<F> {
     pub fn perform_rpc(&mut self, input: PerformRpc) -> PortalResult<(OpId, Vec<Output<F>>)> {
         let PerformRpc { to, method, payload, timeout_ms, now_us } = input;
         let default = match self {
-            PortalCore::Robot(_) => self.active_operator(),
+            PortalCore::Robot(_) => self.get_active_operator(),
             PortalCore::Remote(_) => self.robot_identity(),
         };
         let base = self.base_mut();
@@ -163,20 +163,40 @@ impl<F: FramePayload> PortalCore<F> {
         self.base().role
     }
 
+    /// The operators or observers ready to be read, sorted by identity. Excludes this peer.
+    pub fn get_participants(&self, role: Role) -> Vec<Arc<ParticipantInfo>> {
+        self.base().participants(role)
+    }
+
+    /// An operator's or observer's own schema: its text and parsed form.
+    pub fn get_own_schema(&self) -> Option<(Arc<str>, Arc<ParticipantSchema>)> {
+        self.base().own_schema.as_ref().map(|own| (own.yaml.clone(), own.schema.clone()))
+    }
+
+    /// Every RPC this peer's schema declares.
+    pub fn declared_rpcs(&self) -> Vec<String> {
+        match self {
+            PortalCore::Robot(robot) => {
+                robot.schema().rpcs.iter().map(|r| r.name.clone()).collect()
+            }
+            PortalCore::Remote(remote) => {
+                let own = remote.base().own_schema.as_ref();
+                own.map(|o| o.schema.rpcs.iter().map(|r| r.name.clone()).collect())
+                    .unwrap_or_default()
+            }
+        }
+    }
+
     pub fn options(&self) -> &Options {
         &self.base().options
     }
 
-    pub fn local_identity(&self) -> Option<&str> {
+    pub fn identity(&self) -> Option<&str> {
         self.base().local_peer.as_deref()
     }
 
-    pub fn active_operator(&self) -> Option<PeerId> {
+    pub fn get_active_operator(&self) -> Option<PeerId> {
         self.base().roster.active_operator.clone()
-    }
-
-    pub fn operators(&self) -> Vec<PeerId> {
-        sorted(&self.base().roster.operators)
     }
 
     pub fn observers(&self) -> Vec<PeerId> {
@@ -188,11 +208,11 @@ impl<F: FramePayload> PortalCore<F> {
     }
 
     /// The robot's clock, as this peer estimates it.
-    pub fn now_us(&mut self, raw_us: u64) -> u64 {
+    pub fn get_time_us(&mut self, raw_us: u64) -> u64 {
         self.base_mut().clock.now(raw_us)
     }
 
-    pub fn time_synced(&self) -> bool {
+    pub fn is_time_synced(&self) -> bool {
         self.base().clock.is_synced()
     }
 
@@ -200,7 +220,7 @@ impl<F: FramePayload> PortalCore<F> {
         &self.base().metrics
     }
 
-    pub fn metrics(&self) -> PortalMetrics {
+    pub fn get_metrics(&self) -> PortalMetrics {
         let mut snapshot = self.base().metrics.snapshot();
         snapshot.time_sync = self.base().clock.metrics();
         snapshot

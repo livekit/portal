@@ -16,7 +16,7 @@ RUST_LOG=off python robot.py                 # silence it
 
 A healthy session at `info` goes quiet after the connect and track lines. A
 steady run of `warn` lines means a stream is under pressure. Warnings are
-throttled, so for totals read `peer.metrics()`
+throttled, so for totals read `peer.get_metrics()`
 ([Metrics](reference/api.md#metrics)).
 
 ## Symptoms
@@ -35,7 +35,7 @@ The operator connects and `on_observation` never fires.
    `NoRobot` with a [`version-mismatch`](#version-mismatch) line means the robot
    runs another Portal release. `RobotRejected` means its schema could not be
    fetched, did not parse, or differs from the one this peer was built with.
-2. **Does the view exist?** `[v.name for v in op.views()]` lists them. A schema
+2. **Does the view exist?** `[v.name for v in op.get_views()]` lists them. A schema
    with `views: []` has none. With several, pass the name:
    `op.on_observation(cb, view="policy")`.
 3. **Is every stream in the view arriving?** With the default
@@ -69,7 +69,7 @@ Fix the sender, raise `max_age_ms`, or set `stall_behavior` to `hold` or
 ### A frame or field is missing from an observation
 
 A `KeyError` on `obs.frames["cam1"]` or `obs.groups["arm"]` means the view's
-`include` does not list it. `op.robot.get_schema()` shows what the robot
+`include` does not list it. `op.get_robot_participant().get_schema()` shows what the robot
 declares.
 
 ### `add_view` raises
@@ -83,15 +83,15 @@ names a group or camera the robot lacks, or a `tick` that is not in `include`.
 1. **Is the sender the active operator?** Inactive operators get no error.
 
    ```python
-   print(op.active_operator())
-   await op.set_active_operator(op.local_identity())
+   print(op.get_active_operator())
+   await op.set_active_operator(op.identity)
    ```
 
 2. **Are the actions too old?** The robot drops an action older than its
    group's `max_age_ms`. Check `transport.actions_dropped_stale` on the robot.
    The default is two periods, 66 ms at 30 Hz, tight across regions. See
    [The action deadman](05-tuning.md#the-action-deadman).
-3. **Does the robot know the sender?** `robot.operators()` must list it. If
+3. **Does the robot know the sender?** `robot.get_operator_participants()` must list it. If
    not, look for [`version-mismatch`](#version-mismatch). If it does, look for
    [`schema-mismatch`](#schema-mismatch).
 4. **Did the robot register `on_action`,** or does it poll `get_action()`?
@@ -136,7 +136,7 @@ A yaml written for v0.3 fails this way. See
 syncs to the robot, so start the robot first and give every peer the same E2EE
 key and Portal version.
 
-In `metrics().time_sync`, a large `uncertainty_us` means a slow link, not a
+In `get_metrics().time_sync`, a large `uncertainty_us` means a slow link, not a
 bug. A steady climb of `samples_rejected` followed by a `resyncs` increment
 means the robot's clock moved.
 
@@ -196,7 +196,7 @@ checkout that has not run `bash scripts/build_ffi_python.sh release`.
 
 The first is on an operator or observer, and `find_robot_participant()` raises
 `RobotRejected` with the same reason. For a difference, update the local yaml
-or drop the `schema=` argument. For a fetch failure, check that the server has
+or drop the `robot_schema=` argument. For a fetch failure, check that the server has
 [data blobs enabled](#connect-fails-with-the-schema-was-not-stored). The second
 is on the robot, after a reconnect.
 
@@ -226,7 +226,7 @@ Portal release on every peer.
 ```
 
 The robot came back with a different schema, and a view this peer added no
-longer fits. Add it again with names from `op.robot.get_schema()`.
+longer fits. Add it again with names from `op.get_robot_participant().get_schema()`.
 
 ### saturated
 

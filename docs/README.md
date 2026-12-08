@@ -29,7 +29,9 @@ Read the pages in order the first time. Each one assumes the ones before it.
 ## Reference
 
 - [API](reference/api.md). Every class, method and callback, including
-  [RPC](reference/api.md#rpc) and [metrics](reference/api.md#metrics).
+  [RPC](reference/api.md#rpc), the
+  [code environment](reference/api.md#code-environment) and
+  [metrics](reference/api.md#metrics).
 - [Schema](reference/schema.md). Every key of the robot's yaml.
 - [Synchronization](reference/synchronization.md). How a view builds an
   observation.

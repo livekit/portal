@@ -67,7 +67,7 @@ async def test_one_run_is_thinned_per_group_ticked_per_view_and_synced_as_of(pai
     await _run_robot(pair.robot)
 
     heard = Counter(s.group for s in states)
-    sent = pair.robot.metrics().transport
+    sent = pair.robot.get_metrics().transport
     assert 10 * SECONDS <= sent.frames_sent["front"] <= 37.5 * SECONDS + 1
     # Both groups together: 50 + 10 Hz, or up to 62.5 + 12.5.
     assert 60 * 0.8 <= _rate(sent.states_sent) <= 75.5
@@ -79,7 +79,7 @@ async def test_one_run_is_thinned_per_group_ticked_per_view_and_synced_as_of(pai
     assert 30 <= _rate(seen["fast"]) <= _ceiling(50), seen
     assert 6 <= _rate(seen["policy"]) <= _ceiling(10), seen
     assert 3 <= _rate(seen["mine"]) <= _ceiling(5), seen
-    assert pair.operator.metrics().sync.observations_emitted == sum(seen.values())
+    assert pair.operator.get_metrics().sync.observations_emitted == sum(seen.values())
 
     assert len(observations) >= 6 * SECONDS
     stamps = {
@@ -104,7 +104,7 @@ async def test_without_views_the_default_view_holds_everything(pair):
         videos=[video("front")],
     )
     await pair.start()
-    assert pair.operator.views() == [View("default", 50.0, ["arm", "base", "front"])]
+    assert pair.operator.get_views() == [View("default", 50.0, ["arm", "base", "front"])]
 
     def send():
         pair.robot.send_state({"j": 1.0, "vx": 2.0})
@@ -123,7 +123,7 @@ async def test_an_empty_views_list_leaves_only_the_raw_streams(pair):
     )
     await pair.start()
     op = pair.operator
-    assert op.views() == []
+    assert op.get_views() == []
     observations, drops, states, frames = [], [], [], []
     op.on_observation(observations.append)
     op.on_observation_dropped(drops.append)
@@ -141,7 +141,7 @@ async def test_an_empty_views_list_leaves_only_the_raw_streams(pair):
     assert op.get_video_frame("front").timestamp_us >= picture.timestamp_us
     assert op.get_state("arm") is not None
     assert observations == [] and drops == [] and op.get_observation() is None
-    assert op.metrics().sync.observations_emitted == 0
+    assert op.get_metrics().sync.observations_emitted == 0
 
 
 async def test_a_peer_receives_only_the_groups_it_reads(pair):
@@ -163,24 +163,24 @@ async def test_views_can_be_added_replaced_and_removed(pair):
     pair.schema = ROBOT
     await pair.start()
     op = pair.operator
-    fast, policy = op.views()
+    fast, policy = op.get_views()
     assert (fast.name, policy.name) == ("fast", "policy")
     send = lambda: pair.robot.send_state({"j1": 1.0, "j2": 2.0, "vx": 3.0})  # noqa: E731
 
     op.add_view("mine", rate=5, include=["base"])
-    assert op.views() == [fast, policy, View("mine", 5.0, ["base"])]
+    assert op.get_views() == [fast, policy, View("mine", 5.0, ["base"])]
     assert await pump(send, lambda: op.get_observation("mine"))
     assert op.get_observation("mine").state == {"vx": 3.0}
 
     assert op.get_observation("policy") is None
     op.add_view("policy", rate=10, include=["arm", "base"])
-    assert [v.name for v in op.views()] == ["fast", "mine", "policy"]
+    assert [v.name for v in op.get_views()] == ["fast", "mine", "policy"]
     assert await pump(send, lambda: op.get_observation("policy"))
     assert op.get_observation("policy").frames == {}
 
     op.remove_view("policy")
     op.remove_view("mine")
-    assert op.views() == [fast, policy]
+    assert op.get_views() == [fast, policy]
     seen = []
     op.on_observation(lambda o: seen.append(o.view))
     await pump(send, lambda: False, timeout_s=0.5)
@@ -195,13 +195,13 @@ async def test_invalid_views_are_refused(pair):
         op.add_view("bad", rate=5, include=["leg"])
     with pytest.raises(PortalError.InvalidView, match="`include` is empty"):
         op.add_view("bad", rate=5, include=[])
-    with pytest.raises(PortalError.InvalidView, match="`rate` must be above 0"):
+    with pytest.raises(PortalError.InvalidView, match="`rate` must be from 0.01 to 10000"):
         op.add_view("bad", rate=0, include=["arm"])
     with pytest.raises(PortalError.UnknownView):
         op.remove_view("bad")
     with pytest.raises(PortalError.UnknownView):
         op.remove_view("fast")
-    assert [v.name for v in op.views()] == ["fast", "policy"]
+    assert [v.name for v in op.get_views()] == ["fast", "policy"]
 
 
 async def test_a_view_needs_the_robot_to_be_found(pair):
@@ -212,7 +212,7 @@ async def test_a_view_needs_the_robot_to_be_found(pair):
         peer.add_view("mine", rate=10, include=["base"])
     await pair.add(peer, "observer")
     peer.add_view("mine", rate=10, include=["base"])
-    assert [v.name for v in peer.views()] == ["fast", "policy", "mine"]
+    assert [v.name for v in peer.get_views()] == ["fast", "policy", "mine"]
 
 
 async def test_callbacks_by_view_and_for_every_view(pair):
@@ -234,7 +234,7 @@ async def test_frames_beyond_a_cameras_rate_are_skipped(pair):
     frames = []
     pair.operator.on_video_frame("slow", lambda track, f: frames.append(f.timestamp_us))
     await pump(lambda: pair.robot.send_video_frame("slow", frame()), lambda: False, timeout_s=2)
-    assert 8 <= pair.robot.metrics().transport.frames_sent["slow"] <= 13
+    assert 8 <= pair.robot.get_metrics().transport.frames_sent["slow"] <= 13
     assert await wait_for(lambda: len(frames) >= 3)
     gaps = [b - a for a, b in zip(frames, frames[1:])]
     assert min(gaps) >= 0.8 * 200_000
@@ -251,7 +251,7 @@ async def test_a_view_ticks_on_the_stream_it_names(pair):
     )
     await pair.start()
     op = pair.operator
-    assert [(v.name, v.tick) for v in op.views()] == [("by_arm", None), ("by_cam", "front")]
+    assert [(v.name, v.tick) for v in op.get_views()] == [("by_arm", None), ("by_cam", "front")]
     pair.robot.send_state({"j1": 1.0, "j2": 2.0})
     send = lambda: pair.robot.send_video_frame("front", frame())  # noqa: E731
     assert await pump(send, lambda: op.get_observation("by_cam"))

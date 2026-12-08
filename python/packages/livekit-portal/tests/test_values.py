@@ -167,7 +167,7 @@ def test_frames_are_checked_before_they_are_sent():
 
 def test_each_role_has_only_its_own_methods():
     robot, operator, observer = Robot(SCHEMA), Operator(), Observer()
-    for name in ("send_state", "send_video_frame", "get_schema"):
+    for name in ("send_state", "send_video_frame"):
         assert hasattr(robot, name) and not hasattr(operator, name) and not hasattr(observer, name)
     for name in ("get_observation", "add_view", "find_robot_participant", "on_state"):
         assert not hasattr(robot, name) and hasattr(operator, name) and hasattr(observer, name)
@@ -192,12 +192,11 @@ def test_a_peer_that_never_connected_answers_with_nothing():
     assert op.get_state("arm") is None and op.get_video_frame("cam") is None
     assert op.get_action() == {} and op.get_action("arm") is None
     assert op.get_telemetry("robot") is None
-    assert (op.local_identity(), op.active_operator(), op.operators(), op.observers()) == (
-        None, None, [], [],
-    )
-    assert not op.time_synced()
-    assert abs(op.now_us() - time.time() * 1e6) < 1e6, "local time until the first sync"
-    m = op.metrics()
+    assert (op.identity, op.get_active_operator()) == (None, None)
+    assert op.get_operator_participants() == [] and op.get_observer_participants() == []
+    assert not op.is_time_synced()
+    assert abs(op.get_time_us() - time.time() * 1e6) < 1e6, "local time until the first sync"
+    m = op.get_metrics()
     assert (m.transport.states_received, m.sync.observations_emitted) == (0, 0)
     assert Robot(SCHEMA).get_action() == {}
 
@@ -214,7 +213,7 @@ def test_sending_before_the_robot_is_known_fails():
 
 def test_recording_needs_the_robot_first():
     observer = Observer()
-    assert observer.metrics().observer.recording is False
+    assert observer.get_metrics().observer.recording is False
     observer.stop_recording()
     with pytest.raises(RuntimeError, match="find_robot_participant"):
         observer.record_to(object())  # type: ignore[arg-type]

@@ -74,6 +74,10 @@ def new_room(prefix: str = "test") -> str:
     return f"{prefix}-{int(time.time() * 1000)}-{os.urandom(2).hex()}"
 
 
+def identities(participants) -> list:
+    return [p.identity for p in participants]
+
+
 async def wait_for(
     predicate,
     timeout_s: float = 15.0,
@@ -169,7 +173,7 @@ class Pair:
         self.found = await self.operator.find_robot_participant()
         if claim:
             await self.operator.set_active_operator("operator")
-            assert await wait_for(lambda: self.robot.active_operator() == "operator")
+            assert await wait_for(lambda: self.robot.get_active_operator() == "operator")
 
     async def observer(self, identity: str = "observer", **kwargs: Any) -> Observer:
         return await self.add(Observer(**kwargs), identity)

@@ -165,7 +165,7 @@ async def main() -> None:
     try:
         for i in range(RATE * 60):
             phase = i / RATE
-            ts = robot.now_us()   # one timestamp for the frame and the state read with it
+            ts = robot.get_time_us()   # one timestamp for the frame and the state read with it
             robot.send_video_frame("cam1", make_frame(phase), timestamp_us=ts)
             robot.send_state(
                 {"j1": math.sin(phase), "j2": math.cos(phase), "gripper": int(phase) % 2 == 0},
@@ -219,7 +219,7 @@ async def main() -> None:
 
     # The robot drops every action until an operator holds control. Forgetting
     # this is the most common first-run mistake.
-    await op.set_active_operator(op.local_identity())
+    await op.set_active_operator(op.identity)
 
     print("[operator] home ->", await op.perform_rpc("home"))
 

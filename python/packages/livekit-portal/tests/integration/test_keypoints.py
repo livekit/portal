@@ -21,7 +21,7 @@ import pytest
 
 from livekit.portal import PROTOCOL_VERSION, Keypoint, Operator, PortalError
 
-from .conftest import RawPeer, wait_for
+from .conftest import identities, wait_for, RawPeer
 
 pytestmark = pytest.mark.asyncio
 
@@ -37,9 +37,9 @@ async def _room(pair):
     heard: dict[str, list[Keypoint]] = {name: [] for name in peers}
     for name, peer in peers.items():
         peer.on_keypoint(lambda kp, name=name: heard[name].append(kp))
-    assert await wait_for(lambda: pair.robot.observers() == ["observer"])
-    assert await wait_for(lambda: {"operator", "op2"} <= set(pair.robot.operators()))
-    assert await wait_for(lambda: "observer" in pair.operator.observers())
+    assert await wait_for(lambda: identities(pair.robot.get_observer_participants()) == ["observer"])
+    assert await wait_for(lambda: {"operator", "op2"} <= set(identities(pair.robot.get_operator_participants())))
+    assert await wait_for(lambda: "observer" in identities(pair.operator.get_observer_participants()))
     return peers, heard
 
 
@@ -72,7 +72,7 @@ async def test_default_timestamp_is_on_the_robot_clock(pair):
     pair.robot.on_keypoint(lambda kp: heard.append(kp))
 
     await pair.operator.send_keypoint("recording", {"task_description": "t"})
-    robot_now = pair.robot.now_us()
+    robot_now = pair.robot.get_time_us()
 
     assert await wait_for(lambda: heard)
     assert abs(robot_now - heard[0].timestamp_us) < 50_000
@@ -115,7 +115,7 @@ async def test_strangers_and_garbage_are_ignored(pair):
     try:
         await stranger.connect()
         await peer.connect()
-        assert await wait_for(lambda: "raw-op" in pair.robot.operators())
+        assert await wait_for(lambda: "raw-op" in identities(pair.robot.get_operator_participants()))
         good = json.dumps({"type": "idle", "payload": {}, "timestamp_us": 1}).encode()
 
         await stranger.publish(KEYPOINT_TOPIC, good)

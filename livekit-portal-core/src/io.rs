@@ -14,12 +14,12 @@
 
 use std::sync::Arc;
 
-use livekit_portal_wire::RobotSchema;
+use livekit_portal_wire::{ParticipantSchema, RobotSchema};
 
 use crate::keypoint::Keypoint;
 use crate::rpc::RpcError;
 use crate::session::{PeerId, Presence};
-use crate::types::{Action, Observation, State, Telemetry};
+use crate::types::{Action, Observation, Role, State, Telemetry};
 
 /// Payload: the operator's identity, empty to clear.
 pub const SET_ACTIVE_OPERATOR_RPC: &str = "portal.set_active_operator";
@@ -114,6 +114,7 @@ pub enum Input<'a, F> {
         result: Result<&'a str, String>,
     },
     VideoFrame {
+        peer: &'a str,
         track: &'a str,
         frame: F,
     },
@@ -213,6 +214,18 @@ pub struct RobotInfo {
     pub schema: Arc<RobotSchema>,
 }
 
+/// An operator or observer, as any other peer sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParticipantInfo {
+    pub identity: PeerId,
+    pub role: Role,
+    /// `None` when it declared no schema, or its schema could not be read.
+    pub schema_name: Option<String>,
+    /// Exactly as the participant wrote it.
+    pub yaml: Option<Arc<str>>,
+    pub schema: Option<Arc<ParticipantSchema>>,
+}
+
 #[derive(Debug)]
 pub enum Event<F> {
     Action(Action),
@@ -238,6 +251,11 @@ pub enum Event<F> {
     RobotRejected {
         identity: PeerId,
         reason: String,
+    },
+    /// An operator or observer is ready to be read, or left (`None`).
+    ParticipantChanged {
+        identity: PeerId,
+        info: Option<Arc<ParticipantInfo>>,
     },
     /// Answers `perform_rpc` or `set_active_operator`.
     RpcResult {

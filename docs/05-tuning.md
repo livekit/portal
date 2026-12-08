@@ -137,7 +137,7 @@ action group.
 
 ## Check what is happening
 
-| Compare, from `peer.metrics()` | Tells you |
+| Compare, from `peer.get_metrics()` | Tells you |
 |---|---|
 | `sync.observations_emitted` per second against the view rates | Whether views tick as declared. |
 | `sync.observations_dropped` against `observations_emitted` | How often a `drop` stream was stale. |

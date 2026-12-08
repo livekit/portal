@@ -86,12 +86,12 @@ def _record(tmp_path, jpeg_quality=95):
     sink = RrdSink(tmp_path, jpeg_quality=jpeg_quality)
     sink.open(SessionInfo(
         session="lab room/1",
-        local_identity="recorder",
+        identity="recorder",
         schema=RobotSchema.parse(YAML),
         raw_schema=YAML,
         time_sync_source=TimeSyncSource.SYSTEM,
         started_at_us=1_790_000_000 * US,
-        now_us=lambda: 9 * US,
+        get_time_us=lambda: 9 * US,
     ))
     sink.write_state(State("arm", {"shoulder": 0.5, "elbow": -1.0}, 1 * US))
     sink.write_state(State("gripper", {"closed": True}, 1 * US + 500))
@@ -107,7 +107,7 @@ def _record(tmp_path, jpeg_quality=95):
     sink.write_telemetry(
         Telemetry(values={"power/battery_v": 24.5}, timestamp_us=1 * US, sender="robot")
     )
-    sink.write_metrics(Operator().metrics())
+    sink.write_metrics(Operator().get_metrics())
     sink.close()
     return sink.path, _read(sink.path)
 

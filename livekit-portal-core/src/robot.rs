@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use livekit_portal_wire::{
@@ -51,11 +51,18 @@ pub struct SendVideoFrame<'a> {
     pub now_us: u64,
 }
 
-/// Waiting for the attribute write to land.
+/// A write of the pointer to the room.
 struct SetActive {
+    id: OpId,
     identity: Option<PeerId>,
-    prev: Option<PeerId>,
     caller: Option<RpcId>,
+}
+
+struct LatestAction {
+    action: Action,
+    /// The earlier of its timestamp and its arrival, so one stamped ahead of this clock still
+    /// ages out.
+    fresh_from_us: u64,
 }
 
 /// From a caller not yet in the rosters.
@@ -75,10 +82,12 @@ pub struct RobotCore<F> {
     /// Per camera, to thin to its rate.
     video_sent_us: HashMap<String, u64>,
     /// Per group, from the active operator.
-    latest_actions: HashMap<String, Action>,
+    latest_actions: HashMap<String, LatestAction>,
     /// Warned once about tagging another schema.
     schema_warned: Vec<PeerId>,
-    setting_active: HashMap<OpId, SetActive>,
+    /// Oldest first. Only the first is in flight, so the room and this robot see them land in
+    /// the same order.
+    setting_active: VecDeque<SetActive>,
     waiting_rpcs: Vec<WaitingRpc>,
 }
 
@@ -105,7 +114,7 @@ impl<F> RobotCore<F> {
             video_sent_us: HashMap::new(),
             latest_actions: HashMap::new(),
             schema_warned: Vec::new(),
-            setting_active: HashMap::new(),
+            setting_active: VecDeque::new(),
             waiting_rpcs: Vec::new(),
         })
     }
@@ -189,8 +198,11 @@ impl<F> RobotCore<F> {
                 self.announce_schema();
             }
             Input::Wake => self.base.on_wake(),
-            // The robot fetches no schema and receives no video.
-            Input::Schema { .. } | Input::VideoFrame { .. } => {}
+            Input::Schema { peer, name, result } => {
+                self.base.on_participant_schema(peer, name, result);
+            }
+            // The robot receives no video.
+            Input::VideoFrame { .. } => {}
         }
         self.finish()
     }
@@ -220,7 +232,8 @@ impl<F> RobotCore<F> {
         let video = self.schema.video(track).ok_or_else(unknown)?;
         let timestamp_us = self.base.stamp(timestamp_us, now_us);
         let last = self.video_sent_us.get(track).copied();
-        if last.is_some_and(|last| timestamp_us < last + min_gap_us(video.period_us())) {
+        let gap = min_gap_us(video.period_us());
+        if last.is_some_and(|last| (last..last + gap).contains(&timestamp_us)) {
             return Ok(None);
         }
         self.video_sent_us.insert(track.to_string(), timestamp_us);
@@ -233,11 +246,11 @@ impl<F> RobotCore<F> {
         let schema = &self.schema;
         self.latest_actions
             .iter()
-            .filter(|(group, action)| {
+            .filter(|(group, latest)| {
                 let max_age_us = schema.action_group(group).map_or(0, |g| g.max_age_us());
-                now_us.saturating_sub(action.timestamp_us) <= max_age_us
+                now_us.saturating_sub(latest.fresh_from_us) <= max_age_us
             })
-            .map(|(group, action)| (group.clone(), action.clone()))
+            .map(|(group, latest)| (group.clone(), latest.action.clone()))
             .collect()
     }
 
@@ -292,7 +305,8 @@ impl<F> RobotCore<F> {
         }
         if self.base.roster_events.iter().any(|e| matches!(e, RosterEvent::OperatorLeft(_))) {
             let roster = &self.base.roster;
-            self.latest_actions.retain(|_, action| roster.operators.contains(&action.sender));
+            self.latest_actions
+                .retain(|_, latest| roster.operators.contains(&latest.action.sender));
         }
         let (schema, name) = (&self.schema, self.schema_name.as_str());
         self.base.reconcile(|roster, wanted| {
@@ -357,7 +371,9 @@ impl<F> RobotCore<F> {
             sender: peer.to_string(),
             active: true,
         };
-        self.latest_actions.insert(group.name.clone(), action.clone());
+        let fresh_from_us = timestamp_us.min(received_at_us);
+        let latest = LatestAction { action: action.clone(), fresh_from_us };
+        self.latest_actions.insert(group.name.clone(), latest);
         self.base.emit(Event::Action(action));
     }
 
@@ -380,22 +396,33 @@ impl<F> RobotCore<F> {
     /// The pointer moves once the attribute write lands, so every peer sees the value the robot
     /// acts on.
     fn change_active_operator(&mut self, identity: Option<PeerId>, caller: Option<RpcId>) -> OpId {
-        let prev = self.base.roster.active_operator.clone();
-        let presence = Presence { active_operator: identity.clone(), ..self.local_presence() };
         let id = self.base.next_op();
-        self.setting_active.insert(id, SetActive { identity, prev, caller });
-        self.base.out.push(Output::SetPresence { id: Some(id), presence });
+        self.setting_active.push_back(SetActive { id, identity, caller });
+        if self.setting_active.len() == 1 {
+            self.write_active_operator();
+        }
         id
     }
 
+    fn write_active_operator(&mut self) {
+        let Some(SetActive { id, identity, .. }) = self.setting_active.front() else {
+            return;
+        };
+        let presence = Presence { active_operator: identity.clone(), ..self.local_presence() };
+        self.base.out.push(Output::SetPresence { id: Some(*id), presence });
+    }
+
     fn on_presence_set(&mut self, id: OpId, result: Result<(), String>) {
-        let Some(SetActive { identity, prev, caller }) = self.setting_active.remove(&id) else {
+        if self.setting_active.front().map(|write| write.id) != Some(id) {
+            return;
+        }
+        let Some(SetActive { identity, caller, .. }) = self.setting_active.pop_front() else {
             return;
         };
         let reply = match result {
             Ok(()) => {
-                self.base.roster.active_operator = identity.clone();
-                if prev != identity {
+                if self.base.roster.active_operator != identity {
+                    self.base.roster.active_operator = identity.clone();
                     self.latest_actions.clear();
                     self.base.emit(Event::ActiveOperatorChanged(identity));
                 }
@@ -411,5 +438,6 @@ impl<F> RobotCore<F> {
             // The robot's own call.
             None => self.base.emit(Event::RpcResult { id, result: reply }),
         }
+        self.write_active_operator();
     }
 }

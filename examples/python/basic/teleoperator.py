@@ -18,7 +18,7 @@ async def main() -> None:
     print(f"[teleoperator] found {robot.identity}: views {list(schema.views)}, rpcs {list(schema.rpcs)}")
 
     # The robot ignores everyone until someone takes control.
-    await op.set_active_operator(op.local_identity())
+    await op.set_active_operator(op.identity)
     await op.perform_rpc("say", payload="hello")
 
     rate = int(view.rate)
@@ -34,7 +34,7 @@ async def main() -> None:
         if i % rate == 0:
             frame = obs.frames["cam1"]
             print(f"[teleoperator] {frame.width}x{frame.height} frame, state {obs.state}")
-            print_metrics("teleoperator", op.metrics())
+            print_metrics("teleoperator", op.get_metrics())
 
     await op.disconnect()
 

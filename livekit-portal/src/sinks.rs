@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use livekit_portal_core::keypoint::Keypoint;
 use livekit_portal_core::types::{Action, Observation, State, Telemetry, VideoFrameData};
@@ -61,9 +62,14 @@ impl<R> Default for Latest<R> {
 }
 
 impl<R: Clone> Latest<R> {
-    fn deliver(&self, key: &str, record: R, what: &str) {
+    /// `current` is asked under the lock `clear` takes, so a record from before a clear is
+    /// never stored after it.
+    fn deliver(&self, key: &str, record: R, what: &str, current: impl Fn() -> bool) {
         self.callback.fire(&record, what);
-        self.latest.lock().insert(key.to_string(), record);
+        let mut latest = self.latest.lock();
+        if current() {
+            latest.insert(key.to_string(), record);
+        }
     }
 
     pub fn get(&self, key: &str) -> Option<R> {
@@ -113,6 +119,11 @@ pub(crate) struct Sinks {
     pub active_operator_changed: Callback<Option<String>>,
     pub robot_changed: Callback<Option<Arc<RobotInfo>>>,
     pub robot: watch::Sender<RobotState>,
+    // Bumped whenever an operator or observer becomes readable or leaves.
+    pub participants: watch::Sender<u64>,
+    // Counts connections. What was received in an earlier one is delivered
+    // to callbacks and never kept for a getter.
+    session: AtomicU64,
 }
 
 impl Default for Sinks {
@@ -133,24 +144,50 @@ impl Default for Sinks {
             active_operator_changed: Callback::default(),
             robot_changed: Callback::default(),
             robot: watch::channel(RobotState::Unknown).0,
+            participants: watch::channel(0).0,
+            session: AtomicU64::new(0),
         }
     }
 }
 
 impl Sinks {
-    pub fn dispatch(&self, event: Event<VideoFrameData>) {
+    pub fn is_camera(&self, peer: &str, track: &str) -> bool {
+        matches!(&*self.robot.borrow(), RobotState::Ready(robot)
+            if robot.identity == peer && robot.schema.video(track).is_some())
+    }
+
+    pub fn session(&self) -> u64 {
+        self.session.load(Ordering::SeqCst)
+    }
+
+    /// Forgets what the getters hold, and refuses what is still on its way.
+    pub fn end_session(&self) {
+        self.session.fetch_add(1, Ordering::SeqCst);
+        self.clear_latest();
+    }
+
+    pub fn keep_video_frame(&self, session: u64, track: &str, frame: VideoFrameData) {
+        let mut latest = self.video_latest.lock();
+        if self.session() == session {
+            latest.insert(track.to_string(), frame);
+        }
+    }
+
+    /// `session` is the one the event was received in.
+    pub fn dispatch(&self, event: Event<VideoFrameData>, session: u64) {
+        let current = || self.session() == session;
         match event {
             Event::Action(action) => {
                 let group = action.group.clone();
-                self.action_by_group.deliver(&group, action, "action");
+                self.action_by_group.deliver(&group, action, "action", current);
             }
             Event::State(state) => {
                 let group = state.group.clone();
-                self.state_by_group.deliver(&group, state, "state");
+                self.state_by_group.deliver(&group, state, "state", current);
             }
             Event::Telemetry(telemetry) => {
                 let sender = telemetry.sender.clone();
-                self.telemetry_by_sender.deliver(&sender, telemetry, "telemetry");
+                self.telemetry_by_sender.deliver(&sender, telemetry, "telemetry", current);
             }
             Event::Observation(observation) => {
                 let view = observation.view.clone();
@@ -158,7 +195,7 @@ impl Sinks {
                 if let Some(callback) = callback {
                     callback.fire(&observation, "observation");
                 }
-                self.observation_by_view.deliver(&view, observation, "observation");
+                self.observation_by_view.deliver(&view, observation, "observation", current);
             }
             Event::ObservationDropped { view, timestamp_us, stream } => {
                 let drop = ObservationDrop { view, timestamp_us, stream };
@@ -188,6 +225,7 @@ impl Sinks {
             Event::RobotRejected { reason, .. } => {
                 self.robot.send_replace(RobotState::Rejected(reason));
             }
+            Event::ParticipantChanged { .. } => self.participants.send_modify(|n| *n += 1),
             Event::RpcResult { .. } => {}
         }
     }
@@ -222,7 +260,7 @@ mod tests {
             timestamp_us: 1,
             sender: "op".into(),
         };
-        sinks.dispatch(Event::Keypoint(keypoint));
+        sinks.dispatch(Event::Keypoint(keypoint), sinks.session());
     }
 
     #[test]
@@ -235,25 +273,25 @@ mod tests {
             timestamp_us: 1,
             sender: "op".into(),
         };
-        sinks.dispatch(Event::Keypoint(keypoint));
+        sinks.dispatch(Event::Keypoint(keypoint), sinks.session());
     }
 
     #[test]
     fn the_latest_slot_updates_even_if_the_callback_panics() {
         let sinks = Sinks::default();
         sinks.state_by_group.callback.set(|_| panic!("boom"));
-        sinks.dispatch(Event::State(state("arm", 7)));
+        sinks.dispatch(Event::State(state("arm", 7)), sinks.session());
         assert_eq!(sinks.state_by_group.get("arm").map(|s| s.timestamp_us), Some(7));
-        sinks.clear_latest();
+        sinks.end_session();
         assert!(sinks.state_by_group.get("arm").is_none());
     }
 
     #[test]
     fn latest_is_kept_per_key() {
         let sinks = Sinks::default();
-        sinks.dispatch(Event::State(state("arm", 1)));
-        sinks.dispatch(Event::State(state("base", 2)));
-        sinks.dispatch(Event::State(state("arm", 3)));
+        sinks.dispatch(Event::State(state("arm", 1)), sinks.session());
+        sinks.dispatch(Event::State(state("base", 2)), sinks.session());
+        sinks.dispatch(Event::State(state("arm", 3)), sinks.session());
         assert_eq!(sinks.state_by_group.get("arm").map(|s| s.timestamp_us), Some(3));
         assert_eq!(sinks.state_by_group.all().len(), 2);
     }
@@ -261,10 +299,13 @@ mod tests {
     #[test]
     fn a_new_robot_clears_what_was_latest() {
         let sinks = Sinks::default();
-        sinks.dispatch(Event::State(state("arm", 1)));
-        sinks.dispatch(Event::RobotChanged(None));
+        sinks.dispatch(Event::State(state("arm", 1)), sinks.session());
+        sinks.dispatch(Event::RobotChanged(None), sinks.session());
         assert!(sinks.state_by_group.get("arm").is_none());
-        sinks.dispatch(Event::RobotRejected { identity: "robot".into(), reason: "no".into() });
+        sinks.dispatch(
+            Event::RobotRejected { identity: "robot".into(), reason: "no".into() },
+            sinks.session(),
+        );
         assert!(matches!(&*sinks.robot.borrow(), RobotState::Rejected(reason) if reason == "no"));
     }
 }

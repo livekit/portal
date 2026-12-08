@@ -20,7 +20,7 @@ import pytest
 
 from livekit.portal import Operator
 
-from .conftest import FOREVER_MS, group, pump, schema, wait_for
+from .conftest import group, identities, pump, schema, wait_for, FOREVER_MS
 
 pytestmark = pytest.mark.asyncio
 
@@ -47,7 +47,7 @@ class Room:
             self.listeners[mode] = listener
         self.ran = []
         pair.robot.on_action(lambda a: self.ran.append((a.sender, a.active)))
-        assert await wait_for(lambda: len(self.listeners["all"].operators()) == 2)
+        assert await wait_for(lambda: len(identities(self.listeners["all"].get_operator_participants())) == 2)
         return self
 
     def send(self) -> None:
@@ -77,8 +77,8 @@ async def test_each_mode_hears_its_share(pair):
     assert listeners["none"].get_action() == {}
     assert listeners["all"].get_action("arm") is not None
 
-    assert listeners["none"].metrics().transport.actions_received == 0
-    assert listeners["all"].metrics().transport.actions_received > 0
+    assert listeners["none"].get_metrics().transport.actions_received == 0
+    assert listeners["all"].get_metrics().transport.actions_received > 0
     assert room.active.get_action() == {} and room.shadow.get_action() == {}
 
 
@@ -116,7 +116,7 @@ async def test_an_operator_hears_its_own_actions_as_others_would(pair):
     assert heard["all"].count(("op-all", False, {"close": True})) == 1
 
     await own["active"].set_active_operator("op-active")
-    assert await wait_for(lambda: own["active"].active_operator() == "op-active")
+    assert await wait_for(lambda: own["active"].get_active_operator() == "op-active")
     own["active"].send_action({"close": False}, group="gripper")
     assert await wait_for(lambda: ("op-active", True, {"close": False}) in heard["active"])
     await asyncio.sleep(0.3)
@@ -130,7 +130,7 @@ async def test_an_echo_carries_what_went_on_the_wire(pair):
     await pair.start()
     heard = []
     pair.operator.on_action(heard.append)
-    now = pair.operator.now_us()
+    now = pair.operator.get_time_us()
     pair.operator.send_action({"led": 300}, timestamp_us=now, in_reply_to_ts_us=now - 5)
     assert await wait_for(lambda: heard)
     echo = heard[0]

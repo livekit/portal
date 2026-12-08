@@ -81,7 +81,7 @@ async def test_drop_skips_the_observation_and_says_why(pair):
     before = len(observations)
     await stream.run(0.5)
     assert len(observations) == before
-    sync = pair.operator.metrics().sync
+    sync = pair.operator.get_metrics().sync
     assert sync.observations_dropped >= len(drops) > 0 and sync.held_observations_emitted == 0
     assert drops[-1].timestamp_us > observations[-1].timestamp_us
 
@@ -102,7 +102,7 @@ async def test_hold_delivers_the_last_sample_marked_held(pair):
     assert obs.groups["arm"].source == Source.LIVE
     assert obs.groups["arm"].timestamp_us == obs.timestamp_us
     assert drops == []
-    assert pair.operator.metrics().sync.held_observations_emitted > 0
+    assert pair.operator.get_metrics().sync.held_observations_emitted > 0
 
     stream.stalled = False
     assert await stream.until(lambda: observations[-1].groups["base"].source == Source.LIVE)
@@ -182,7 +182,7 @@ async def test_a_stalled_camera_is_omitted_as_a_placeholder(pair):
     assert len(placeholder.data) == W * H * 3 and placeholder.data != live.data
     assert observations[-1].groups["arm"].source == Source.LIVE
     assert drops == []
-    assert pair.operator.metrics().sync.frames_omitted["cam"] > 0
+    assert pair.operator.get_metrics().sync.frames_omitted["cam"] > 0
     assert pair.operator.get_video_frame("cam").source == Source.LIVE
 
     stream.stalled = False

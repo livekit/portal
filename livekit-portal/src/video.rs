@@ -227,6 +227,8 @@ impl FrameChannel {
 }
 
 pub(crate) struct VideoReceiverOptions {
+    /// Who publishes it.
+    pub peer: String,
     pub name: String,
     pub stream: NativeVideoStream,
     pub shared: Arc<Shared>,
@@ -240,12 +242,13 @@ pub(crate) struct VideoReceiver {
 
 impl VideoReceiver {
     pub fn spawn(options: VideoReceiverOptions) -> Self {
-        let VideoReceiverOptions { name, stream, shared, metrics } = options;
+        let VideoReceiverOptions { peer, name, stream, shared, metrics } = options;
         let channel = Arc::new(FrameChannel::new(RECV_CHANNEL_CAPACITY));
 
         let drain_channel = channel.clone();
         let drain_shared = shared.clone();
-        let drain_name = name.clone();
+        let (drain_peer, drain_name) = (peer.clone(), name.clone());
+        let session = shared.sinks.session();
         let drain_handle = tokio::spawn(async move {
             let mut stream = stream;
             let mut dropped_total: u64 = 0;
@@ -284,11 +287,11 @@ impl VideoReceiver {
 
                 metrics.record_received(timestamp_us, anchored_now_us());
 
-                drain_shared
-                    .sinks
-                    .video_latest
-                    .lock()
-                    .insert(drain_name.clone(), frame_data.clone());
+                // Ahead of the core, which may be behind on callbacks, so the same check
+                // as the core's: a camera is the robot's track, not one named like it.
+                if drain_shared.sinks.is_camera(&drain_peer, &drain_name) {
+                    drain_shared.sinks.keep_video_frame(session, &drain_name, frame_data.clone());
+                }
 
                 if drain_channel.push(frame_data) {
                     dropped_total += 1;
@@ -311,7 +314,7 @@ impl VideoReceiver {
 
         let process_handle = tokio::spawn(async move {
             while let Some(frame) = channel.recv().await {
-                shared.step(Input::VideoFrame { track: &name, frame });
+                shared.step(Input::VideoFrame { peer: &peer, track: &name, frame });
             }
         });
 

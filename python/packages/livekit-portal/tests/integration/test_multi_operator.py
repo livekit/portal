@@ -20,7 +20,7 @@ import pytest
 
 from livekit.portal import Operator, Robot
 
-from .conftest import FOREVER_MS, URL, group, pump, schema, wait_for
+from .conftest import group, identities, pump, schema, wait_for, FOREVER_MS, URL
 
 pytestmark = pytest.mark.asyncio
 
@@ -36,20 +36,20 @@ async def _room(pair, *names: str):
     ran = []
     pair.robot.on_action(lambda a: ran.append((a.sender, a.values["a"])))
     extra = [await pair.add(Operator(), name) for name in names]
-    assert await wait_for(lambda: len(pair.robot.operators()) == 1 + len(names))
+    assert await wait_for(lambda: len(identities(pair.robot.get_operator_participants())) == 1 + len(names))
     return extra, ran
 
 
 async def _everyone_sees(peers, identity) -> bool:
-    return await wait_for(lambda: all(p.active_operator() == identity for p in peers))
+    return await wait_for(lambda: all(p.get_active_operator() == identity for p in peers))
 
 
 async def test_without_an_active_operator_every_action_is_dropped(pair):
     _, ran = await _room(pair)
-    assert pair.robot.active_operator() is None and pair.operator.active_operator() is None
+    assert pair.robot.get_active_operator() is None and pair.operator.get_active_operator() is None
     await pump(lambda: pair.operator.send_action({"a": 1.0}), lambda: ran, timeout_s=0.5)
     assert ran == [] and pair.robot.get_action() == {}
-    assert pair.operator.metrics().transport.actions_sent > 0
+    assert pair.operator.get_metrics().transport.actions_sent > 0
 
 
 async def test_handoff_moves_whose_actions_run(pair):
@@ -119,10 +119,10 @@ async def test_a_token_can_seed_the_active_operator(pair):
     robot.on_action(lambda a: ran.append(a.sender))
     seeded = pair.token("robot", attributes={"lk.portal.active_operator": "operator"})
     await robot.connect(URL, seeded)
-    assert robot.active_operator() == "operator"
+    assert robot.get_active_operator() == "operator"
 
     op = await pair.add(Operator(), "operator")
-    assert await wait_for(lambda: op.active_operator() == "operator")
+    assert await wait_for(lambda: op.get_active_operator() == "operator")
     assert await pump(lambda: op.send_action({"a": 1.0}), lambda: ran)
 
 
@@ -135,11 +135,11 @@ async def test_the_pointer_survives_its_operator_leaving(pair):
 
     await pair.operator.disconnect()
     assert await wait_for(lambda: left == ["operator"])
-    assert pair.robot.active_operator() == "operator" and pair.robot.operators() == []
+    assert pair.robot.get_active_operator() == "operator" and identities(pair.robot.get_operator_participants()) == []
 
     back = await pair.add(Operator(), "operator")
     assert await wait_for(lambda: joined == ["operator"])
-    assert back.active_operator() == "operator"
+    assert back.get_active_operator() == "operator"
     assert await pump(lambda: back.send_action({"a": 7.0}), lambda: ran)
     assert ran[-1] == ("operator", 7.0)
 
@@ -157,7 +157,7 @@ async def test_the_robots_last_action_goes_when_control_is_taken_away(pair):
     await pair.operator.set_active_operator("operator")
     assert await pump(lambda: pair.operator.send_action({"a": 1.0}), lambda: pair.robot.get_action())
     await b.set_active_operator("op-b")
-    assert pair.robot.active_operator() == "op-b"
+    assert pair.robot.get_active_operator() == "op-b"
     assert pair.robot.get_action() == {}
 
 
@@ -165,22 +165,22 @@ async def test_rosters_list_operators_and_observers_apart(pair):
     (b,), _ = await _room(pair, "op-b")
     observer = await pair.observer()
     for peer in (pair.robot, pair.operator, b, observer):
-        own = peer.local_identity()
+        own = peer.identity
         assert await wait_for(
-            lambda: set(peer.operators()) == {"operator", "op-b"} - {own}
-            and peer.observers() == [o for o in ["observer"] if o != own]
+            lambda: set(identities(peer.get_operator_participants())) == {"operator", "op-b"} - {own}
+            and identities(peer.get_observer_participants()) == [o for o in ["observer"] if o != own]
         ), own
 
     await observer.disconnect()
     await b.disconnect()
     assert await wait_for(
-        lambda: pair.robot.operators() == ["operator"] and pair.robot.observers() == []
+        lambda: identities(pair.robot.get_operator_participants()) == ["operator"] and identities(pair.robot.get_observer_participants()) == []
     )
 
 
 async def test_the_robots_own_call_returns_with_the_change_made(pair):
     await pair.start(claim=False)
     await pair.robot.set_active_operator("operator")
-    assert pair.robot.active_operator() == "operator"
+    assert pair.robot.get_active_operator() == "operator"
     await pair.robot.set_active_operator(None)
-    assert pair.robot.active_operator() is None
+    assert pair.robot.get_active_operator() is None

@@ -57,12 +57,12 @@ def _session(fields=FIELDS, cameras=("wrist",), state=None) -> SessionInfo:
     }
     return SessionInfo(
         session="lab",
-        local_identity="recorder",
+        identity="recorder",
         schema=RobotSchema.parse(schema),
         raw_schema=json.dumps(schema),
         time_sync_source=TimeSyncSource.PORTAL,
         started_at_us=BASE_US,
-        now_us=lambda: BASE_US,
+        get_time_us=lambda: BASE_US,
     )
 
 

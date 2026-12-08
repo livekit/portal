@@ -64,7 +64,7 @@ class RrdSink:
     | `keypoints/<type>` | keypoint timestamp (`payload` as JSON, `sender`) | |
     | `telemetry/<sender>/<field>` | telemetry timestamp; `/` in a field name nests | |
     | `recorder/frames_dropped/<track>` | timestamp of a frame the recorder dropped | |
-    | `metrics/...` | observer's `now_us()` | |
+    | `metrics/...` | observer's `get_time_us()` | |
     | `portal/schema` | static: field order and dtypes, tracks, clock source | |
 
     `jpeg_quality=0` stores frames uncompressed.
@@ -88,7 +88,7 @@ class RrdSink:
         self.path = os.path.join(self.directory, f"{stem}.rrd")
         self._rec = rr.RecordingStream("livekit-portal", recording_id=stem)
         self._rec.save(self.path)
-        self._now_us = session.now_us
+        self._now_us = session.get_time_us
         schema = session.schema
 
         def fields(items) -> list:
@@ -100,7 +100,7 @@ class RrdSink:
         doc = {
             "version": SCHEMA_VERSION,
             "session": session.session,
-            "recorder": session.local_identity,
+            "recorder": session.identity,
             "started_at_us": session.started_at_us,
             "time_sync_source": session.time_sync_source.name.lower(),
             "state": fields(schema.state_fields().values()),

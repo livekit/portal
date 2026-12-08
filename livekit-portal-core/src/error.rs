@@ -36,6 +36,8 @@ pub enum PortalError {
 
     #[error("no peer in the room")]
     NoPeer,
+    #[error("no {role} '{identity}' in the room, or its schema has not arrived")]
+    NoParticipant { role: &'static str, identity: String },
 
     #[error(
         "the room has several remote participants and none is the obvious peer; pass the \

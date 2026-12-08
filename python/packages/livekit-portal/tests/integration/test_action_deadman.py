@@ -60,9 +60,9 @@ async def test_an_action_already_too_old_on_arrival_is_not_run(pair):
     ran = []
     pair.robot.on_action(ran.append)
     stale = lambda: pair.operator.send_action(  # noqa: E731
-        {"a": 1.0}, group="arm", timestamp_us=pair.operator.now_us() - 2 * MAX_AGE_MS * 1000
+        {"a": 1.0}, group="arm", timestamp_us=pair.operator.get_time_us() - 2 * MAX_AGE_MS * 1000
     )
-    dropped = lambda: pair.robot.metrics().transport.actions_dropped_stale  # noqa: E731
+    dropped = lambda: pair.robot.get_metrics().transport.actions_dropped_stale  # noqa: E731
     assert await pump(stale, dropped, interval_s=0.05)
     assert ran == [] and pair.robot.get_action() == {}
 

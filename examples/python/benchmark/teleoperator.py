@@ -17,7 +17,7 @@ async def main() -> None:
 
     await op.connect(settings.url, settings.token("teleoperator"))
     schema = (await op.find_robot_participant()).get_schema()
-    view = op.views()[0]
+    view = op.get_views()[0]
     action = dict.fromkeys(schema.action_fields(), 0.0)
 
     stats = Stats(
@@ -27,18 +27,18 @@ async def main() -> None:
         **{name: group.rate for name, group in schema.state.items()},
     )
 
-    # After the clock syncs, now_us() is on the robot's clock, so
+    # After the clock syncs, get_time_us() is on the robot's clock, so
     # `now - timestamp_us` is a one-way latency even across machines.
     def on_video_frame(_track: str, frame: VideoFrameData) -> None:
-        now = op.now_us()
+        now = op.get_time_us()
         stats["video"].record(now - frame.timestamp_us, now)
 
     def on_state(state: State) -> None:
-        now = op.now_us()
+        now = op.get_time_us()
         stats[state.group].record(now - state.timestamp_us, now)
 
     def on_observation(obs: Observation) -> None:
-        now = op.now_us()
+        now = op.get_time_us()
         stats["obs"].record(now - obs.timestamp_us, now)
         # A zero-latency policy: answer straight away.
         op.send_action(action, in_reply_to_ts_us=obs.timestamp_us)
@@ -47,15 +47,15 @@ async def main() -> None:
     op.on_state(on_state)
     op.on_observation(on_observation, view=view.name)
 
-    await op.set_active_operator(op.local_identity())
+    await op.set_active_operator(op.identity)
 
     await asyncio.sleep(settings.warmup)
     stats.reset()
     op.reset_metrics()
 
-    m = op.metrics()
-    while op.robot is not None:
-        m = op.metrics()
+    m = op.get_metrics()
+    while op.get_robot_participant() is not None:
+        m = op.get_metrics()
         stats.print_live()
         await asyncio.sleep(1)
 

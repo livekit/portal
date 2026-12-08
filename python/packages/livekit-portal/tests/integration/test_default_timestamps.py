@@ -38,11 +38,11 @@ async def _start(pair) -> None:
 async def test_default_action_timestamp_is_on_the_robot_clock(pair):
     await _start(pair)
     received = []
-    pair.robot.on_action(lambda a: received.append((a.timestamp_us, pair.robot.now_us())))
+    pair.robot.on_action(lambda a: received.append((a.timestamp_us, pair.robot.get_time_us())))
     assert await pump(lambda: pair.operator.send_action({"a": 1.0}), lambda: received)
     sent_ts, robot_now = received[0]
     assert 0 <= robot_now - sent_ts < 100_000
-    assert pair.robot.metrics().transport.actions_dropped_stale == 0
+    assert pair.robot.get_metrics().transport.actions_dropped_stale == 0
 
 
 async def test_default_state_and_frame_timestamps_are_the_robots_now(pair):
@@ -57,17 +57,17 @@ async def test_default_state_and_frame_timestamps_are_the_robots_now(pair):
 
     assert await pump(send, lambda: len(states) >= 20 and frames)
     assert all(b > a for a, b in zip(states, states[1:])), "strictly increasing"
-    now = pair.robot.now_us()
+    now = pair.robot.get_time_us()
     assert 0 <= now - states[-1] < 500_000
     assert 0 <= now - frames[-1] < 1_000_000
-    assert 0 <= pair.operator.now_us() - states[-1] < 500_000
+    assert 0 <= pair.operator.get_time_us() - states[-1] < 500_000
 
 
 async def test_explicit_timestamps_pass_through(pair):
     await _start(pair)
     received = []
     pair.robot.on_action(received.append)
-    ts = pair.robot.now_us() + 250_000
+    ts = pair.robot.get_time_us() + 250_000
     replies = iter(range(654_321, 10**9, 50_000))
     sent = []
 
@@ -94,6 +94,6 @@ async def test_in_reply_to_is_the_exact_observation_timestamp(pair):
 
     assert await pump(tick, lambda: actions)
     assert actions[0] in answered
-    assert await wait_for(lambda: pair.robot.metrics().policy.correlated_received > 0)
-    assert await wait_for(lambda: pair.robot.metrics().policy.e2e_us_p50 is not None)
-    assert 0 < pair.robot.metrics().policy.e2e_us_p50 < 2_000_000
+    assert await wait_for(lambda: pair.robot.get_metrics().policy.correlated_received > 0)
+    assert await wait_for(lambda: pair.robot.get_metrics().policy.e2e_us_p50 is not None)
+    assert 0 < pair.robot.get_metrics().policy.e2e_us_p50 < 2_000_000

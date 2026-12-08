@@ -91,7 +91,7 @@ enum Delivery {
     Frame { peer: String, track: String, timestamp_us: u64, payload: Vec<u8> },
     Packet { kind: livekit_portal_core::Packet, from: String, payload: Vec<u8> },
     Schema { peer: String, name: String, result: Result<String, String> },
-    Video { track: String, frame: Frame },
+    Video { peer: String, track: String, frame: Frame },
     RpcRequest { id: RpcId, method: String, from: String, payload: String },
     RpcResponse { id: OpId, result: Result<String, livekit_portal_core::RpcError> },
     PresenceSet { id: OpId },
@@ -131,7 +131,7 @@ impl Room {
     }
 
     fn remote(&mut self, id: &str, role: Role, options: Options) {
-        let init = RemoteInit { role, expected_yaml: None, options };
+        let init = RemoteInit { role, expected_yaml: None, own_yaml: None, options };
         self.join(id, Core::Remote(RemoteCore::new(init).unwrap()));
     }
 
@@ -364,8 +364,8 @@ impl Room {
                 let result = result.as_deref().map_err(|e| e.clone());
                 self.step(to, Input::Schema { peer: &peer, name: &name, result })
             }
-            Delivery::Video { track, frame } => {
-                self.step(to, Input::VideoFrame { track: &track, frame })
+            Delivery::Video { peer, track, frame } => {
+                self.step(to, Input::VideoFrame { peer: &peer, track: &track, frame })
             }
             Delivery::RpcRequest { id, method, from, payload } => {
                 let request = RpcRequest { id, method: &method, from: &from, payload: &payload };
@@ -396,7 +396,8 @@ impl Room {
         };
         for other in self.peers.keys().filter(|p| *p != robot).cloned().collect::<Vec<_>>() {
             let frame = Frame { timestamp_us, source: Source::Live };
-            self.send(&other, Delivery::Video { track: track.into(), frame });
+            let video = Delivery::Video { peer: robot.into(), track: track.into(), frame };
+            self.send(&other, video);
         }
     }
 
@@ -589,7 +590,7 @@ fn a_quiet_group_is_held_then_marked() {
     assert_eq!(sources.last(), Some(&Source::Held));
     let held = both.iter().find(|o| o.groups["base"].source == Source::Held).unwrap();
     assert!(held.timestamp_us - held.groups["base"].timestamp_us > 300 * MS);
-    assert!(room.core("op").metrics().sync.held_observations_emitted > 0);
+    assert!(room.core("op").get_metrics().sync.held_observations_emitted > 0);
 }
 
 #[test]
@@ -604,7 +605,7 @@ fn the_robot_executes_only_the_active_operator() {
 
     room.set_active_operator("robot", "op");
     room.run_for(20 * MS);
-    assert_eq!(room.core("shadow").active_operator().as_deref(), Some("op"));
+    assert_eq!(room.core("shadow").get_active_operator().as_deref(), Some("op"));
     room.run_for(40 * MS);
     room.send_action("op", &action(2.0)).unwrap();
     room.send_action("shadow", &action(9.0)).unwrap();
@@ -632,6 +633,77 @@ fn get_action_is_a_deadman_per_group() {
 }
 
 #[test]
+fn an_action_stamped_in_the_future_still_ages_out() {
+    let mut room = pair(Options::default());
+    room.set_active_operator("robot", "op");
+    room.run_for(20 * MS);
+    // An operator whose clock runs ahead, sending before its first sync.
+    let (now_us, values) = (room.now_us, action(1.0));
+    let input = SendAction {
+        values: &values,
+        group: None,
+        timestamp_us: Some(now_us + 3_600_000 * MS),
+        in_reply_to_ts_us: None,
+        now_us,
+    };
+    let out = room.core("op").remote().unwrap().send_action(input).unwrap();
+    room.execute("op", out);
+    room.run_for(20 * MS);
+    let now_us = room.now_us;
+    assert_eq!(room.core("robot").robot().unwrap().get_action(now_us).len(), 1);
+    room.run_for(100 * MS);
+    let now_us = room.now_us;
+    assert!(room.core("robot").robot().unwrap().get_action(now_us).is_empty());
+}
+
+#[test]
+fn pointer_writes_land_one_at_a_time_in_the_order_asked() {
+    let mut room = pair(Options::default());
+    let now_us = room.now_us;
+    let writes = |out: &[Output<Frame>]| {
+        out.iter().filter(|o| matches!(o, Output::SetPresence { .. })).count()
+    };
+    let robot = room.core("robot").robot().unwrap();
+    let (_, claim) = robot.set_active_operator(Some("op".into()), now_us).unwrap();
+    let (_, clear) = robot.set_active_operator(None, now_us).unwrap();
+    assert_eq!((writes(&claim), writes(&clear)), (1, 0), "the second waits for the first");
+    room.execute("robot", claim);
+    room.execute("robot", clear);
+    room.run_for(40 * MS);
+
+    assert_eq!(room.core("robot").get_active_operator(), None);
+    assert_eq!(room.core("op").get_active_operator(), None);
+    let changes: Vec<_> = room
+        .events("robot")
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::ActiveOperatorChanged(id) => Some(id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(changes, [Some("op".to_string()), None]);
+}
+
+#[test]
+fn a_camera_is_only_the_robots() {
+    let mut room = pair(Options::default());
+    room.run_for(100 * MS);
+    room.events("op");
+    let frames = |room: &mut Room| {
+        let events = room.events("op");
+        events.iter().filter(|e| matches!(e, Event::VideoFrame { .. })).count()
+    };
+    let frame = Frame { timestamp_us: room.now_us, source: Source::Live };
+    for peer in ["intruder", "robot"] {
+        let video =
+            Delivery::Video { peer: peer.into(), track: "front".into(), frame: frame.clone() };
+        room.send("op", video);
+        room.run_for(50 * MS);
+        assert_eq!(frames(&mut room), usize::from(peer == "robot"), "from {peer}");
+    }
+}
+
+#[test]
 fn an_observer_hands_control_over_and_sees_every_action() {
     let options = Options { action_subscription: ActionSubscription::All, ..Options::default() };
     let mut room = pair(Options::default());
@@ -641,7 +713,7 @@ fn an_observer_hands_control_over_and_sees_every_action() {
 
     room.set_active_operator("recorder", "op");
     room.run_for(50 * MS);
-    assert_eq!(room.core("robot").active_operator().as_deref(), Some("op"));
+    assert_eq!(room.core("robot").get_active_operator().as_deref(), Some("op"));
     assert!(
         room.events("recorder").iter().any(|e| matches!(e, Event::RpcResult { result: Ok(_), .. }))
     );
@@ -667,7 +739,7 @@ fn a_non_portal_peer_cannot_steer() {
         RpcRequest { id: rpc, method: SET_ACTIVE_OPERATOR_RPC, from: "stranger", payload: "op" };
     room.step("robot", Input::RpcRequest(request));
     room.run_for(2_000 * MS);
-    assert_eq!(room.core("robot").active_operator(), None);
+    assert_eq!(room.core("robot").get_active_operator(), None);
 }
 
 #[test]
@@ -704,6 +776,83 @@ fn a_late_joiner_and_a_restarted_robot() {
     assert!(default_view[0].groups.contains_key("leg"));
 }
 
+const POLICY_YAML: &str = r#"
+version: 2
+meta: { description: "A pick and place policy." }
+rpcs:
+  - name: run_task
+    meta: { description: "Run the policy on a task." }
+"#;
+
+fn identities(room: &mut Room, id: &str, role: Role) -> Vec<(String, Vec<String>)> {
+    let participants = room.core(id).get_participants(role);
+    participants
+        .iter()
+        .map(|p| {
+            let rpcs = p.schema.iter().flat_map(|s| s.rpcs.iter().map(|r| r.name.clone()));
+            (p.identity.clone(), rpcs.collect())
+        })
+        .collect()
+}
+
+#[test]
+fn operators_and_observers_describe_themselves_to_every_peer() {
+    let mut room = Room::new();
+    room.robot("robot", YAML);
+    room.remote("human", Role::Operator, Options::default());
+    let init = RemoteInit {
+        role: Role::Operator,
+        expected_yaml: None,
+        own_yaml: Some(POLICY_YAML.into()),
+        options: Options::default(),
+    };
+    let policy = RemoteCore::new(init).unwrap();
+    assert_eq!(Core::Remote(policy).declared_rpcs(), ["run_task"]);
+    let init = RemoteInit {
+        role: Role::Operator,
+        expected_yaml: None,
+        own_yaml: Some(POLICY_YAML.into()),
+        options: Options::default(),
+    };
+    room.join("policy", Core::Remote(RemoteCore::new(init).unwrap()));
+    room.remote("recorder", Role::Observer, Options::default());
+    room.run_for(100 * MS);
+
+    let with_rpc = ("policy".to_string(), vec!["run_task".to_string()]);
+    let human = ("human".to_string(), Vec::new());
+    for reader in ["robot", "human", "recorder"] {
+        let operators = identities(&mut room, reader, Role::Operator);
+        let expected: Vec<_> =
+            [human.clone(), with_rpc.clone()].into_iter().filter(|(id, _)| id != reader).collect();
+        assert_eq!(operators, expected, "as {reader} sees the operators");
+    }
+    assert_eq!(identities(&mut room, "human", Role::Observer), [("recorder".into(), vec![])]);
+    let policy = &room.core("human").get_participants(Role::Operator)[0];
+    assert_eq!(policy.schema.as_ref().unwrap().meta["description"], "A pick and place policy.");
+    assert_eq!(policy.yaml.as_deref(), Some(POLICY_YAML));
+
+    room.events("human");
+    room.leave("policy");
+    room.run_for(100 * MS);
+    assert!(identities(&mut room, "human", Role::Operator).is_empty());
+    assert!(room.events("human").iter().any(|e| matches!(
+        e,
+        Event::ParticipantChanged { identity, info: None } if identity == "policy"
+    )));
+}
+
+#[test]
+fn a_robot_schema_is_not_an_operators_schema() {
+    let init = RemoteInit {
+        role: Role::Operator,
+        expected_yaml: None,
+        own_yaml: Some(YAML.into()),
+        options: Options::default(),
+    };
+    let error = RemoteCore::<Frame>::new(init).err().unwrap().to_string();
+    assert!(error.contains("`state` section, which only a robot's schema may have"), "{error}");
+}
+
 #[test]
 fn an_unexpected_schema_is_rejected() {
     let mut room = Room::new();
@@ -712,6 +861,7 @@ fn an_unexpected_schema_is_rejected() {
     let init = RemoteInit {
         role: Role::Operator,
         expected_yaml: Some(expected),
+        own_yaml: None,
         options: Options::default(),
     };
     room.join("op", Core::Remote(RemoteCore::new(init).unwrap()));
@@ -725,6 +875,14 @@ fn an_unexpected_schema_is_rejected() {
     assert_eq!(identity, "robot");
     assert!(reason.contains("state group 'base': fields differ"), "{reason}");
     assert!(room.core("op").remote().unwrap().robot().is_none());
+
+    room.leave("robot");
+    room.run_for(20 * MS);
+    let events = room.events("op");
+    assert!(
+        events.iter().any(|e| matches!(e, Event::RobotChanged(None))),
+        "the rejection ends with the robot: {events:?}"
+    );
 }
 
 #[test]
@@ -810,6 +968,6 @@ fn keypoints_and_rpc_reach_the_obvious_peer() {
 fn clocks_sync_to_the_robot() {
     let mut room = pair(Options::default());
     room.run_for(3_000 * MS);
-    assert!(room.core("op").time_synced());
-    assert!(room.core("op").metrics().rtt.pongs_received > 0);
+    assert!(room.core("op").is_time_synced());
+    assert!(room.core("op").get_metrics().rtt.pongs_received > 0);
 }

@@ -78,5 +78,5 @@ async def test_without_the_same_key_the_robot_cannot_be_used(pair, role, robot_k
     # Which of the two it is depends on which timeout fires first.
     with pytest.raises((PortalError.TimeSyncTimeout, PortalError.NoRobot)):
         await peer.find_robot_participant(timeout=1.5)
-    assert not peer.time_synced()
+    assert not peer.is_time_synced()
     assert peer.get_observation() is None

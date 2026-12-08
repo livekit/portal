@@ -143,7 +143,7 @@ attribute on the robot. Any operator or observer moves it with
 - **Claim control before sending actions.** A new robot has no active operator
   and drops every action until one is set.
 - **Inactive operators get no error.** Their actions reach the robot and are
-  dropped. Check `op.active_operator()` or `on_active_operator_changed`.
+  dropped. Check `op.get_active_operator()` or `on_active_operator_changed`.
 - **There is no built-in priority.** The last accepted request wins. Use a
   [supervisor](#coordinate-more-operators) when one process should decide.
 - **Only Portal operators and observers may steer.** A participant with another
@@ -184,11 +184,11 @@ async def main() -> None:
     def on_keypoint(kp) -> None:
         if kp.type == "takeover":
             requests.put_nowait(kp.sender)
-        elif kp.type == "release" and kp.sender == obs.active_operator():
+        elif kp.type == "release" and kp.sender == obs.get_active_operator():
             requests.put_nowait(POLICY)
 
     def on_operator_left(identity: str) -> None:
-        if identity == obs.active_operator():
+        if identity == obs.get_active_operator():
             requests.put_nowait(POLICY if identity != POLICY else None)
 
     obs.on_keypoint(on_keypoint)
@@ -201,7 +201,8 @@ async def main() -> None:
     try:
         while True:
             driver = await requests.get()
-            if driver is not None and driver not in obs.operators():
+            operators = [p.identity for p in obs.get_operator_participants()]
+            if driver is not None and driver not in operators:
                 continue
             try:
                 await obs.set_active_operator(driver)

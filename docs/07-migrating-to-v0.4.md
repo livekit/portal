@@ -134,14 +134,14 @@ cfg.add_action_typed(...)
 op = Operator(cfg)
 op.on_observation(on_observation)
 await op.connect(url, token)
-await op.set_active_operator(op.local_identity())
+await op.set_active_operator(op.identity)
 
 # After
 op = Operator()
 op.on_observation(on_observation, view="policy")
 await op.connect(url, token)
 found = await op.find_robot_participant()     # fetches the robot's schema
-await op.set_active_operator(op.local_identity())
+await op.set_active_operator(op.identity)
 ```
 
 - The operator declares nothing. `found.get_schema()` has the groups, fields,
@@ -151,7 +151,7 @@ await op.set_active_operator(op.local_identity())
 - `add_view` works only after the robot is found. Before that it raises
   `PortalError.NoRobot`.
 - To keep the "both sides declare the schema" check, pass
-  `Operator(schema="portal.yaml")`. A robot whose groups or fields differ is
+  `Operator(robot_schema="portal.yaml")`. A robot whose groups or fields differ is
   rejected.
 
 ## 6. Port the observer
@@ -179,7 +179,11 @@ robot first. See [Recording](04-recording.md).
 | `Portal`, `PortalConfig`, `RobotConfig`, `OperatorConfig`, `ObserverConfig` | `Robot`, `Operator`, `Observer`. |
 | `add_state_typed`, `add_action_typed`, `add_video`, every `set_*` builder | The yaml, or a dict of the same shape. |
 | `set_e2ee_key`, `set_time_sync_source`, `set_action_subscription` | Constructor arguments: `e2ee_key=`, `time_sync_source=`, `action_subscription=`. |
-| `robot_identity()` | `find_robot_participant()`, or `op.robot.identity`. |
+| `robot_identity()` | `find_robot_participant()`, or `op.get_robot_participant().identity`. |
+| `active_operator()`, `views()`, `metrics()` | `get_active_operator()`, `get_views()`, `get_metrics()`. Every method that returns a value starts with `get_`. |
+| `now_us()`, `time_synced()` | `get_time_us()`, `is_time_synced()`. |
+| `local_identity()` | `identity`, an attribute. |
+| `operators()`, `observers()` | `get_operator_participants()`, `get_observer_participants()`: objects with `identity` and `get_schema()`. |
 | `DType`, `VideoCodec` enums | Lowercase strings in the schema: `f32`, `h264`. |
 | `FrameSource.STALE` | `Source.HELD`. |
 | `raw_values`, `raw_state` | Gone. Values are typed. |

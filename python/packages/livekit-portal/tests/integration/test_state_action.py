@@ -126,7 +126,7 @@ async def test_an_explicit_timestamp_is_the_samples_timestamp(pair):
     await pair.start()
     states = []
     pair.operator.on_state(states.append)
-    ts = pair.robot.now_us() + 1_000_000
+    ts = pair.robot.get_time_us() + 1_000_000
     assert await pump(
         lambda: pair.robot.send_state({"j1": 0.0, "j2": 0.0}, timestamp_us=ts), lambda: states
     )
@@ -152,7 +152,7 @@ async def test_bad_state_sends_raise_and_send_nothing(pair):
         send({"closed": 1, "force": 7})
     with pytest.raises(PortalError.DtypeMismatch, match="'force' is declared numeric"):
         send({"closed": True, "force": True})
-    assert pair.robot.metrics().transport.states_sent == 0
+    assert pair.robot.get_metrics().transport.states_sent == 0
 
 
 async def test_bad_action_sends_raise_on_the_operator(pair):
@@ -169,7 +169,7 @@ async def test_bad_action_sends_raise_on_the_operator(pair):
         send({"close": 1.0})
     with pytest.raises(PortalError.DtypeMismatch, match="'j1_cmd' is declared numeric"):
         send({"j1_cmd": True, "j2_cmd": 0.0})
-    assert pair.operator.metrics().transport.actions_sent == 0
+    assert pair.operator.get_metrics().transport.actions_sent == 0
 
 
 async def test_actions_span_groups_and_the_robot_reads_them_by_group(pair):
@@ -206,14 +206,14 @@ async def test_counters_follow_what_was_sent_and_received(pair):
     sample = {"j1": 0.5, "j2": -0.5, "closed": True, "force": 7}
     assert await pump(
         lambda: pair.robot.send_state(sample),
-        lambda: pair.operator.metrics().transport.states_received >= 4,
+        lambda: pair.operator.get_metrics().transport.states_received >= 4,
     )
-    sent = pair.robot.metrics().transport.states_sent
-    assert 4 <= pair.operator.metrics().transport.states_received <= sent
+    sent = pair.robot.get_metrics().transport.states_sent
+    assert 4 <= pair.operator.get_metrics().transport.states_received <= sent
     assert sent % 2 == 0
 
     pair.operator.reset_metrics()
-    assert pair.operator.metrics().transport.states_received == 0
+    assert pair.operator.get_metrics().transport.states_received == 0
 
 
 async def test_values_come_back_in_schema_order(pair):

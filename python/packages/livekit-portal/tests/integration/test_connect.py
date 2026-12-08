@@ -18,7 +18,7 @@ import pytest
 
 from livekit.portal import Operator, PortalError, Robot
 
-from .conftest import BASIC, URL, _make_token, new_room, wait_for
+from .conftest import _make_token, identities, new_room, wait_for, BASIC, URL
 
 pytestmark = pytest.mark.asyncio
 
@@ -29,7 +29,7 @@ async def test_connect_fails_without_metadata_grant():
     with pytest.raises(PortalError.Room, match="canUpdateOwnMetadata"):
         await robot.connect(URL, _make_token("robot", room, can_update_own_metadata=False))
     await robot.connect(URL, _make_token("robot", room))
-    assert robot.local_identity() == "robot"
+    assert robot.identity == "robot"
     await robot.disconnect()
 
 
@@ -43,7 +43,7 @@ async def test_connecting_twice_is_refused(pair):
 
 async def test_an_operator_can_arrive_before_the_robot(pair):
     op = await pair.add(Operator(), "operator", find=False)
-    assert op.robot is None and not op.time_synced()
+    assert op.get_robot_participant() is None and not op.is_time_synced()
     with pytest.raises(PortalError.NoRobot):
         await op.find_robot_participant(timeout=0.5)
     with pytest.raises(PortalError.NoRobot):
@@ -53,17 +53,17 @@ async def test_an_operator_can_arrive_before_the_robot(pair):
 
     await pair.start_robot()
     found = await op.find_robot_participant()
-    assert found.identity == "robot" and op.robot is found
-    assert op.time_synced()
-    assert await wait_for(lambda: pair.robot.operators() == ["operator"])
+    assert found.identity == "robot" and op.get_robot_participant() is found
+    assert op.is_time_synced()
+    assert await wait_for(lambda: identities(pair.robot.get_operator_participants()) == ["operator"])
 
 
 async def test_a_peer_can_reconnect_after_disconnecting(pair):
     await pair.start()
     await pair.operator.disconnect()
-    assert pair.operator.local_identity() is None
-    assert await wait_for(lambda: pair.robot.operators() == [])
+    assert pair.operator.identity is None
+    assert await wait_for(lambda: identities(pair.robot.get_operator_participants()) == [])
 
     await pair.operator.connect(URL, pair.token("operator"))
     assert (await pair.operator.find_robot_participant()).identity == "robot"
-    assert await wait_for(lambda: pair.robot.operators() == ["operator"])
+    assert await wait_for(lambda: identities(pair.robot.get_operator_participants()) == ["operator"])

@@ -25,7 +25,7 @@ async def main() -> None:
     rate = int(cam.rate)
     async for i in ticks(rate, settings.duration):
         # One call per tick with every field. Portal sends each group at its own rate.
-        ts = robot.now_us()
+        ts = robot.get_time_us()
         robot.send_video_frame("cam1", camera_frame(i / rate, cam.width, cam.height), timestamp_us=ts)
         robot.send_state(arm_state(i / rate), timestamp_us=ts)
 
@@ -34,7 +34,7 @@ async def main() -> None:
         action = robot.get_action().get("arm")
         if action and i % rate == 0:
             print(f"[robot] action from {action.sender}: {action.values}")
-            print_metrics("robot", robot.metrics())
+            print_metrics("robot", robot.get_metrics())
 
     await robot.disconnect()
 

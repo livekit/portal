@@ -23,14 +23,14 @@ async def main() -> None:
 
     def on_action(action: Action) -> None:
         # The teleoperator is synced to this clock, so these are true latencies.
-        now = robot.now_us()
+        now = robot.get_time_us()
         stats["action"].record(now - action.timestamp_us, now)
         stats["loop"].record(now - action.in_reply_to_ts_us, now)
 
     robot.on_action(on_action)
 
     await robot.connect(settings.url, settings.token("robot"))
-    while robot.active_operator() is None:
+    while robot.get_active_operator() is None:
         await asyncio.sleep(0.1)
 
     # Tick at the fastest rate. Portal thins each group and the camera to its own.
@@ -41,7 +41,7 @@ async def main() -> None:
             stats.reset()
             robot.reset_metrics()
 
-        ts = robot.now_us()
+        ts = robot.get_time_us()
         started = time.perf_counter()
         robot.send_video_frame("cam1", frames[i % len(frames)], timestamp_us=ts)
         stats["send"].record(int((time.perf_counter() - started) * 1e6), ts)
@@ -53,7 +53,7 @@ async def main() -> None:
     # Let the last replies land.
     await asyncio.sleep(1)
     stats.print_report()
-    m = robot.metrics()
+    m = robot.get_metrics()
     print(
         f"  portal   e2e_p50={fmt_us(m.policy.e2e_us_p50)} e2e_p95={fmt_us(m.policy.e2e_us_p95)}"
         f" states_sent={m.transport.states_sent} actions_received={m.transport.actions_received}"

@@ -39,13 +39,13 @@ class SessionInfo:
     """What a sink learns when a recording opens."""
 
     session: str
-    local_identity: Optional[str]
+    identity: Optional[str]
     schema: "RobotSchema"
     raw_schema: str
     time_sync_source: "TimeSyncSource"
     started_at_us: int
-    """`now_us()` when the recording opened, on the robot's clock."""
-    now_us: Callable[[], int]
+    """`get_time_us()` when the recording opened, on the robot's clock."""
+    get_time_us: Callable[[], int]
 
 
 class Sink(Protocol):
@@ -67,7 +67,7 @@ class Sink(Protocol):
 
 @dataclass
 class ObserverMetrics:
-    """Recording counters, surfaced as `Observer.metrics().observer`."""
+    """Recording counters, surfaced as `Observer.get_metrics().observer`."""
 
     recording: bool = False
     frames_written: int = 0
@@ -152,7 +152,7 @@ class Recorder:
         if self._thread is not None:
             self._thread.join()
 
-    def metrics(self) -> ObserverMetrics:
+    def get_metrics(self) -> ObserverMetrics:
         with self._cond:
             return ObserverMetrics(
                 recording=not self._stopping,

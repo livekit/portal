@@ -32,8 +32,9 @@ use livekit_portal_core::keypoint::Keypoint;
 use livekit_portal_core::metrics::{MetricsRegistry, PortalMetrics};
 use livekit_portal_core::types::*;
 use livekit_portal_core::{
-    Connect, Event, Input, OpId, Output, Packet, PerformRpc, PortalCore, Presence, RobotSchema,
-    RpcId, RpcRequest, SET_ACTIVE_OPERATOR_RPC, SendKeypoint, SendTelemetry, Step,
+    Connect, Event, Input, OpId, Output, Packet, ParticipantInfo, ParticipantSchema, PerformRpc,
+    PortalCore, Presence, RobotSchema, RpcId, RpcRequest, SET_ACTIVE_OPERATOR_RPC, SendKeypoint,
+    SendTelemetry, Step,
 };
 use parking_lot::Mutex;
 use tokio::runtime::Handle;
@@ -73,7 +74,8 @@ pub(crate) struct Shared {
     schema: Option<Arc<RobotSchema>>,
     clock: RawClock,
     conn: Mutex<Option<Conn>>,
-    pub video_receivers: Mutex<HashMap<String, VideoReceiver>>,
+    // By `(publisher, track name)`.
+    pub video_receivers: Mutex<HashMap<(String, String), VideoReceiver>>,
     pub wake: watch::Sender<Option<u64>>,
     synced: watch::Sender<bool>,
     // Incoming calls to Portal's own RPC methods, waiting on the core.
@@ -100,9 +102,9 @@ impl Shared {
     pub fn step(&self, input: Input<'_, VideoFrameData>) {
         // Read before locking: a clock packet's arrival time must not
         // include the wait for the lock.
-        let now_us = self.now_us();
+        let (now_us, session) = (self.now_us(), self.sinks.session());
         let out = self.core.lock().handle(Step { input, now_us });
-        self.execute(out);
+        self.execute_from(out, session);
     }
 
     pub fn with_core<T>(&self, f: impl FnOnce(&mut Core, u64) -> T) -> T {
@@ -136,6 +138,11 @@ impl Shared {
     }
 
     pub fn execute(&self, out: Vec<Output<VideoFrameData>>) {
+        self.execute_from(out, self.sinks.session());
+    }
+
+    /// `session` is the one the outputs were produced in.
+    fn execute_from(&self, out: Vec<Output<VideoFrameData>>, session: u64) {
         if out.is_empty() {
             return;
         }
@@ -155,7 +162,7 @@ impl Shared {
                         }
                         _ => {}
                     }
-                    self.sinks.dispatch(event);
+                    self.sinks.dispatch(event, session);
                 }
                 (Output::ScheduleWake { at_us }, _) => {
                     self.wake.send_replace(at_us);
@@ -299,6 +306,32 @@ pub struct Peer {
     rpc_handlers: Mutex<HashMap<String, RpcHandler>>,
 }
 
+/// An operator or observer, as any other peer sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Participant {
+    info: Arc<ParticipantInfo>,
+}
+
+impl Participant {
+    pub fn identity(&self) -> &str {
+        &self.info.identity
+    }
+
+    pub fn role(&self) -> Role {
+        self.info.role
+    }
+
+    /// `None` when it declared no schema.
+    pub fn get_schema(&self) -> Option<&Arc<ParticipantSchema>> {
+        self.info.schema.as_ref()
+    }
+
+    /// The schema as the participant wrote it, comments included.
+    pub fn get_raw_schema(&self) -> Option<&str> {
+        self.info.yaml.as_deref()
+    }
+}
+
 impl Peer {
     pub(crate) fn new(core: Core) -> Self {
         let options = core.options();
@@ -339,11 +372,11 @@ impl Peer {
             return Err(PortalError::AlreadyConnected);
         }
         let role = self.shared.role();
-        if let Some(schema) = &self.shared.schema {
-            let handlers = self.rpc_handlers.lock();
-            if let Some(rpc) = schema.rpcs.iter().find(|rpc| !handlers.contains_key(&rpc.name)) {
-                return Err(PortalError::RpcWithoutHandler { method: rpc.name.clone() });
-            }
+        let declared = self.shared.with_core(|core, _| core.declared_rpcs());
+        if let Some(method) =
+            declared.into_iter().find(|method| !self.rpc_handlers.lock().contains_key(method))
+        {
+            return Err(PortalError::RpcWithoutHandler { method });
         }
 
         static OTHER_SDKS_VALUE: &str = concat!("portal:", env!("CARGO_PKG_VERSION"));
@@ -460,7 +493,7 @@ impl Peer {
                     self.video_publishers.lock().insert(video.name.clone(), Arc::new(publisher));
                 }
             }
-            let synced = shared.with_core(|core, _| core.time_synced());
+            let synced = shared.with_core(|core, _| core.is_time_synced());
             shared.synced.send_replace(synced);
             Ok(())
         }
@@ -507,7 +540,7 @@ impl Peer {
         self.shared.synced.send_replace(false);
         self.shared.wake.send_replace(None);
         self.shared.sinks.robot.send_replace(RobotState::Unknown);
-        self.shared.sinks.clear_latest();
+        self.shared.sinks.end_session();
     }
 
     pub fn role(&self) -> Role {
@@ -515,8 +548,8 @@ impl Peer {
     }
 
     /// `None` until connected.
-    pub fn local_identity(&self) -> Option<String> {
-        self.shared.with_core(|core, _| core.local_identity().map(str::to_string))
+    pub fn identity(&self) -> Option<String> {
+        self.shared.with_core(|core, _| core.identity().map(str::to_string))
     }
 
     /// `None` until connected.
@@ -526,16 +559,17 @@ impl Peer {
 
     /// Microseconds on the robot's clock. Before the first sync it is local
     /// time, and at the first sync it switches to the robot's clock in one
-    /// step, possibly backwards. After that it never repeats or goes back.
-    pub fn now_us(&self) -> u64 {
-        self.shared.with_core(|core, raw_us| core.now_us(raw_us))
+    /// step, possibly backwards. After that it never repeats, and goes back only
+    /// if the robot's clock turns out more than 1 s behind (a restarted robot).
+    pub fn get_time_us(&self) -> u64 {
+        self.shared.with_core(|core, raw_us| core.get_time_us(raw_us))
     }
 
-    pub fn time_synced(&self) -> bool {
+    pub fn is_time_synced(&self) -> bool {
         *self.shared.synced.borrow()
     }
 
-    /// Waits until `now_us` is on the robot's clock.
+    /// Waits until `get_time_us` is on the robot's clock.
     pub async fn wait_time_synced(&self, timeout: Duration) -> PortalResult<()> {
         let mut synced = self.shared.synced.subscribe();
         match tokio::time::timeout(timeout, synced.wait_for(|synced| *synced)).await {
@@ -552,7 +586,7 @@ impl Peer {
     }
 
     /// Lossy, and never part of an observation. Fields left out carry
-    /// forward their last sent value. `timestamp_us` defaults to `now_us()`.
+    /// forward their last sent value. `timestamp_us` defaults to `get_time_us()`.
     pub fn send_telemetry(&self, values: &Values, timestamp_us: Option<u64>) -> PortalResult<()> {
         self.shared.send(|core, now_us| {
             core.send_telemetry(SendTelemetry { values, timestamp_us, now_us })
@@ -569,7 +603,7 @@ impl Peer {
 
     /// Sends an annotation to everyone in the room, this peer's own
     /// `on_keypoint` included. `timestamp_us` is where the mark belongs and
-    /// defaults to `now_us()`.
+    /// defaults to `get_time_us()`.
     ///
     /// Returns the observers that were present: an empty list means no one
     /// recorded the mark. The encoded keypoint must fit in one data packet
@@ -597,7 +631,7 @@ impl Peer {
                 other => self.shared.execute(vec![other]),
             }
         }
-        Ok(self.observers())
+        Ok(self.shared.with_core(|core, _| core.observers()))
     }
 
     /// Fires on every keypoint in the room, this peer's own included.
@@ -606,18 +640,69 @@ impl Peer {
     }
 
     /// The operator whose actions the robot executes.
-    pub fn active_operator(&self) -> Option<String> {
-        self.shared.with_core(|core, _| core.active_operator())
+    pub fn get_active_operator(&self) -> Option<String> {
+        self.shared.with_core(|core, _| core.get_active_operator())
     }
 
+    /// The operators in the room, each with its schema if it declared one. An
+    /// operator that announced a schema is listed once the schema has arrived.
     /// This peer excluded.
-    pub fn operators(&self) -> Vec<String> {
-        self.shared.with_core(|core, _| core.operators())
+    pub fn get_operator_participants(&self) -> Vec<Participant> {
+        self.participants(Role::Operator)
     }
 
-    /// This peer excluded.
-    pub fn observers(&self) -> Vec<String> {
-        self.shared.with_core(|core, _| core.observers())
+    /// The observers in the room, as `get_operator_participants`.
+    pub fn get_observer_participants(&self) -> Vec<Participant> {
+        self.participants(Role::Observer)
+    }
+
+    /// Waits for the operator `identity` to join and for its schema, if it
+    /// announced one. `NoParticipant` on timeout.
+    pub async fn find_operator_participant(
+        &self,
+        identity: &str,
+        timeout: Duration,
+    ) -> PortalResult<Participant> {
+        self.find_participant(Role::Operator, identity, timeout).await
+    }
+
+    /// As `find_operator_participant`, for an observer.
+    pub async fn find_observer_participant(
+        &self,
+        identity: &str,
+        timeout: Duration,
+    ) -> PortalResult<Participant> {
+        self.find_participant(Role::Observer, identity, timeout).await
+    }
+
+    fn participants(&self, role: Role) -> Vec<Participant> {
+        let found = self.shared.with_core(|core, _| core.get_participants(role));
+        found.into_iter().map(|info| Participant { info }).collect()
+    }
+
+    async fn find_participant(
+        &self,
+        role: Role,
+        identity: &str,
+        timeout: Duration,
+    ) -> PortalResult<Participant> {
+        let mut changed = self.shared.sinks.participants.subscribe();
+        let found = async {
+            loop {
+                changed.borrow_and_update();
+                let present =
+                    self.participants(role).into_iter().find(|p| p.identity() == identity);
+                if let Some(participant) = present {
+                    return participant;
+                }
+                if changed.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        };
+        let role = if role == Role::Operator { "operator" } else { "observer" };
+        let missing = PortalError::NoParticipant { role, identity: identity.to_string() };
+        tokio::time::timeout(timeout, found).await.map_err(|_| missing)
     }
 
     pub fn on_operator_joined(&self, callback: impl Fn(&str) + Send + Sync + 'static) {
@@ -675,9 +760,19 @@ impl Peer {
         self.shared.call(|core, now_us| core.perform_rpc(input(now_us))).await
     }
 
+    /// For tests: drops the signal connection (resumed) or the whole session
+    /// (`full`), as a network outage would.
+    #[doc(hidden)]
+    pub async fn simulate_reconnect(&self, full: bool) -> PortalResult<()> {
+        use livekit::SimulateScenario::{FullReconnect, SignalReconnect};
+        let conn = self.shared.conn().ok_or(PortalError::NotConnected)?;
+        let scenario = if full { FullReconnect } else { SignalReconnect };
+        conn.room.simulate_scenario(scenario).await.map_err(|e| PortalError::Room(e.to_string()))
+    }
+
     /// Since construction or the last `reset_metrics`.
-    pub fn metrics(&self) -> PortalMetrics {
-        self.shared.with_core(|core, _| core.metrics())
+    pub fn get_metrics(&self) -> PortalMetrics {
+        self.shared.with_core(|core, _| core.get_metrics())
     }
 
     /// Time sync state is kept.

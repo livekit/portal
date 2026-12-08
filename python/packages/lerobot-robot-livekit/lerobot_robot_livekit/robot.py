@@ -191,7 +191,7 @@ class LiveKitRobot(Robot):
             self._schema, self._obs_features, self._act_features = schema, obs, act
             if self.config.auto_claim_control:
                 # Without a claim the robot drops every action.
-                local_id = self._portal.local_identity()
+                local_id = self._portal.identity
                 if local_id is not None:
                     self._run(self._portal.set_active_operator(local_id))
         except BaseException:
@@ -232,17 +232,17 @@ class LiveKitRobot(Robot):
         """On the robot's clock, in µs. ``None`` before the first observation."""
         return self._last_observation_timestamp_us
 
-    def now_us(self) -> int | None:
+    def get_time_us(self) -> int | None:
         """On the robot's clock, in µs. ``None`` when disconnected."""
         if self._portal is None:
             return None
-        return self._portal.now_us()
+        return self._portal.get_time_us()
 
-    def metrics(self):
+    def get_metrics(self):
         """The Portal's metrics. ``None`` when disconnected."""
         if self._portal is None:
             return None
-        return self._portal.metrics()
+        return self._portal.get_metrics()
 
     def send_action(self, action: dict[str, Any]) -> dict[str, Any]:
         """Returns ``action`` unchanged. Keys the robot's schema does not

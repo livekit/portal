@@ -145,7 +145,10 @@ impl GroupSender {
             // An answer is spaced by the observation it answers, so one answer per observation
             // goes out however unevenly the answers are sent.
             let spaced_us = in_reply_to_us.flatten().unwrap_or(timestamp_us);
-            if slot.last_sent_us.is_some_and(|last| spaced_us < last + slot.min_gap_us) {
+            // Earlier than the last one is a new timeline, not too soon: the first clock sync
+            // steps back.
+            let gap = slot.min_gap_us;
+            if slot.last_sent_us.is_some_and(|last| (last..last + gap).contains(&spaced_us)) {
                 continue;
             }
             slot.last_sent_us = Some(spaced_us);
@@ -242,6 +245,16 @@ mod tests {
             .map(|i| pack(&mut sender, &all, 1_000_000 + i * 10_000).unwrap().len())
             .collect();
         assert_eq!(sent, [2, 0, 0, 1, 0, 0, 1, 0, 1, 1]);
+    }
+
+    #[test]
+    fn a_clock_that_steps_back_does_not_silence_a_group() {
+        let (mut sender, _) = sender();
+        let base = values(&[("vx", 0u8.into())]);
+        assert_eq!(pack(&mut sender, &base, 9_000_000).unwrap().len(), 1);
+        // The first sync moves a peer onto the robot's clock, possibly backwards.
+        assert_eq!(pack(&mut sender, &base, 1_000_000).unwrap().len(), 1);
+        assert_eq!(pack(&mut sender, &base, 1_010_000).unwrap().len(), 0);
     }
 
     #[test]

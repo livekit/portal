@@ -15,8 +15,6 @@ from dotenv import load_dotenv
 from livekit import api
 
 HERE = pathlib.Path(__file__).parent
-CONFIG = HERE / "portal.yaml"
-WIDTH, HEIGHT = 320, 240
 
 
 @dataclass(frozen=True)
@@ -44,7 +42,6 @@ class Settings:
             room=self.room,
             can_publish=True,
             can_subscribe=True,
-            # Portal advertises each peer's role in its participant attributes.
             can_update_own_metadata=True,
         )
         # Zero playout delay: don't let the receiver buffer video for smoothness.
@@ -59,21 +56,19 @@ class Settings:
         )
 
 
-async def ticks(fps: int, duration: float):
-    """Yield the tick number at `fps` for `duration` seconds."""
+async def ticks(rate: float, duration: float):
     next_tick = time.monotonic()
-    for i in range(int(duration * fps)):
+    for i in range(int(duration * rate)):
         yield i
-        next_tick += 1 / fps
+        next_tick += 1 / rate
         await asyncio.sleep(max(0.0, next_tick - time.monotonic()))
 
 
-def camera_frame(t: float) -> np.ndarray:
-    """A moving gradient, (H, W, 3) uint8 RGB."""
-    x = np.arange(WIDTH, dtype=np.float32) / WIDTH
-    y = np.arange(HEIGHT, dtype=np.float32)[:, None] / HEIGHT
-    r = np.broadcast_to(np.sin(2 * math.pi * (x + t)), (HEIGHT, WIDTH))
-    g = np.broadcast_to(np.sin(2 * math.pi * (y + t * 0.7)), (HEIGHT, WIDTH))
+def camera_frame(t: float, width: int, height: int) -> np.ndarray:
+    x = np.arange(width, dtype=np.float32) / width
+    y = np.arange(height, dtype=np.float32)[:, None] / height
+    r = np.broadcast_to(np.sin(2 * math.pi * (x + t)), (height, width))
+    g = np.broadcast_to(np.sin(2 * math.pi * (y + t * 0.7)), (height, width))
     b = np.sin(2 * math.pi * (x + y + t * 1.3) / 2)
     return ((np.stack([r, g, b], axis=-1) + 1) * 127.5).astype(np.uint8)
 
@@ -89,11 +84,6 @@ def arm_state(t: float) -> dict:
 
 
 def print_metrics(name: str, m) -> None:
-    """The headline numbers from `metrics()`, skipping ones this role doesn't measure."""
-    latencies_us = {
-        "rtt_p95": m.rtt.rtt_us_p95,
-        "e2e_p95": m.policy.e2e_us_p95,
-        "sync_delta_p95": m.sync.match_delta_us_p95,
-    }
+    latencies_us = {"rtt_p95": m.rtt.rtt_us_p95, "e2e_p95": m.policy.e2e_us_p95}
     shown = " ".join(f"{k}={v / 1000:.1f}ms" for k, v in latencies_us.items() if v is not None)
     print(f"[{name}] {shown}")

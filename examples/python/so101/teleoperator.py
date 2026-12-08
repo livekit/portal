@@ -7,37 +7,28 @@ follower, shown in a Rerun viewer.
 from lerobot.teleoperators.so_leader import SO101Leader, SO101LeaderConfig
 from lerobot_robot_livekit import LiveKitRobot, LiveKitRobotConfig
 
-from _common import env_int, env_str, load_env, log_metrics, log_step, mint_token, pace, required_env, start_viewer
+from _common import env_str, load_env, log_metrics, log_step, mint_token, pace, required_env, start_viewer
 
 IDENTITY = "so101-operator"
+VIEW = "teleop"
 
 
 def main() -> None:
     load_env()
     url = required_env("LIVEKIT_URL")
     room = required_env("LIVEKIT_ROOM")
-    fps = env_int("PORTAL_FPS", 30)
-    camera_name = required_env("SO101_CAMERA_NAME")
 
     leader = SO101Leader(SO101LeaderConfig(
         id=env_str("SO101_LEADER_ID", "so101_leader"),
         port=required_env("SO101_LEADER_PORT"),
     ))
-    # The remote follower, as a local lerobot Robot: send_action() goes over the
-    # wire, get_observation() returns its synced joints and camera frames.
-    robot = LiveKitRobot(LiveKitRobotConfig(
-        url=url,
-        token=mint_token(IDENTITY, room),
-        session=room,
-        fps=fps,
-        camera_names=(camera_name,),
-        camera_width=env_int("SO101_CAMERA_WIDTH", 640),
-        camera_height=env_int("SO101_CAMERA_HEIGHT", 480),
-    ), teleop=leader)
+    # Nothing about the follower is configured here: connect() reads its schema.
+    robot = LiveKitRobot(LiveKitRobotConfig(url=url, token=mint_token(IDENTITY, room), view=VIEW))
 
     leader.connect()
     robot.connect()
-    start_viewer(room, camera_name)
+    fps = int(robot.schema.views[VIEW].rate)
+    start_viewer(room, next(iter(robot.schema.videos)))
     print(f"[operator] '{IDENTITY}' in '{room}' @ {fps} fps; ctrl-c to stop")
 
     try:

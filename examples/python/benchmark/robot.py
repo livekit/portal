@@ -7,20 +7,19 @@
 import asyncio
 import time
 
-from livekit.portal import Action, Robot, RobotConfig
-from _common import JOINTS, Settings, Stats, fmt_us, test_frames, ticks
+from livekit.portal import Action, Robot
+from _common import Settings, Stats, fmt_us, test_frames, ticks
 
 
 async def main() -> None:
     settings = Settings.from_env()
-    config = RobotConfig(settings.room)
-    config.add_video("cam1", codec=settings.codec)
-    config.add_state_typed(JOINTS)
-    config.add_action_typed(JOINTS)
-    config.set_fps(settings.fps)
-    robot = Robot(config)
+    robot = Robot(settings.schema())
+    schema = robot.get_schema()
+    state_fields = list(schema.state_fields())
 
-    stats = Stats("robot", "loop", "action", "send")
+    # One reply per observation, and observations come at the first group's rate.
+    reply_rate = settings.state_rates[0]
+    stats = Stats("robot", loop=reply_rate, action=reply_rate, send=None)
 
     def on_action(action: Action) -> None:
         # The teleoperator is synced to this clock, so these are true latencies.
@@ -34,26 +33,31 @@ async def main() -> None:
     while robot.active_operator() is None:
         await asyncio.sleep(0.1)
 
-    fps = settings.fps
-    frames = test_frames(settings.width, settings.height, fps)
-    async for i in ticks(fps, settings.warmup + settings.duration):
-        if i == int(settings.warmup * fps):
+    # Tick at the fastest rate. Portal thins each group and the camera to its own.
+    rate = max(settings.fps, *settings.state_rates)
+    frames = test_frames(settings.width, settings.height, 30)
+    async for i in ticks(rate, settings.warmup + settings.duration):
+        if i == int(settings.warmup * rate):
             stats.reset()
+            robot.reset_metrics()
 
         ts = robot.now_us()
         started = time.perf_counter()
-        robot.send_video_frame("cam1", frames[i % fps], timestamp_us=ts)
+        robot.send_video_frame("cam1", frames[i % len(frames)], timestamp_us=ts)
         stats["send"].record(int((time.perf_counter() - started) * 1e6), ts)
-        robot.send_state({name: i / fps for name, _ in JOINTS}, timestamp_us=ts)
+        robot.send_state(dict.fromkeys(state_fields, i / rate), timestamp_us=ts)
 
-        if i % fps == 0:
+        if i % int(rate) == 0:
             stats.print_live()
 
     # Let the last replies land.
     await asyncio.sleep(1)
     stats.print_report()
     m = robot.metrics()
-    print(f"  portal   e2e_p50={fmt_us(m.policy.e2e_us_p50)} e2e_p95={fmt_us(m.policy.e2e_us_p95)}")
+    print(
+        f"  portal   e2e_p50={fmt_us(m.policy.e2e_us_p50)} e2e_p95={fmt_us(m.policy.e2e_us_p95)}"
+        f" states_sent={m.transport.states_sent} actions_received={m.transport.actions_received}"
+    )
     await robot.disconnect()
 
 

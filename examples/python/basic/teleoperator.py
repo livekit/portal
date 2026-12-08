@@ -1,35 +1,37 @@
-"""The teleoperator: takes control of the robot, watches its camera and state,
-and sends actions back."""
+"""The teleoperator: finds the robot, takes control, watches its camera and
+state, and sends actions back."""
 import asyncio
 
-from livekit.portal import Operator, OperatorConfig
-from _common import CONFIG, Settings, print_metrics, ticks
+from livekit.portal import Operator
+from _common import Settings, print_metrics, ticks
 
 
 async def main() -> None:
     settings = Settings.from_env()
-    config = OperatorConfig.from_yaml_file(CONFIG, settings.room)
-    op = Operator(config)
+    op = Operator()
 
     await op.connect(settings.url, settings.token("teleoperator"))
-    while op.robot_identity() is None:
-        await asyncio.sleep(0.1)
+    # No yaml here: the robot's schema comes from the room.
+    robot = await op.find_robot_participant()
+    schema = robot.get_schema()
+    view = schema.views["teleop"]
+    print(f"[teleoperator] found {robot.identity}: views {list(schema.views)}, rpcs {list(schema.rpcs)}")
 
     # The robot ignores everyone until someone takes control.
     await op.set_active_operator(op.local_identity())
     await op.perform_rpc("say", payload="hello")
 
-    fps = config.fps
-    async for i in ticks(fps, settings.duration):
-        # Latest observation: a camera frame and the state captured with it.
-        obs = op.get_observation()
+    rate = int(view.rate)
+    async for i in ticks(rate, settings.duration):
+        obs = op.get_observation(view.name)
         if obs is None:
             continue
 
         # Your teleop device or policy goes here. This one mirrors the state back.
-        op.send_action(obs.state, in_reply_to_ts_us=obs.timestamp_us)
+        action = {name: obs.state[name] for name in schema.action_fields()}
+        op.send_action(action, in_reply_to_ts_us=obs.timestamp_us)
 
-        if i % fps == 0:
+        if i % rate == 0:
             frame = obs.frames["cam1"]
             print(f"[teleoperator] {frame.width}x{frame.height} frame, state {obs.state}")
             print_metrics("teleoperator", op.metrics())

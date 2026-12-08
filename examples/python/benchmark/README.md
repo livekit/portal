@@ -6,12 +6,16 @@
 </picture>
 
 Measure latency, jitter, and gaps between arrivals for video, state, observations,
-and actions. The robot streams synthetic data; the operator replies to each
+and actions. The robot streams synthetic data. The operator replies to each
 observation immediately.
 
-The benchmark uses Portal's default lossy delivery for state and actions to
-avoid waiting for retransmissions. This favors fresh samples over guaranteed delivery; read latency
-percentiles alongside sample counts and arrival gaps.
+Portal sends state and actions lossy, so nothing waits for a retransmission.
+This favors fresh samples over guaranteed delivery. Read latency percentiles
+alongside sample counts, `lost`, and arrival gaps.
+
+The robot builds its schema from `.env`. The teleoperator loads no schema: it
+finds the robot with `find_robot_participant()` and reads the groups, rates,
+and camera from `robot.get_schema()`.
 
 Both peers use the robot's clock to measure one-way latency across machines.
 
@@ -41,7 +45,7 @@ uv run robot.py           # terminal 1
 uv run teleoperator.py    # terminal 2
 ```
 
-The robot waits for the operator to take control, streams through a warmup, then
+Start the robot first. It waits for the operator to take control, streams through a warmup, then
 measures for `PORTAL_DURATION_SECONDS`. The teleoperator measures until the robot
 leaves. Each side prints a live p50/p95 line every second and a results table at
 the end.
@@ -70,8 +74,8 @@ Stream definitions:
 | -------- | ----------- | ---------------------------- | ------------------------------------------------- |
 | `send`   | robot       | `send_video_frame` called    | call returns (RGB to I420 conversion and enqueue) |
 | `video`  | operator    | frame captured               | decoded frame delivered to `on_video_frame`       |
-| `state`  | operator    | state captured               | state delivered to `on_state`                     |
-| `obs`    | operator    | capture                      | fused observation delivered to `on_observation`   |
+| `state`  | operator    | state captured               | state delivered to `on_state`, one row per group  |
+| `obs`    | operator    | capture                      | observation delivered to `on_observation`         |
 | `action` | robot       | operator calls `send_action` | action delivered to `on_action`                   |
 | `loop`   | robot       | capture                      | corresponding action arrives                      |
 
@@ -79,23 +83,27 @@ Columns:
 
 - **`p50` / `p95` / `p99` / `max`:** Latency percentiles and maximum.
 - **`jitter`:** Mean absolute change in latency between consecutive samples.
-- **`max_gap`:** Longest interval between arrivals; about 33 ms at a steady 30 fps.
+- **`max_gap`:** Longest interval between arrivals. About 33 ms at a steady 30 fps.
+- **`hz`:** Arrivals per second.
+- **`lost`:** Samples that never arrived, counted from the holes in the capture
+  timestamps. For `loop` and `action` it counts observations that got no reply.
 
-The `portal` line reports SDK [metrics](../../../docs/09-metrics.md):
+The `portal` line reports SDK [metrics](../../../docs/reference/api.md#metrics):
 `e2e_p50/p95` measures the observation-action loop, `rtt_p95` measures round-trip
 latency, and `clock_uncertainty` estimates clock error. One-way measurements below
-that uncertainty are not reliable.
+that uncertainty are not reliable. The counters (`states_sent`,
+`states_received`, `actions_sent`, `actions_received`, `observations_dropped`)
+cover the measured window.
 
 ### Interpreting results
 
-- `obs` waits for both video and state, so it usually tracks the slower video path.
+- An observation takes the newest sample of each stream at its timestamp. It waits
+  for the video frame captured with the state, so `obs` usually tracks the slower
+  video path.
 - `loop` is a round trip (RTT): observation latency, action latency, and callback
   processing.
 - High `loop` relative to `rtt` can indicate media pipeline overhead. Try smaller
-  frames or `PORTAL_CODEC=mjpeg`.
-- With `mjpeg`, `png`, or `raw`, video uses reliable data delivery. Large frames
-  can compete with state and actions for bandwidth, even when those use lossy
-  delivery.
+  frames.
 - High `send` latency blocks the robot's control loop. Try a lower resolution.
 
 ## Measuring overhead across regions
@@ -113,10 +121,10 @@ same two machines under similar network conditions:
 3. **Portal.** The same round trip through Portal: the operator replies with
    `send_action(..., in_reply_to_ts_us=...)` from `on_state`,
    `on_video_frame`, and `on_observation` in separate runs. The included scripts
-   reply from `on_observation`; `loop` measures that capture-to-action round trip.
+   reply from `on_observation`. `loop` measures that capture-to-action round trip.
 
-Time every round trip on the robot's clock to avoid clock-sync error. Use the
-same delivery mode for data and replies in both SDKs. Interleave the LiveKit and
+Time every round trip on the robot's clock to avoid clock-sync error. Use lossy
+delivery for data and replies in the plain SDK, as Portal does. Interleave the LiveKit and
 Portal runs, and keep the ping running throughout to track changes in network
 latency.
 
@@ -125,7 +133,7 @@ latency.
 These three cases range from a single machine to a route across the Pacific.
 All use H264 at 640×480 and 30 fps. Latencies in the tables below are **round
 trips (RTT)**, timed on the robot's clock. One-way values in the Cloud diagrams
-are estimates derived from round trips; the local diagram uses the one-way
+are estimates derived from round trips. The local diagram uses the one-way
 measurements shown in the sample output above.
 
 | Case                                                      | Capture-to-action loop, p50 RTT | Portal over plain LiveKit |
@@ -150,7 +158,7 @@ at the top of this page and the sample output in
 
 The robot and operator run on separate machines in San Francisco, connected
 through [LiveKit Cloud](https://cloud.livekit.io). Traffic passes through the
-LiveKit SFU. Each run lasts 30 s; the table reports the median p50 and p95 across
+LiveKit SFU. Each run lasts 30 s. The table reports the median p50 and p95 across
 three interleaved runs.
 
 | Round trip (RTT)                  | p50     | p95     | Added                         |
@@ -173,7 +181,7 @@ usually complete when their frames arrive.
 </picture>
 
 The robot runs in San Francisco and the operator in Hanoi, Vietnam, connected
-through [LiveKit Cloud](https://cloud.livekit.io). Each run lasts 30 s; the table
+through [LiveKit Cloud](https://cloud.livekit.io). Each run lasts 30 s. The table
 reports the median p50 and p95 across three interleaved runs.
 
 | Round trip (RTT)                  | p50      | p95      | Added                         |
@@ -198,7 +206,8 @@ run-to-run variation.
 
 ## Configuration
 
-Set options in `.env`. Use the same `PORTAL_FPS` and `PORTAL_CODEC` on both sides.
+Set options in `.env`. The stream options apply to the robot only, since the
+teleoperator reads them from the robot's schema.
 
 | Variable                  | Default | Purpose                                                                                                   |
 | ------------------------- | ------- | --------------------------------------------------------------------------------------------------------- |
@@ -206,12 +215,17 @@ Set options in `.env`. Use the same `PORTAL_FPS` and `PORTAL_CODEC` on both side
 | `LIVEKIT_API_KEY`         | none    | Required.                                                                                                 |
 | `LIVEKIT_API_SECRET`      | none    | Required.                                                                                                 |
 | `LIVEKIT_ROOM`            | none    | Required. `.env.example` uses `portal-benchmark`.                                                         |
-| `PORTAL_FPS`              | `30`    | Capture rate.                                                                                             |
-| `PORTAL_CODEC`            | `h264`  | `h264`, `vp8`, `vp9`, `av1`, `mjpeg`, `png` or `raw`. See [Frame video](../../../docs/07-frame-video.md). |
-| `PORTAL_FRAME_WIDTH`      | `640`   | Frame width. Must be even.                                                                                |
-| `PORTAL_FRAME_HEIGHT`     | `480`   | Frame height. Must be even.                                                                               |
 | `PORTAL_WARMUP_SECONDS`   | `3`     | Streamed but not measured, while the encoder ramps up its bitrate.                                        |
 | `PORTAL_DURATION_SECONDS` | `30`    | How long the robot measures.                                                                              |
+| `PORTAL_FPS`              | `30`    | Robot. Camera rate.                                                                                       |
+| `PORTAL_STATE_RATES`      | `30`    | Robot. One state group per rate in Hz, e.g. `30,100,10`. Observations follow the first.                   |
+| `PORTAL_CODEC`            | `h264`  | Robot. `h264`, `vp8`, `vp9`, `av1` or `h265`.                                                             |
+| `PORTAL_FRAME_WIDTH`      | `640`   | Robot. Frame width. Must be even.                                                                         |
+| `PORTAL_FRAME_HEIGHT`     | `480`   | Robot. Frame height. Must be even.                                                                        |
+
+With several rates, the robot ticks at the fastest one and calls `send_state`
+and `send_video_frame` on every tick. Portal thins each group and the camera to
+its own rate.
 
 The token requests a 0–1 ms playout delay to reduce receiver buffering.
 
@@ -221,4 +235,4 @@ The token requests a 0–1 ms playout delay to reduce receiver buffering.
 | ----------------- | ------------------------------------------------------------------ |
 | `robot.py`        | Streams video and state, measures `loop`, `action` and `send`.     |
 | `teleoperator.py` | Replies to every observation, measures `obs`, `video` and `state`. |
-| `_common.py`      | Settings, tokens, test frames, pacing, and statistics.             |
+| `_common.py`      | Settings, the robot's schema, tokens, test frames, and statistics. |

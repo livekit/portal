@@ -12,11 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Recording plumbing behind `Observer.record_to`.
-
-Kept free of imports from the package root so `livekit.portal` can import it
-without a cycle; conversions from FFI records are passed in by the caller.
-"""
+"""Imports nothing from the package root, which imports this: conversions
+from FFI records are passed in by the caller."""
 from __future__ import annotations
 
 import collections
@@ -24,12 +21,12 @@ import logging
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, Deque, Dict, List, Optional, Protocol, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Deque, Dict, Optional, Protocol, Tuple
 
 if TYPE_CHECKING:
-    from . import Action, FieldSpec, Keypoint, PortalMetrics, State, Telemetry, TimeSyncSource
+    from . import Action, Keypoint, PortalMetrics, State, Telemetry, TimeSyncSource
     from . import VideoFrameData
-    from . import VideoTrackSpec
+    from ._schema import RobotSchema
 
 _log = logging.getLogger("livekit.portal.recording")
 
@@ -42,33 +39,21 @@ class SessionInfo:
     """What a sink learns when a recording opens."""
 
     session: str
-    """The session label, normally the room name."""
     local_identity: Optional[str]
-    """The observer's identity, or `None` if it records before connecting."""
-    state_schema: List["FieldSpec"]
-    action_schema: List["FieldSpec"]
-    video_tracks: List["VideoTrackSpec"]
+    schema: "RobotSchema"
+    raw_schema: str
     time_sync_source: "TimeSyncSource"
-    """Which clock the timestamps come from, so an archive can say so."""
     started_at_us: int
     """`now_us()` when the recording opened, on the robot's clock."""
     now_us: Callable[[], int]
-    """The observer's `now_us()`, for sinks that stamp rows of their own
-    (metrics, for example)."""
-    telemetry_schema: List["FieldSpec"] = field(default_factory=list)
 
 
 class Sink(Protocol):
     """Where an observer writes what it hears.
 
-    Portal calls a sink from its own writer thread, behind a bounded queue,
-    so a slow disk never stalls the receive path. Calls arrive in the order
-    the observer heard them. `open` comes first and `close` last.
-
-    Optionally, a sink can define `write_frame_dropped(track, timestamp_us)`
-    to hear about each frame the recorder dropped because the sink fell
-    behind, so a reader can tell a gap in the recording from a stalled camera,
-    and `write_telemetry(telemetry)` to record telemetry from every peer.
+    Called from one writer thread, in the order heard: `open` first, `close`
+    last. Optional methods: `write_frame_dropped(track, timestamp_us)` and
+    `write_telemetry(telemetry)`.
     """
 
     def open(self, session: SessionInfo) -> None: ...
@@ -93,8 +78,6 @@ class ObserverMetrics:
 
 @dataclass
 class _Converters:
-    """Turn the FFI records the dispatcher sees into the public types."""
-
     state: Callable[[Any], "State"]
     action: Callable[[Any], "Action"]
     keypoint: Callable[[Any], "Keypoint"]
@@ -114,13 +97,8 @@ class _Counters:
 
 
 class Recorder:
-    """Feeds one sink from the receive path.
-
-    `enqueue` runs on the thread that delivered the packet and never blocks.
-    Only video frames are dropped when the queue is full: state, actions and
-    keypoints are tiny, and keypoints often mark episode boundaries, so
-    losing one would corrupt the recording rather than thin it.
-    """
+    """`enqueue` never blocks. A full queue drops video frames only: losing
+    a keypoint would lose an episode boundary."""
 
     def __init__(
         self,
@@ -145,7 +123,6 @@ class Recorder:
         self._thread: Optional[threading.Thread] = None
 
     def start(self, session: SessionInfo) -> None:
-        """Open the sink and start writing. Raises whatever `open` raises."""
         self._sink.open(session)
         self._thread = threading.Thread(target=self._run, name="portal-recorder", daemon=True)
         self._thread.start()
@@ -169,7 +146,6 @@ class Recorder:
             self._cond.notify()
 
     def stop(self) -> None:
-        """Write out everything already queued, then close the sink."""
         with self._cond:
             self._stopping = True
             self._cond.notify()
@@ -228,8 +204,7 @@ class Recorder:
             elif kind == "metrics":
                 self._sink.write_metrics(self._convert.metrics())
         except Exception:  # noqa: BLE001
-            # A bad write loses one record, not the recording. Log the first
-            # failure per kind in full, then only count.
+            # A bad write loses one record, not the recording.
             failures = self._counters.failed_writes.get(kind, 0) + 1
             self._counters.failed_writes[kind] = failures
             if failures == 1:

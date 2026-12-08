@@ -12,19 +12,58 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Connect fails loudly when Portal cannot publish its role attributes."""
-import os
+from __future__ import annotations
 
 import pytest
 
-from livekit.portal import PortalError, Robot, RobotConfig
+from livekit.portal import Operator, PortalError, Robot
 
-from .conftest import URL, _make_token
+from .conftest import BASIC, URL, _make_token, new_room, wait_for
+
+pytestmark = pytest.mark.asyncio
 
 
 async def test_connect_fails_without_metadata_grant():
-    room = f"connect-no-grant-{os.urandom(3).hex()}"
-    robot = Robot(RobotConfig(room))
-    token = _make_token("robot", room, can_update_own_metadata=False)
+    room = new_room()
+    robot = Robot(BASIC)
     with pytest.raises(PortalError.Room, match="canUpdateOwnMetadata"):
-        await robot.connect(URL, token)
+        await robot.connect(URL, _make_token("robot", room, can_update_own_metadata=False))
+    await robot.connect(URL, _make_token("robot", room))
+    assert robot.local_identity() == "robot"
+    await robot.disconnect()
+
+
+async def test_connecting_twice_is_refused(pair):
+    await pair.start()
+    with pytest.raises(PortalError.AlreadyConnected):
+        await pair.robot.connect(URL, pair.token("robot"))
+    with pytest.raises(PortalError.AlreadyConnected):
+        await pair.operator.connect(URL, pair.token("operator"))
+
+
+async def test_an_operator_can_arrive_before_the_robot(pair):
+    op = await pair.add(Operator(), "operator", find=False)
+    assert op.robot is None and not op.time_synced()
+    with pytest.raises(PortalError.NoRobot):
+        await op.find_robot_participant(timeout=0.5)
+    with pytest.raises(PortalError.NoRobot):
+        op.send_action({"a": 1.0})
+    with pytest.raises(PortalError.NoRobot):
+        await op.set_active_operator("operator")
+
+    await pair.start_robot()
+    found = await op.find_robot_participant()
+    assert found.identity == "robot" and op.robot is found
+    assert op.time_synced()
+    assert await wait_for(lambda: pair.robot.operators() == ["operator"])
+
+
+async def test_a_peer_can_reconnect_after_disconnecting(pair):
+    await pair.start()
+    await pair.operator.disconnect()
+    assert pair.operator.local_identity() is None
+    assert await wait_for(lambda: pair.robot.operators() == [])
+
+    await pair.operator.connect(URL, pair.token("operator"))
+    assert (await pair.operator.find_robot_participant()).identity == "robot"
+    assert await wait_for(lambda: pair.robot.operators() == ["operator"])

@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The recorder's queue, ordering and failure handling, driven directly."""
 from __future__ import annotations
 
 import logging
@@ -22,7 +21,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from livekit.portal import Observer, ObserverConfig, TimeSyncSource
+from livekit.portal import Observer, RobotSchema, TimeSyncSource
+from livekit.portal import livekit_portal_ffi as ffi
 from livekit.portal._recording import Recorder, SessionInfo, _Converters
 
 
@@ -78,6 +78,7 @@ class MemorySink:
             return [c[0] for c in self.calls if not (without_metrics and c[0] == "metrics")]
 
 
+YAML = "version: 2\nstate:\n  - { name: j, dtype: f32 }  # joint\n"
 IDENTITY = _Converters(
     state=lambda x: x,
     action=lambda x: x,
@@ -88,9 +89,8 @@ IDENTITY = _Converters(
 SESSION = SessionInfo(
     session="room",
     local_identity="observer",
-    state_schema=[],
-    action_schema=[],
-    video_tracks=[],
+    schema=RobotSchema.parse(YAML),
+    raw_schema=YAML,
     time_sync_source=TimeSyncSource.PORTAL,
     started_at_us=1,
     now_us=lambda: 1,
@@ -111,18 +111,10 @@ def test_open_first_close_last_and_order_is_kept():
     rec.enqueue("frame", ("cam", "f1"))
     rec.enqueue("keypoint", "k1")
     rec.enqueue("action", "a1")
-    rec.stop()
-    assert sink.names() == ["open", "state", "frame", "keypoint", "action", "close"]
-    assert sink.calls[0][1] is SESSION
-
-
-def test_telemetry_is_written_in_order():
-    sink = MemorySink()
-    rec = _recorder(sink)
-    rec.enqueue("state", "s1")
     rec.enqueue("telemetry", "t1")
     rec.stop()
-    assert sink.names() == ["open", "state", "telemetry", "close"]
+    assert sink.names() == ["open", "state", "frame", "keypoint", "action", "telemetry", "close"]
+    assert sink.calls[0][1] is SESSION
 
 
 def test_sinks_without_write_telemetry_still_record():
@@ -157,7 +149,6 @@ def test_stuck_sink_drops_only_frames_and_never_blocks_the_receive_path():
         rec.enqueue("state", i)
         if i % 20 == 0:
             rec.enqueue("keypoint", i)
-    # Every enqueue returned while the sink was stuck in `write_frame`.
     elapsed = time.perf_counter() - start
     dropped = rec.metrics().frames_dropped
     gate.set()
@@ -169,7 +160,6 @@ def test_stuck_sink_drops_only_frames_and_never_blocks_the_receive_path():
     assert names.count("state") == 200
     assert names.count("keypoint") == 10
     assert names.count("frame") == 200 - dropped
-    # Every frame is either written or marked as dropped, in order.
     seen = [c[2].timestamp_us if c[0] == "frame" else c[2] for c in sink.calls if c[0] in ("frame", "frame_dropped")]
     assert seen == list(range(200))
     assert names.count("frame_dropped") == dropped
@@ -229,18 +219,37 @@ def test_nothing_is_accepted_after_stop():
 
 
 def test_observer_records_one_sink_at_a_time():
-    obs = Observer(ObserverConfig("demo"))
+    obs = Observer()
+    obs._on_robot_changed(
+        ffi.RobotInfo(
+            identity="robot",
+            schema_name=ffi.schema_name(YAML),
+            yaml=YAML,
+            schema_json=ffi.schema_to_json(YAML),
+        )
+    )
     try:
         assert obs.metrics().observer.recording is False
-        obs.stop_recording()  # no-op
+        with pytest.raises(RuntimeError, match="boom in open"):
+            obs.record_to(MemorySink(fail_on="open"))
+        assert obs.metrics().observer.recording is False
         sink = MemorySink()
         obs.record_to(sink, metrics_interval_s=None)
         assert obs.metrics().observer.recording is True
         with pytest.raises(RuntimeError, match="already recording"):
             obs.record_to(MemorySink())
         obs.stop_recording()
+        obs.stop_recording()
         assert sink.names() == ["open", "close"]
         info = sink.calls[0][1]
-        assert (info.session, info.local_identity) == ("demo", None)
+        assert (info.session, info.local_identity) == ("portal", None)
+        assert list(info.schema.state["default"].fields) == ["j"]
+        assert "# joint" in info.raw_schema
+        assert info.time_sync_source == TimeSyncSource.PORTAL
     finally:
         obs.close()
+
+
+def test_max_queued_frames_must_be_positive():
+    with pytest.raises(ValueError, match="at least 1"):
+        Recorder(MemorySink(), IDENTITY, max_queued_frames=0)

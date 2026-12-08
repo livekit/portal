@@ -12,102 +12,116 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""RPC integration tests.
-
-Covers handler registration both before and after `connect()`, plus error
-propagation. The post-connect case is the regression guard: registering an
-RPC handler on a live participant triggers SDK publisher negotiation, which
-spawns onto the tokio runtime. When `register_rpc_method` is called from a
-binding's asyncio thread (no runtime context), that spawn used to panic with
-"there is no reactor running". The core now enters the runtime captured at
-connect time around the registration.
-
-Skipped automatically without `LIVEKIT_URL` (see conftest).
-"""
 from __future__ import annotations
 
 import asyncio
-import os
+import json
 
 import pytest
 
-from integration.conftest import URL, _make_token
-from livekit.portal import (
-    DType,
-    Operator,
-    OperatorConfig,
-    PortalError,
-    Robot,
-    RobotConfig,
-    RpcError,
-)
+from livekit.portal import Operator, PortalError, Robot, RpcError
+
+from .conftest import URL, schema, wait_for
 
 pytestmark = pytest.mark.asyncio
 
+DECLARED = schema(
+    [{"name": "j", "dtype": "f32"}],
+    rpcs=[{"name": "home"}, {"name": "calibrate"}],
+)
 
-async def test_rpc_register_after_connect(pair):
-    """Regression: registering a handler AFTER connect must not panic and the
-    method must be invocable from the peer."""
+
+async def test_a_robot_must_handle_the_rpcs_it_declares(pair):
+    robot = Robot(DECLARED)
+    pair._peers.append(robot)
+    robot.register_rpc_method("home", lambda data: "ok")
+    with pytest.raises(PortalError.RpcWithoutHandler, match="'calibrate' is declared"):
+        await robot.connect(URL, pair.token("robot"))
+
+    robot.register_rpc_method("calibrate", lambda data: "ok")
+    await robot.connect(URL, pair.token("robot"))
+    assert robot.local_identity() == "robot"
+
+
+async def test_a_declared_rpc_is_called_without_naming_the_robot(pair):
+    pair.schema = DECLARED
     await pair.start()
+    assert await pair.operator.perform_rpc("home", "now") == "home:now"
+    observer = await pair.observer()
+    assert await observer.perform_rpc("calibrate", json.dumps({"axis": 2})) == 'calibrate:{"axis": 2}'
+
+
+async def test_a_handler_sees_who_called_and_may_be_async(pair):
+    await pair.start_robot()
+    seen = []
 
     async def handler(data):
+        seen.append((data.caller_identity, data.payload))
+        await asyncio.sleep(0.05)
         return f"pong:{data.payload}"
 
     pair.robot.register_rpc_method("ping", handler)
-    await asyncio.sleep(0.1)
-
-    result = await pair.operator.perform_rpc(
-        "ping", "hi", destination=pair.robot.local_identity()
-    )
-    assert result == "pong:hi"
+    op = await pair.add(Operator(), "operator")
+    assert await op.perform_rpc("ping", "hi", destination="robot") == "pong:hi"
+    assert seen == [("operator", "hi")]
 
 
-async def test_rpc_register_before_connect():
-    """The pre-connect path keeps working: handlers registered before connect
-    are applied on connect and invocable afterwards. Built manually rather
-    than via the `pair` fixture so the robot exists before `connect()`.
-    """
-    room = f"rpc-pre-{os.urandom(4).hex()}"
-    robot_cfg = RobotConfig(room)
-    robot_cfg.add_state_typed([("j", DType.F32)])
-    operator_cfg = OperatorConfig(room)
-    operator_cfg.add_state_typed([("j", DType.F32)])
-    robot = Robot(robot_cfg)
-    operator = Operator(operator_cfg)
+async def test_the_robot_calls_the_active_operator_by_default(pair):
+    await pair.start()
+    other = await pair.add(Operator(), "other")
+    for op in (pair.operator, other):
+        op.register_rpc_method("confirm", lambda data, op=op: f"{op.local_identity()}:{data.payload}")
+    assert await wait_for(lambda: len(pair.robot.operators()) == 2)
+    assert await pair.robot.perform_rpc("confirm", "go") == "operator:go"
+    assert await pair.robot.perform_rpc("confirm", "go", destination="other") == "other:go"
 
-    async def handler(data):
-        return f"echo:{data.payload}"
-
-    robot.register_rpc_method("echo", handler)  # before connect
-
-    try:
-        await robot.connect(URL, _make_token("robot", room))
-        await asyncio.sleep(0.2)
-        await operator.connect(URL, _make_token("operator", room))
-        await asyncio.sleep(0.2)
-        result = await operator.perform_rpc(
-            "echo", "x", destination=robot.local_identity()
-        )
-        assert result == "echo:x"
-    finally:
-        for side in (operator, robot):
-            try:
-                await side.disconnect()
-            except Exception:  # noqa: BLE001
-                pass
+    await pair.robot.set_active_operator(None)
+    assert await wait_for(lambda: pair.robot.active_operator() is None)
+    with pytest.raises(PortalError.AmbiguousPeer):
+        await pair.robot.perform_rpc("confirm")
+    await other.disconnect()
+    assert await wait_for(lambda: pair.robot.operators() == ["operator"])
+    assert await pair.robot.perform_rpc("confirm", "go") == "operator:go"
+    await pair.operator.disconnect()
+    assert await wait_for(lambda: pair.robot.operators() == [])
+    with pytest.raises(PortalError.NoPeer):
+        await pair.robot.perform_rpc("confirm")
 
 
-async def test_rpc_handler_error_propagates(pair):
-    """An application error raised by the handler surfaces on the caller."""
+async def test_handler_errors_reach_the_caller(pair):
     await pair.start()
 
-    async def handler(data):
-        raise RpcError.Error(code=1234, message="boom", data=None)
+    def refuse(data):
+        raise RpcError.Error(code=1234, message="arm is not homed", data="retry")
 
-    pair.robot.register_rpc_method("fail", handler)
-    await asyncio.sleep(0.1)
+    def crash(data):
+        raise ZeroDivisionError("oops")
 
-    with pytest.raises(PortalError):
-        await pair.operator.perform_rpc(
-            "fail", "", destination=pair.robot.local_identity()
-        )
+    pair.robot.register_rpc_method("refuse", refuse)
+    pair.robot.register_rpc_method("crash", crash)
+    with pytest.raises(PortalError.Rpc, match="arm is not homed"):
+        await pair.operator.perform_rpc("refuse")
+    with pytest.raises(PortalError.Rpc, match="handler raised ZeroDivisionError: oops"):
+        await pair.operator.perform_rpc("crash")
+
+
+async def test_an_unknown_or_unregistered_method_is_unsupported(pair):
+    await pair.start()
+    pair.robot.register_rpc_method("ping", lambda data: "pong")
+    assert await pair.operator.perform_rpc("ping") == "pong"
+    pair.robot.unregister_rpc_method("ping")
+    for method in ("ping", "never-registered"):
+        with pytest.raises(PortalError.Rpc, match="(?i)not supported"):
+            await pair.operator.perform_rpc(method)
+
+
+async def test_a_slow_handler_times_out_on_the_caller(pair):
+    await pair.start()
+
+    async def slow(data):
+        await asyncio.sleep(3)
+        return "late"
+
+    pair.robot.register_rpc_method("slow", slow)
+    with pytest.raises(PortalError.Rpc, match="(?i)timeout|timed out"):
+        await pair.operator.perform_rpc("slow", response_timeout_ms=500)

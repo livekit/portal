@@ -47,6 +47,8 @@ livekit-portal = "livekit.portal._cli:main"
 # into example directories at repo root.
 asyncio_mode = "auto"
 testpaths = ["tests"]
+# The dev server's `devkey`/`secret` pair is short on purpose.
+filterwarnings = ["ignore::jwt.warnings.InsecureKeyLengthWarning"]
 # Stress tests push multi-MB frames for minutes; run them with `-m stress`.
 addopts = "-m 'not stress'"
 markers = ["stress: long-running load tests, excluded by default"]

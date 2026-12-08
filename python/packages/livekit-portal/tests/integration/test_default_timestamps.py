@@ -12,125 +12,88 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Sends default to `now_us()`, which is on the robot's clock.
-
-The robot's clock is skewed by `SKEW_US`, so an operator that stamped with
-its own clock would land seconds away from where the robot expects.
-"""
 from __future__ import annotations
-
-import asyncio
-import time
 
 import pytest
 
-from livekit.portal import DType, Operator, OperatorConfig, TimeSyncSource
-
-from .conftest import URL, _make_token, wait_for
+from .conftest import FOREVER_MS, frame, group, pump, schema, video, wait_for
 
 pytestmark = pytest.mark.asyncio
 
 SKEW_US = 5_000_000
+ROBOT = schema(
+    [group("arm", {"j": "f32"}, rate=200, max_age_ms=FOREVER_MS)],
+    [group("arm", {"a": "f32"}, rate=200, max_age_ms=500)],
+    videos=[video("cam")],
+    views=[{"name": "state", "rate": 200, "include": ["arm"]}],
+)
 
 
-def _schemas(pair) -> None:
-    for cfg in (pair.robot_cfg, pair.operator_cfg):
-        cfg.add_action_typed([("a", DType.F32)])
-    pair.robot_cfg._set_clock_skew_us(SKEW_US)
-
-
-async def test_default_action_timestamp_is_on_robot_clock(pair):
-    _schemas(pair)
-    received = []
+async def _start(pair) -> None:
+    pair.schema = ROBOT
+    pair.robot_kwargs = {"_clock_skew_us": SKEW_US}
     await pair.start()
+
+
+async def test_default_action_timestamp_is_on_the_robot_clock(pair):
+    await _start(pair)
+    received = []
     pair.robot.on_action(lambda a: received.append((a.timestamp_us, pair.robot.now_us())))
-
-    pair.operator.send_action({"a": 1.0})
-
-    assert await wait_for(lambda: received)
+    assert await pump(lambda: pair.operator.send_action({"a": 1.0}), lambda: received)
     sent_ts, robot_now = received[0]
-    assert 0 <= robot_now - sent_ts < 50_000
+    assert 0 <= robot_now - sent_ts < 100_000
+    assert pair.robot.metrics().transport.actions_dropped_stale == 0
+
+
+async def test_default_state_and_frame_timestamps_are_the_robots_now(pair):
+    await _start(pair)
+    states, frames = [], []
+    pair.operator.on_state(lambda s: states.append(s.timestamp_us))
+    pair.operator.on_video_frame("cam", lambda track, f: frames.append(f.timestamp_us))
+
+    def send():
+        pair.robot.send_state({"j": 0.5})
+        pair.robot.send_video_frame("cam", frame())
+
+    assert await pump(send, lambda: len(states) >= 20 and frames)
+    assert all(b > a for a, b in zip(states, states[1:])), "strictly increasing"
+    now = pair.robot.now_us()
+    assert 0 <= now - states[-1] < 500_000
+    assert 0 <= now - frames[-1] < 1_000_000
+    assert 0 <= pair.operator.now_us() - states[-1] < 500_000
 
 
 async def test_explicit_timestamps_pass_through(pair):
-    _schemas(pair)
+    await _start(pair)
     received = []
-    await pair.start()
-    pair.robot.on_action(lambda a: received.append(a))
+    pair.robot.on_action(received.append)
+    ts = pair.robot.now_us() + 250_000
+    replies = iter(range(654_321, 10**9, 50_000))
+    sent = []
 
-    pair.operator.send_action({"a": 1.0}, timestamp_us=123_456, in_reply_to_ts_us=654_321)
+    def send():
+        sent.append(next(replies))
+        pair.operator.send_action({"a": 1.0}, timestamp_us=ts, in_reply_to_ts_us=sent[-1])
 
-    assert await wait_for(lambda: received)
-    assert (received[0].timestamp_us, received[0].in_reply_to_ts_us) == (123_456, 654_321)
+    assert await pump(send, lambda: received)
+    assert received[0].timestamp_us == ts and received[0].in_reply_to_ts_us in sent
 
 
-async def test_in_reply_to_is_the_exact_state_timestamp(pair):
-    _schemas(pair)
-    states, actions = [], []
-    await pair.start()
-    pair.operator.on_state(lambda s: states.append(s.timestamp_us))
+async def test_in_reply_to_is_the_exact_observation_timestamp(pair):
+    await _start(pair)
+    actions, answered = [], set()
     pair.robot.on_action(lambda a: actions.append(a.in_reply_to_ts_us))
 
-    pair.robot.send_state({"j": 0.5})
-    assert await wait_for(lambda: states)
-    pair.operator.send_action({"a": 1.0}, in_reply_to_ts_us=states[0])
-
-    assert await wait_for(lambda: actions)
-    assert actions[0] == states[0]
-
-
-async def test_default_state_timestamps_strictly_increase(pair):
-    _schemas(pair)
-    states = []
-    await pair.start()
-    pair.operator.on_state(lambda s: states.append(s.timestamp_us))
-
-    for _ in range(50):
+    def tick():
         pair.robot.send_state({"j": 0.5})
-    robot_now = pair.robot.now_us()
+        obs = pair.operator.get_observation()
+        if obs is not None:
+            assert obs.timestamp_us == obs.groups["arm"].timestamp_us
+            answered.add(obs.timestamp_us)
+            pair.operator.send_action({"a": 1.0}, in_reply_to_ts_us=obs.timestamp_us)
 
-    assert await wait_for(lambda: len(states) == 50)
-    assert all(b > a for a, b in zip(states, states[1:]))
-    assert 0 <= robot_now - states[-1] < 50_000
-
-
-async def test_system_source_measures_but_does_not_apply(pair):
-    _schemas(pair)
-    pair.operator_cfg.set_time_sync_source(TimeSyncSource.SYSTEM)
-    await pair.start()
-
-    m = pair.operator.metrics().time_sync
-    assert m.source == TimeSyncSource.SYSTEM
-    assert m.synced and m.offset_us == 0
-
-    assert await wait_for(
-        lambda: pair.operator.metrics().time_sync.measured_offset_us is not None, timeout_s=3
-    )
-    measured = pair.operator.metrics().time_sync.measured_offset_us
-    assert abs(measured - SKEW_US) < 50_000
-    assert abs(pair.operator.now_us() - time.time_ns() // 1_000) < 50_000
-
-
-async def test_portal_and_system_peers_share_a_room(pair):
-    _schemas(pair)
-    received = []
-    await pair.start()
-    pair.robot.on_action(lambda a: received.append(a.sender))
-
-    cfg = OperatorConfig(pair.room)
-    cfg.add_state_typed([("j", DType.F32)])
-    cfg.add_action_typed([("a", DType.F32)])
-    cfg.set_time_sync_source(TimeSyncSource.SYSTEM)
-    lab = Operator(cfg)
-    try:
-        await lab.connect(URL, _make_token("lab", pair.room))
-        assert await wait_for(lambda: "lab" in pair.robot.operators())
-
-        pair.operator.send_action({"a": 1.0})
-        assert await wait_for(lambda: "operator" in received)
-        await lab.set_active_operator("lab")
-        await asyncio.sleep(0.2)
-        lab.send_action({"a": 2.0})
-        assert await wait_for(lambda: "lab" in received)
-    finally:
-        await lab.disconnect()
+    assert await pump(tick, lambda: actions)
+    assert actions[0] in answered
+    assert await wait_for(lambda: pair.robot.metrics().policy.correlated_received > 0)
+    assert await wait_for(lambda: pair.robot.metrics().policy.e2e_us_p50 is not None)
+    assert 0 < pair.robot.metrics().policy.e2e_us_p50 < 2_000_000

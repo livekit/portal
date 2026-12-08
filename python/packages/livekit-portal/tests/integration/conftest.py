@@ -12,50 +12,66 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Integration tests against a real LiveKit server.
+"""Needs a server with `enable_participant_data_blob: true`:
 
-Skipped automatically when `LIVEKIT_URL` is not in the environment, so a
-plain `pytest` run still works without a server. The minimal invocation
-for a local dev server is:
-
-    LIVEKIT_URL=ws://localhost:7880 pytest tests/integration
-
-`LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` default to `devkey` / `secret`
-(LiveKit's stock dev creds). Override both for a non-local server.
-
-Each test gets a fresh room name so parallel runs don't collide and each
-scenario starts from a clean slate.
+    LIVEKIT_URL=ws://localhost:7880 pytest tests -n 4
 """
 from __future__ import annotations
 
+import asyncio
 import datetime
 import os
 import pathlib
 import time
-from typing import Optional
+from typing import Any, Optional
 
+import numpy as np
 import pytest
 
-from livekit.portal import DType, Operator, OperatorConfig, Robot, RobotConfig
+from livekit.portal import Observer, Operator, Robot
 
 
-# `LIVEKIT_URL` is the explicit opt-in: integration tests are skipped
-# entirely when it's missing so a bare `pytest` doesn't accidentally hit
-# a server. The keys default to LiveKit's stock dev creds so a local
-# `livekit-server --dev` run needs only `LIVEKIT_URL`.
+# Skipped without `LIVEKIT_URL`, so a bare `pytest` never hits a server.
 URL = os.environ.get("LIVEKIT_URL")
 API_KEY = os.environ.get("LIVEKIT_API_KEY", "devkey")
 API_SECRET = os.environ.get("LIVEKIT_API_SECRET", "secret")
 
 
-# Derived rather than enumerated: every module in this directory needs a
-# server, and a hand-maintained list silently un-skips any file someone
-# forgets to add. That surfaces as a confusing `NoneType` deep inside the FFI
-# rather than as a skip, and only in an environment without `LIVEKIT_URL` —
-# so it passes locally for whoever wrote the file and fails in CI.
+# Derived, not listed: a file missing from a list would run without a server.
 collect_ignore = (
     [] if URL else sorted(p.name for p in pathlib.Path(__file__).parent.glob("test_*.py"))
 )
+
+W, H = 64, 48
+FOREVER_MS = 600_000
+
+
+def group(name: str, fields: dict, rate: float = 30, **options: Any) -> dict:
+    return {
+        "group": name,
+        "rate": rate,
+        "fields": [{"name": n, "dtype": d} for n, d in fields.items()],
+        **options,
+    }
+
+
+def video(name: str, codec: str = "vp8", rate: float = 30, **options: Any) -> dict:
+    return {"name": name, "codec": codec, "rate": rate, "width": W, "height": H, **options}
+
+
+def schema(state=(), action=(), **sections: Any) -> dict:
+    return {"version": 2, "state": list(state), "action": list(action), **sections}
+
+
+BASIC = schema([{"name": "j", "dtype": "f32"}], [{"name": "a", "dtype": "f32"}])
+
+
+def frame(value: int = 128, width: int = W, height: int = H) -> np.ndarray:
+    return np.full((height, width, 3), value, dtype=np.uint8)
+
+
+def new_room(prefix: str = "test") -> str:
+    return f"{prefix}-{int(time.time() * 1000)}-{os.urandom(2).hex()}"
 
 
 async def wait_for(
@@ -63,17 +79,7 @@ async def wait_for(
     timeout_s: float = 15.0,
     interval_s: float = 0.05,
 ) -> bool:
-    """Poll `predicate` until it returns truthy or `timeout_s` elapses, then
-    return its final value.
-
-    Use this instead of a fixed `asyncio.sleep` before a receive assertion.
-    Large byte-stream payloads (e.g. a 25 MB raw frame) can take several
-    seconds to traverse the SFU, so a fixed settle window races the transfer
-    and flakes under load. Polling returns as soon as the data arrives and
-    only waits out the full timeout on genuine failure.
-    """
-    import asyncio
-
+    """Use instead of a fixed sleep, which races the transfer under load."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_s
     while loop.time() < deadline:
@@ -83,6 +89,19 @@ async def wait_for(
     return bool(predicate())
 
 
+async def pump(send, until, timeout_s: float = 15.0, interval_s: float = 0.02) -> bool:
+    """State, actions and telemetry are lossy and a new subscriber misses
+    the first samples, so a test streams until the other side has them."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_s
+    while loop.time() < deadline:
+        send()
+        if until():
+            return True
+        await asyncio.sleep(interval_s)
+    return bool(until())
+
+
 def _make_token(
     identity: str,
     room: str,
@@ -90,8 +109,7 @@ def _make_token(
     attributes: Optional[dict] = None,
     can_update_own_metadata: bool = True,
 ) -> str:
-    # Imported lazily so the regular test suite doesn't need livekit-api
-    # installed when integration tests are skipped.
+    # Lazy: livekit-api is only needed when integration tests run.
     from livekit import api
 
     grants = api.VideoGrants(
@@ -99,8 +117,6 @@ def _make_token(
         room=room,
         can_publish=True,
         can_subscribe=True,
-        # v0.2 multi-controller relies on Portal self-setting the `role`
-        # attribute on connect; the grant must permit it.
         can_update_own_metadata=can_update_own_metadata,
     )
     builder = (
@@ -115,56 +131,59 @@ def _make_token(
 
 
 class Pair:
-    """Robot + Operator on the same fresh room, both connected.
-
-    Tests that intentionally diverge schemas mutate `robot_cfg` /
-    `operator_cfg` BEFORE calling `start()`. State schema is preset on
-    both sides so observations can form, even when the test only cares
-    about actions.
-
-    The operator self-claims the active-operator pointer after connect so
-    its actions actually reach the robot — the action gate drops anything
-    from a non-active operator.
-    """
-
     def __init__(self) -> None:
-        self.room = f"stress-{int(time.time()*1000)}-{os.urandom(2).hex()}"
-        self.robot_cfg = RobotConfig(self.room)
-        self.operator_cfg = OperatorConfig(self.room)
-        self.robot_cfg.add_state_typed([("j", DType.F32)])
-        self.operator_cfg.add_state_typed([("j", DType.F32)])
+        self.room = new_room()
+        self.schema: Any = BASIC
+        self.robot_kwargs: dict = {}
+        self.operator_kwargs: dict = {}
         self.robot: Optional[Robot] = None
         self.operator: Optional[Operator] = None
+        self.found = None
+        self._peers: list = []
 
-    async def start(self) -> None:
-        import asyncio
-        self.robot = Robot(self.robot_cfg)
-        self.operator = Operator(self.operator_cfg)
-        await self.robot.connect(URL, _make_token("robot", self.room))
-        await asyncio.sleep(0.2)
-        await self.operator.connect(URL, _make_token("operator", self.room))
-        await self.operator.set_active_operator(self.operator.local_identity())
-        await asyncio.sleep(0.1)
+    def token(self, identity: str, **kwargs: Any) -> str:
+        return _make_token(identity, self.room, **kwargs)
+
+    async def start_robot(self, schema: Any = None, **kwargs: Any) -> Robot:
+        if self.robot is not None:
+            await self.robot.disconnect()
+        robot = Robot(self.schema if schema is None else schema, **{**self.robot_kwargs, **kwargs})
+        self._peers.append(robot)
+        for rpc in robot.get_schema().rpcs:
+            robot.register_rpc_method(rpc, lambda data, rpc=rpc: f"{rpc}:{data.payload}")
+        await robot.connect(URL, self.token("robot"))
+        self.robot = robot
+        return robot
+
+    async def add(self, peer: Any, identity: str, find: bool = True) -> Any:
+        self._peers.append(peer)
+        await peer.connect(URL, self.token(identity))
+        if find:
+            await peer.find_robot_participant()
+        return peer
+
+    async def start(self, claim: bool = True) -> None:
+        await self.start_robot()
+        self.operator = Operator(**self.operator_kwargs)
+        await self.add(self.operator, "operator", find=False)
+        self.found = await self.operator.find_robot_participant()
+        if claim:
+            await self.operator.set_active_operator("operator")
+            assert await wait_for(lambda: self.robot.active_operator() == "operator")
+
+    async def observer(self, identity: str = "observer", **kwargs: Any) -> Observer:
+        return await self.add(Observer(**kwargs), identity)
 
     async def stop(self) -> None:
-        if self.operator:
+        for peer in reversed(self._peers):
             try:
-                await self.operator.disconnect()
-            except Exception:  # noqa: BLE001
-                pass
-        if self.robot:
-            try:
-                await self.robot.disconnect()
+                await peer.disconnect()
             except Exception:  # noqa: BLE001
                 pass
 
 
 @pytest.fixture
 async def pair():
-    """Yields a fresh Pair; the test populates configs and calls
-    `await pair.start()` itself. Teardown disconnects both sides even if
-    the test panics, so a flaky network failure doesn't leak rooms.
-    """
     p = Pair()
     try:
         yield p
@@ -173,13 +192,6 @@ async def pair():
 
 
 class RawPeer:
-    """A plain `livekit.rtc` participant: no Portal, any attributes, any bytes.
-
-    Stands in for peers Portal must defend against: another protocol
-    version, a spoofed role, or a malformed packet. Records every data
-    packet it hears as `(topic, sender, payload)`.
-    """
-
     def __init__(self, room: str, identity: str, attributes: Optional[dict] = None) -> None:
         from livekit import rtc
 

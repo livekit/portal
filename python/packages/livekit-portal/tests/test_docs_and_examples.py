@@ -12,11 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Keep the examples and the docs' code in step with the API.
-
-Every example must compile, and every name a docs snippet imports from
-`livekit.portal` must exist.
-"""
 from __future__ import annotations
 
 import importlib
@@ -46,17 +41,17 @@ def test_example_compiles(path, tmp_path):
     py_compile.compile(str(path), cfile=str(tmp_path / "out.pyc"), doraise=True)
 
 
-def _doc_imports():
-    for doc in DOCS:
-        for block in PYTHON_BLOCK.findall(doc.read_text()):
-            for module, names in IMPORT.findall(block):
-                for name in names.split(","):
-                    name = name.strip().split(" as ")[0].strip()
-                    if name and name.isidentifier():
-                        yield doc.relative_to(REPO), module, name
+DOC_IMPORTS = sorted({
+    (doc.relative_to(REPO), module, name.strip().split(" as ")[0].strip())
+    for doc in DOCS
+    for block in PYTHON_BLOCK.findall(doc.read_text())
+    for module, names in IMPORT.findall(block)
+    for name in names.split(",")
+    if name.strip().split(" as ")[0].strip().isidentifier()
+})
 
 
-@pytest.mark.parametrize("doc, module, name", sorted(set(_doc_imports())), ids=str)
+@pytest.mark.parametrize("doc, module, name", DOC_IMPORTS, ids=str)
 def test_docs_import_real_names(doc, module, name):
     if module == "livekit.portal.recording" and name == "RrdSink":
         pytest.importorskip("rerun")

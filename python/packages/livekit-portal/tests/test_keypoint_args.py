@@ -12,17 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Keypoint arguments are checked before anything is sent."""
 from __future__ import annotations
 
 import pytest
 
-from livekit.portal import Operator, OperatorConfig
+from livekit.portal import Operator
 
 
 @pytest.mark.asyncio
 async def test_invalid_arguments_fail_before_sending():
-    op = Operator(OperatorConfig("demo"))
+    op = Operator()
     try:
         with pytest.raises(TypeError, match="type must be a str"):
             await op.send_keypoint(1)  # type: ignore[arg-type]

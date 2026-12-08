@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""What an output format implements."""
 from __future__ import annotations
 
 import argparse
@@ -33,8 +32,7 @@ class DatasetSpec:
 
 
 class Writer(Protocol):
-    """Writes episodes into one dataset. Like a recording `Sink`: `open`
-    first, `close` exactly once, last."""
+    """Writes episodes into one dataset: `open` first, `close` once, last."""
 
     def open(self, spec: DatasetSpec) -> None: ...
 

@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Keypoints: `{type, payload}` from any role, to every role, on one clock."""
 from __future__ import annotations
 
 import asyncio
@@ -20,17 +19,9 @@ import json
 
 import pytest
 
-from livekit.portal import (
-    DType,
-    Keypoint,
-    Observer,
-    ObserverConfig,
-    Operator,
-    OperatorConfig,
-    PortalError,
-)
+from livekit.portal import PROTOCOL_VERSION, Keypoint, Operator, PortalError
 
-from .conftest import URL, RawPeer, _make_token, wait_for
+from .conftest import RawPeer, wait_for
 
 pytestmark = pytest.mark.asyncio
 
@@ -38,20 +29,10 @@ KEYPOINT_TOPIC = "portal_keypoint"
 SKEW_US = 5_000_000
 
 
-def _peer_cfg(cls, room: str):
-    cfg = cls(room)
-    cfg.add_state_typed([("j", DType.F32)])
-    return cfg
-
-
 async def _room(pair):
-    """Robot, operator, a second operator and an observer, each recording
-    the keypoints it hears."""
     await pair.start()
-    op2 = Operator(_peer_cfg(OperatorConfig, pair.room))
-    obs = Observer(_peer_cfg(ObserverConfig, pair.room))
-    await op2.connect(URL, _make_token("op2", pair.room))
-    await obs.connect(URL, _make_token("observer", pair.room))
+    op2 = await pair.add(Operator(), "op2")
+    obs = await pair.observer()
     peers = {"robot": pair.robot, "operator": pair.operator, "op2": op2, "observer": obs}
     heard: dict[str, list[Keypoint]] = {name: [] for name in peers}
     for name, peer in peers.items():
@@ -64,36 +45,28 @@ async def _room(pair):
 
 async def test_every_role_hears_the_same_keypoint(pair):
     peers, heard = await _room(pair)
-    try:
-        present = await pair.operator.send_keypoint(
-            "recording", {"task_description": "pick the blue cube"}, timestamp_us=1234
-        )
-        assert present == ["observer"]
-        assert await wait_for(lambda: all(heard.values()))
-        expected = Keypoint("recording", {"task_description": "pick the blue cube"}, 1234, "operator")
-        for name, kps in heard.items():
-            assert kps == [expected], name
-    finally:
-        for name in ("op2", "observer"):
-            await peers[name].disconnect()
+    present = await pair.operator.send_keypoint(
+        "recording", {"task_description": "pick the blue cube"}, timestamp_us=1234
+    )
+    assert present == ["observer"]
+    assert await wait_for(lambda: all(heard.values()))
+    expected = Keypoint("recording", {"task_description": "pick the blue cube"}, 1234, "operator")
+    for name, kps in heard.items():
+        assert kps == [expected], name
 
 
 async def test_robot_and_observer_can_send(pair):
     peers, heard = await _room(pair)
-    try:
-        await pair.robot.send_keypoint("subtask", {"subtask_description": "grasp"})
-        await peers["observer"].send_keypoint("idle")
-        assert await wait_for(lambda: len(heard["op2"]) == 2)
-        by_type = {kp.type: kp for kp in heard["op2"]}
-        assert by_type["subtask"].sender == "robot"
-        assert (by_type["idle"].sender, by_type["idle"].payload) == ("observer", {})
-    finally:
-        for name in ("op2", "observer"):
-            await peers[name].disconnect()
+    await pair.robot.send_keypoint("subtask", {"subtask_description": "grasp"})
+    await peers["observer"].send_keypoint("idle")
+    assert await wait_for(lambda: len(heard["op2"]) == 2)
+    by_type = {kp.type: kp for kp in heard["op2"]}
+    assert by_type["subtask"].sender == "robot"
+    assert (by_type["idle"].sender, by_type["idle"].payload) == ("observer", {})
 
 
 async def test_default_timestamp_is_on_the_robot_clock(pair):
-    pair.robot_cfg._set_clock_skew_us(SKEW_US)
+    pair.robot_kwargs = {"_clock_skew_us": SKEW_US}
     heard = []
     await pair.start()
     pair.robot.on_keypoint(lambda kp: heard.append(kp))
@@ -103,11 +76,6 @@ async def test_default_timestamp_is_on_the_robot_clock(pair):
 
     assert await wait_for(lambda: heard)
     assert abs(robot_now - heard[0].timestamp_us) < 50_000
-
-
-async def test_no_observers_returns_empty(pair):
-    await pair.start()
-    assert await pair.operator.send_keypoint("idle") == []
 
 
 async def test_burst_arrives_in_order(pair):
@@ -125,7 +93,7 @@ async def test_rich_payloads_roundtrip(pair):
     await pair.start()
     pair.robot.on_keypoint(lambda kp: heard.append(kp.payload))
     payload = {"text": "ünïcödé 🤖", "nested": {"xs": [1, 2.5, None], "ok": True}}
-    await pair.operator.send_keypoint("note", payload)
+    assert await pair.operator.send_keypoint("note", payload) == []
     assert await wait_for(lambda: heard)
     assert heard[0] == payload
 
@@ -142,7 +110,7 @@ async def test_strangers_and_garbage_are_ignored(pair):
     pair.robot.on_keypoint(lambda kp: heard.append(kp.sender))
     stranger = RawPeer(pair.room, "stranger")
     peer = RawPeer(
-        pair.room, "raw-op", attributes={"lk.portal.role": "operator", "lk.portal.version": "3"}
+        pair.room, "raw-op", attributes={"lk.portal.role": "operator", "lk.portal.version": PROTOCOL_VERSION}
     )
     try:
         await stranger.connect()

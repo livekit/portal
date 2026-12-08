@@ -12,240 +12,191 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Stalled-track handling against a live LiveKit server.
-
-The unit tests drive `SyncBuffer` directly. These drive the whole path —
-publish, SFU, receive, decode, sync — because the thing being fixed is an
-operational failure (a camera dies mid-session), and the interesting question
-is what the *consumer* sees when it happens.
-
-Timestamps are supplied explicitly so the stream clock is deterministic:
-`max_lag` is measured in sender-clock time, so a test that relied on wall-clock
-arrival would be racing the network for no reason.
-
-Skipped automatically when `LIVEKIT_URL` isn't set (see conftest).
-"""
 from __future__ import annotations
 
-import asyncio
-
-import numpy as np
 import pytest
 
-from livekit.portal import (
-    FrameSource,
-    Observation,
-    StallBehavior,
-    VideoCodec,
-)
+from livekit.portal import Source
+
+from .conftest import H, W, frame, group, pump, schema, video
 
 pytestmark = pytest.mark.asyncio
 
-# Byte-stream receive races a few hops (stream open → read → decode → sync →
-# callback hop to the asyncio loop). Generous on localhost.
-SETTLE_S = 0.6
-
-# Sender-clock spacing between moments, in microseconds. Comfortably wider
-# than the default match window (tolerance/fps = 50ms) so nothing matches by
-# accident, and wider than MAX_LAG so one silent step trips the budget.
-STEP_US = 100_000
-MAX_LAG_MS = 50
+MAX_AGE_MS = 300
 
 
-def _frame(width: int = 32, height: int = 24, seed: int = 0) -> np.ndarray:
-    x = np.arange(width, dtype=np.int32)
-    y = np.arange(height, dtype=np.int32)[:, None]
-    r = np.broadcast_to(((x + seed) % 256).astype(np.uint8), (height, width))
-    g = np.broadcast_to(((y + seed) % 256).astype(np.uint8), (height, width))
-    b = ((x + y + seed) % 256).astype(np.uint8)
-    return np.stack([r, g, b], axis=-1)
+def _robot(behavior: str | None, camera: bool = False, **stale) -> dict:
+    options = {"max_age_ms": MAX_AGE_MS, **stale}
+    if behavior is not None:
+        options["stall_behavior"] = behavior
+    arm = group("arm", {"j": "f32"}, rate=50)
+    if camera:
+        return schema([arm], videos=[video("cam", rate=30, **options)])
+    return schema([arm, group("base", {"vx": "f32", "on": "bool", "n": "u8"}, rate=10, **options)])
 
 
-def _declare(pair, policy: StallBehavior | None = None) -> None:
-    """Two cameras on the byte-stream path, so frames arrive deterministically
-    rather than through libwebrtc's rate-adapting encoder.
+class Stream:
+    def __init__(self, pair, camera: bool = False) -> None:
+        self.pair, self.camera, self.stalled, self.i = pair, camera, False, 0
 
-    The stall knobs go on the **operator only**. Observations are assembled
-    where they are received, so that is the side that reads them; leaving the
-    robot at its defaults keeps every test below an implicit check that the
-    receiver alone is in charge.
-    """
-    for cfg in (pair.robot_cfg, pair.operator_cfg):
-        cfg.add_video("cam1", codec=VideoCodec.RAW)
-        cfg.add_video("cam2", codec=VideoCodec.RAW)
-    pair.operator_cfg.set_max_lag_ms(MAX_LAG_MS)
-    if policy is not None:
-        pair.operator_cfg.set_stall_behavior(policy)
+    def tick(self) -> None:
+        self.i += 1
+        robot = self.pair.robot
+        robot.send_state({"j": float(self.i)}, group="arm")
+        if self.stalled:
+            return
+        if self.camera:
+            robot.send_video_frame("cam", frame(200))
+        else:
+            robot.send_state({"vx": 1.5, "on": True, "n": 7}, group="base")
 
+    async def until(self, done, timeout_s: float = 10.0) -> bool:
+        return await pump(self.tick, done, timeout_s=timeout_s)
 
-async def _run_cam2_dies(pair, obs: list[Observation], base: int) -> None:
-    """Three moments: both cameras healthy, then cam2 goes silent while cam1
-    keeps carrying the stream clock forward past the lag budget."""
-    pair.robot.send_video_frame("cam1", _frame(seed=1), timestamp_us=base)
-    pair.robot.send_video_frame("cam2", _frame(seed=2), timestamp_us=base)
-    pair.robot.send_state({"j": 0.0}, timestamp_us=base)
-    await asyncio.sleep(SETTLE_S)
-
-    # cam2 is now dead. This moment is still inside its budget, so it waits.
-    pair.robot.send_video_frame("cam1", _frame(seed=3), timestamp_us=base + STEP_US)
-    pair.robot.send_state({"j": 1.0}, timestamp_us=base + STEP_US)
-    await asyncio.sleep(SETTLE_S)
-
-    # cam1 alone carries the clock past the budget, which is the case
-    # capacity eviction could never reach — no further state is sent.
-    pair.robot.send_video_frame("cam1", _frame(seed=4), timestamp_us=base + 2 * STEP_US)
-    await asyncio.sleep(SETTLE_S)
+    async def run(self, seconds: float) -> None:
+        await pump(self.tick, lambda: False, timeout_s=seconds)
 
 
-async def test_omit_keeps_healthy_camera_visible(pair):
-    """The headline case: one camera dying must not blank the other.
-
-    Under `OMIT` the moment survives with cam1 live and cam2 carrying a
-    placeholder — and the `cam2` key is still present, so consumer code
-    indexing it does not start raising.
-    """
-    _declare(pair, StallBehavior.OMIT)
-    obs: list[Observation] = []
+async def _start(pair, behavior, camera: bool = False, **stale):
+    pair.schema = _robot(behavior, camera, **stale)
     await pair.start()
-    pair.operator.on_observation(lambda o: obs.append(o))
-
-    await _run_cam2_dies(pair, obs, base=1_000_000)
-
-    assert len(obs) >= 2, f"expected the stalled moment to resolve, got {len(obs)}"
-    last = obs[-1]
-    assert set(last.frames) == {"cam1", "cam2"}, "every declared track keeps its key"
-    assert last.frames["cam1"].source is FrameSource.LIVE
-    assert last.frames["cam2"].source is FrameSource.OMITTED
-
-    # The placeholder inherits the dead camera's geometry and the timestamp of
-    # its last real frame, so staleness stays measurable.
-    assert last.frames["cam2"].width == 32
-    assert last.frames["cam2"].height == 24
-    assert last.frames["cam2"].timestamp_us == 1_000_000
+    observations, drops = [], []
+    pair.operator.on_observation(observations.append)
+    pair.operator.on_observation_dropped(drops.append)
+    stream = Stream(pair, camera)
+    assert await stream.until(lambda: observations), "no observation while everything streams"
+    assert observations[-1].groups["arm"].source == Source.LIVE
+    # Ticks before the first sample of the other stream had nothing to pair
+    # with and were dropped, whatever the behavior. Those are not the test's.
+    drops.clear()
+    return stream, observations, drops
 
 
-async def test_drop_loses_the_healthy_camera_too(pair):
-    """The contrast that makes `OMIT` worth having.
+async def test_drop_skips_the_observation_and_says_why(pair):
+    stream, observations, drops = await _start(pair, "drop")
+    stream.stalled = True
+    assert await stream.until(lambda: drops)
+    assert (drops[0].view, drops[0].stream) == ("default", "base")
 
-    With the default policy the same failure yields no observation at all, so
-    the operator loses every camera because one died. Asserting it here keeps
-    the two policies honest about how they differ.
-    """
-    _declare(pair, StallBehavior.DROP)
-    obs: list[Observation] = []
+    before = len(observations)
+    await stream.run(0.5)
+    assert len(observations) == before
+    sync = pair.operator.metrics().sync
+    assert sync.observations_dropped >= len(drops) > 0 and sync.held_observations_emitted == 0
+    assert drops[-1].timestamp_us > observations[-1].timestamp_us
+
+    stream.stalled = False
+    assert await stream.until(lambda: len(observations) > before), "no recovery"
+    assert observations[-1].groups["base"].source == Source.LIVE
+
+
+async def test_hold_delivers_the_last_sample_marked_held(pair):
+    stream, observations, drops = await _start(pair, "hold")
+    stream.stalled = True
+    held = lambda: observations[-1].groups["base"].source == Source.HELD  # noqa: E731
+    assert await stream.until(held)
+    obs = observations[-1]
+    base = obs.groups["base"]
+    assert base.values == {"vx": 1.5, "on": True, "n": 7}
+    assert obs.timestamp_us - base.timestamp_us > MAX_AGE_MS * 1000
+    assert obs.groups["arm"].source == Source.LIVE
+    assert obs.groups["arm"].timestamp_us == obs.timestamp_us
+    assert drops == []
+    assert pair.operator.metrics().sync.held_observations_emitted > 0
+
+    stream.stalled = False
+    assert await stream.until(lambda: observations[-1].groups["base"].source == Source.LIVE)
+
+
+async def test_omit_delivers_zeros_marked_omitted(pair):
+    stream, observations, drops = await _start(pair, "omit")
+    stream.stalled = True
+    omitted = lambda: observations[-1].groups["base"].source == Source.OMITTED  # noqa: E731
+    assert await stream.until(omitted)
+    obs = observations[-1]
+    assert obs.groups["base"].values == {"vx": 0.0, "on": False, "n": 0}
+    assert obs.groups["base"].values["on"] is False
+    assert obs.groups["arm"].source == Source.LIVE and obs.state["j"] > 0
+    assert drops == []
+
+    stream.stalled = False
+    assert await stream.until(lambda: observations[-1].groups["base"].source == Source.LIVE)
+    assert observations[-1].groups["base"].values == {"vx": 1.5, "on": True, "n": 7}
+
+
+async def test_a_sample_within_max_age_is_live_however_slow_the_group(pair):
+    stream, observations, drops = await _start(pair, "drop", max_age_ms=2_000)
+    count = len(observations)
+    stream.stalled = True
+    await stream.run(1.0)
+    assert len(observations) > count + 5
+    assert drops == []
+    assert all(o.groups["base"].source == Source.LIVE for o in observations)
+
+
+async def test_a_held_group_never_heard_from_has_nothing_to_deliver(pair):
+    pair.schema = _robot("hold")
     await pair.start()
-    pair.operator.on_observation(lambda o: obs.append(o))
+    observations, drops = [], []
+    pair.operator.on_observation(observations.append)
+    pair.operator.on_observation_dropped(drops.append)
+    stream = Stream(pair)
+    stream.stalled = True
+    assert await stream.until(lambda: len(drops) >= 3)
+    assert observations == [] and {d.stream for d in drops} == {"base"}
 
-    await _run_cam2_dies(pair, obs, base=2_000_000)
 
-    assert len(obs) == 1, f"only the healthy moment should emit, got {len(obs)}"
-    assert obs[0].frames["cam1"].source is FrameSource.LIVE
-    assert obs[0].frames["cam2"].source is FrameSource.LIVE
-
-
-async def test_freeze_substitutes_the_last_good_frame(pair):
-    """`FREEZE` keeps the moment too, but with real (older) pixels rather than
-    a placeholder — tagged `STALE` so a consumer can tell the difference."""
-    _declare(pair, StallBehavior.FREEZE)
-    obs: list[Observation] = []
+async def test_omit_does_not_wait_for_a_group_never_heard_from(pair):
+    pair.schema = _robot("omit")
     await pair.start()
-    pair.operator.on_observation(lambda o: obs.append(o))
-
-    await _run_cam2_dies(pair, obs, base=3_000_000)
-
-    assert len(obs) >= 2
-    last = obs[-1]
-    assert last.frames["cam1"].source is FrameSource.LIVE
-    assert last.frames["cam2"].source is FrameSource.STALE
-    assert last.frames["cam2"].timestamp_us == 3_000_000, "cam2's last real frame"
+    stream = Stream(pair)
+    stream.stalled = True
+    assert await stream.until(lambda: pair.operator.get_observation())
+    base = pair.operator.get_observation().groups["base"]
+    assert (base.source, base.values) == (Source.OMITTED, {"vx": 0.0, "on": False, "n": 0})
 
 
-async def test_policy_is_per_track_over_the_wire(pair):
-    """Per-track policy is the reason the knob exists: a load-bearing camera
-    can stay strict while a secondary one degrades gracefully."""
-    # Declared inline rather than through the setters: this is the form the
-    # Python docs lead with, so it needs to survive the round trip through the
-    # FFI and reach the sync buffer's per-track resolution.
-    pair.robot_cfg.add_video("cam1", codec=VideoCodec.RAW)
-    pair.robot_cfg.add_video("cam2", codec=VideoCodec.RAW)
-    pair.operator_cfg.add_video("cam1", codec=VideoCodec.RAW)
-    pair.operator_cfg.add_video(
-        "cam2", codec=VideoCodec.RAW, stall_behavior=StallBehavior.OMIT
+async def test_a_stalled_camera_is_held(pair):
+    stream, observations, drops = await _start(pair, "hold", camera=True)
+    last_live = lambda: [o for o in observations if o.frames["cam"].source == Source.LIVE][-1]  # noqa: E731
+    stream.stalled = True
+    assert await stream.until(lambda: observations[-1].frames["cam"].source == Source.HELD)
+    held = observations[-1].frames["cam"]
+    assert held.timestamp_us == last_live().frames["cam"].timestamp_us
+    assert held.data == last_live().frames["cam"].data
+    assert observations[-1].timestamp_us - held.timestamp_us > MAX_AGE_MS * 1000
+    assert observations[-1].groups["arm"].source == Source.LIVE
+    assert drops == []
+
+
+async def test_a_stalled_camera_is_omitted_as_a_placeholder(pair):
+    stream, observations, drops = await _start(pair, "omit", camera=True)
+    # The first observations may hold a placeholder: the camera's size is
+    # declared, so they do not wait for its first frame.
+    assert await stream.until(lambda: observations[-1].frames["cam"].source == Source.LIVE)
+    live = observations[-1].frames["cam"]
+    stream.stalled = True
+    assert await stream.until(lambda: observations[-1].frames["cam"].source == Source.OMITTED)
+    placeholder = observations[-1].frames["cam"]
+    assert (placeholder.width, placeholder.height) == (W, H)
+    assert len(placeholder.data) == W * H * 3 and placeholder.data != live.data
+    assert observations[-1].groups["arm"].source == Source.LIVE
+    assert drops == []
+    assert pair.operator.metrics().sync.frames_omitted["cam"] > 0
+    assert pair.operator.get_video_frame("cam").source == Source.LIVE
+
+    stream.stalled = False
+    assert await stream.until(lambda: observations[-1].frames["cam"].source == Source.LIVE)
+
+
+async def test_omit_on_a_camera_never_heard_from_uses_its_declared_size(pair):
+    pair.schema = schema(
+        [group("arm", {"j": "f32"}, rate=50)],
+        videos=[video("front", stall_behavior="omit", width=W, height=H)],
     )
-    pair.operator_cfg.set_stall_behavior(StallBehavior.DROP)
-    pair.operator_cfg.set_max_lag_ms(MAX_LAG_MS)
-
-    obs: list[Observation] = []
     await pair.start()
-    pair.operator.on_observation(lambda o: obs.append(o))
-
-    await _run_cam2_dies(pair, obs, base=4_000_000)
-
-    assert len(obs) >= 2, "cam2 is the lenient track, so the moment survives"
-    assert obs[-1].frames["cam2"].source is FrameSource.OMITTED
-
-
-async def test_omission_is_counted_per_track(pair):
-    """Ops need to know *which* camera is down without diffing key sets."""
-    _declare(pair, StallBehavior.OMIT)
-    obs: list[Observation] = []
-    await pair.start()
-    pair.operator.on_observation(lambda o: obs.append(o))
-
-    await _run_cam2_dies(pair, obs, base=5_000_000)
-
-    omitted = pair.operator.metrics().sync.frames_omitted
-    assert omitted.get("cam2", 0) >= 1, f"cam2 omissions not counted: {omitted}"
-    assert omitted.get("cam1", 0) == 0, "healthy camera must not be counted"
-
-
-async def test_recovery_returns_to_live(pair):
-    """A camera coming back must go straight to `LIVE`; the placeholder is not
-    sticky, or a recovered session would look permanently broken."""
-    _declare(pair, StallBehavior.OMIT)
-    obs: list[Observation] = []
-    await pair.start()
-    pair.operator.on_observation(lambda o: obs.append(o))
-
-    base = 6_000_000
-    await _run_cam2_dies(pair, obs, base=base)
-    assert obs[-1].frames["cam2"].source is FrameSource.OMITTED
-
-    # cam2 comes back, in range of a fresh moment.
-    ts = base + 3 * STEP_US
-    pair.robot.send_video_frame("cam1", _frame(seed=5), timestamp_us=ts)
-    pair.robot.send_video_frame("cam2", _frame(seed=6), timestamp_us=ts)
-    pair.robot.send_state({"j": 2.0}, timestamp_us=ts)
-    await asyncio.sleep(SETTLE_S)
-
-    assert obs[-1].frames["cam2"].source is FrameSource.LIVE
-    assert obs[-1].frames["cam1"].source is FrameSource.LIVE
-
-
-async def test_policy_is_read_on_the_receiving_side(pair):
-    """Setting the policy on the publisher must do nothing.
-
-    Nothing about a stall crosses the wire: a silent camera is by definition
-    sending nothing, so `OMIT` cannot be a message. The substitute is
-    synthesized by whoever is assembling observations, which is the operator.
-    Configuring only the robot therefore leaves the operator on its default
-    `DROP`, and the moment is discarded.
-
-    This is the mirror of `test_omit_keeps_healthy_camera_visible`: identical
-    traffic, policy on the other side, opposite outcome.
-    """
-    for cfg in (pair.robot_cfg, pair.operator_cfg):
-        cfg.add_video("cam1", codec=VideoCodec.RAW)
-        cfg.add_video("cam2", codec=VideoCodec.RAW)
-    # Deliberately the wrong side.
-    pair.robot_cfg.set_max_lag_ms(MAX_LAG_MS)
-    pair.robot_cfg.set_stall_behavior(StallBehavior.OMIT)
-
-    obs: list[Observation] = []
-    await pair.start()
-    pair.operator.on_observation(lambda o: obs.append(o))
-
-    await _run_cam2_dies(pair, obs, base=7_000_000)
-
-    assert len(obs) == 1, "the robot-side policy must have no effect"
-    assert all(f.source is FrameSource.LIVE for f in obs[0].frames.values())
+    send = lambda: pair.robot.send_state({"j": 1.0})  # noqa: E731
+    assert await pump(send, lambda: pair.operator.get_observation())
+    picture = pair.operator.get_observation().frames["front"]
+    assert (picture.source, picture.timestamp_us) == (Source.OMITTED, 0)
+    assert (picture.width, picture.height) == (W, H)

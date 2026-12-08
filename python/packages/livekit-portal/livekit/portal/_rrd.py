@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""`RrdSink`: one Rerun `.rrd` archive per recording."""
 from __future__ import annotations
 
 import datetime
@@ -51,7 +50,6 @@ class RrdSink:
     """Writes a recording to `<directory>/<session>-<start time>.rrd`.
 
     Two timelines, both on the robot's clock:
-
     - `robot_time` lines up an action with the frame it answered, so the
       frame, the state and the response share a row.
     - `action_time` keeps every action. Rerun keeps one value per entity per
@@ -91,9 +89,31 @@ class RrdSink:
         self._rec = rr.RecordingStream("livekit-portal", recording_id=stem)
         self._rec.save(self.path)
         self._now_us = session.now_us
+        schema = session.schema
+
+        def fields(items) -> list:
+            return [{"name": f.name, "dtype": f.dtype} for f in items]
+
+        def groups(items) -> list:
+            return [{"name": g.name, "rate": g.rate, "fields": list(g.fields)} for g in items.values()]
+
+        doc = {
+            "version": SCHEMA_VERSION,
+            "session": session.session,
+            "recorder": session.local_identity,
+            "started_at_us": session.started_at_us,
+            "time_sync_source": session.time_sync_source.name.lower(),
+            "state": fields(schema.state_fields().values()),
+            "action": fields(schema.action_fields().values()),
+            "telemetry": fields(schema.telemetry.values()),
+            "video": [{"name": v.name, "codec": v.codec} for v in schema.videos.values()],
+            "state_groups": groups(schema.state),
+            "action_groups": groups(schema.action),
+            "robot_schema": session.raw_schema,
+        }
         self._rec.log(
             "portal/schema",
-            rr.TextDocument(json.dumps(_schema(session), indent=2), media_type="application/json"),
+            rr.TextDocument(json.dumps(doc, indent=2), media_type="application/json"),
             static=True,
         )
 
@@ -101,8 +121,8 @@ class RrdSink:
         rec = self._stream()
         rec.reset_time()
         rec.set_time("robot_time", timestamp=_ts(state.timestamp_us))
-        for name, value in state.raw_values.items():
-            rec.log(f"observation/{_part(name)}", rr.Scalars(value))
+        for name, value in state.values.items():
+            rec.log(f"observation/{_part(name)}", rr.Scalars(float(value)))
 
     def write_frame(self, track: str, frame: "VideoFrameData") -> None:
         rec = self._stream()
@@ -130,8 +150,8 @@ class RrdSink:
         rec.set_time("robot_time", timestamp=_ts(action.timestamp_us if anchor is None else anchor))
         rec.set_time("action_time", timestamp=_ts(action.timestamp_us))
         prefix = f"action/{_part(action.sender)}"
-        for name, value in action.raw_values.items():
-            rec.log(f"{prefix}/{_part(name)}", rr.Scalars(value))
+        for name, value in action.values.items():
+            rec.log(f"{prefix}/{_part(name)}", rr.Scalars(float(value)))
         rec.log(f"{prefix}/active", rr.Scalars(1.0 if action.active else 0.0))
 
     def write_keypoint(self, keypoint: "Keypoint") -> None:
@@ -148,9 +168,9 @@ class RrdSink:
         rec.reset_time()
         rec.set_time("robot_time", timestamp=_ts(telemetry.timestamp_us))
         prefix = f"telemetry/{_part(telemetry.sender)}"
-        for name, value in telemetry.raw_values.items():
+        for name, value in telemetry.values.items():
             path = "/".join(_part(p) for p in name.split("/"))
-            rec.log(f"{prefix}/{path}", rr.Scalars(value))
+            rec.log(f"{prefix}/{path}", rr.Scalars(float(value)))
 
     def write_metrics(self, metrics: "PortalMetrics") -> None:
         rec = self._stream()
@@ -181,19 +201,3 @@ class RrdSink:
         if self._rec is None:
             raise RuntimeError("RrdSink is not open")
         return self._rec
-
-
-def _schema(session: "SessionInfo") -> dict:
-    return {
-        "version": SCHEMA_VERSION,
-        "session": session.session,
-        "recorder": session.local_identity,
-        "started_at_us": session.started_at_us,
-        "time_sync_source": session.time_sync_source.name.lower(),
-        "state": [{"name": f.name, "dtype": f.dtype.name.lower()} for f in session.state_schema],
-        "action": [{"name": f.name, "dtype": f.dtype.name.lower()} for f in session.action_schema],
-        "telemetry": [
-            {"name": f.name, "dtype": f.dtype.name.lower()} for f in session.telemetry_schema
-        ],
-        "video": [{"name": t.name, "codec": t.codec.name.lower()} for t in session.video_tracks],
-    }

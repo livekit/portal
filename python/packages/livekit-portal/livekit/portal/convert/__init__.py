@@ -12,13 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Turn `RrdSink` archives into training datasets.
-
-`read_archive` parses an archive into episodes and aligned rows; an output
-format is a `Writer` over those rows. `livekit-portal convert` wires the two
-together, picking the writer from `OUTPUTS`. Adding a format is a module with
-an `Output` and one entry in `OUTPUTS`.
-"""
 from typing import Dict
 
 from ._archive import (

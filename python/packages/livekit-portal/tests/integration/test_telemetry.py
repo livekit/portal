@@ -12,74 +12,93 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Telemetry: user-defined fields from any role, tagged with the sender and
-kept out of observations."""
 from __future__ import annotations
 
 import pytest
 
-from livekit.portal import DType, Observer, ObserverConfig, Telemetry
+from livekit.portal import PortalError
 
-from .conftest import URL, _make_token, wait_for
+from .conftest import BASIC, pump, schema, wait_for
 
 pytestmark = pytest.mark.asyncio
 
-SCHEMA = [("power/battery_v", DType.F32), ("estop", DType.BOOL)]
+SAMPLE = {"power/battery_v": 24.5, "estop": True, "errors": 3}
 
-
-def _declare(pair) -> None:
-    pair.robot_cfg.add_telemetry_typed(SCHEMA)
-    pair.operator_cfg.add_telemetry_typed(SCHEMA)
+ROBOT = schema(
+    [{"name": "j", "dtype": "f32"}],
+    telemetry=[
+        {"name": "power/battery_v", "dtype": "f32"},
+        {"name": "estop", "dtype": "bool"},
+        {"name": "errors", "dtype": "u16"},
+    ],
+)
 
 
 async def test_robot_telemetry_reaches_the_operator(pair):
-    _declare(pair)
+    pair.schema = ROBOT
     await pair.start()
-    heard: list[Telemetry] = []
+    heard = []
     pair.operator.on_telemetry(heard.append)
-
-    pair.robot.send_telemetry({"power/battery_v": 24.5, "estop": True})
-
-    assert await wait_for(lambda: heard)
+    assert await pump(lambda: pair.robot.send_telemetry(SAMPLE), lambda: heard)
     t = heard[0]
-    assert t.sender == "robot"
-    assert t.values == {"power/battery_v": 24.5, "estop": True}
-    assert pair.operator.get_telemetry("robot") == t
+    assert (t.sender, t.values) == ("robot", SAMPLE)
+    assert t.values["estop"] is True and type(t.values["errors"]) is int
+    assert abs(pair.robot.now_us() - t.timestamp_us) < 2_000_000
+    assert pair.operator.get_telemetry("robot").sender == "robot"
     assert pair.operator.get_telemetry("nobody") is None
     assert pair.operator.get_observation() is None
     assert pair.operator.metrics().transport.telemetry_received >= 1
+    assert pair.robot.metrics().transport.telemetry_sent >= 1
+
+    stamp = pair.robot.now_us() + 1_000_000
+    stamped = lambda: pair.robot.send_telemetry(SAMPLE, timestamp_us=stamp)  # noqa: E731
+    assert await pump(stamped, lambda: heard[-1].timestamp_us == stamp)
 
 
 async def test_unsent_fields_carry_forward(pair):
-    _declare(pair)
+    pair.schema = ROBOT
     await pair.start()
-    heard: list[Telemetry] = []
+    heard = []
     pair.operator.on_telemetry(heard.append)
+    assert await pump(lambda: pair.robot.send_telemetry(SAMPLE), lambda: heard)
 
-    pair.robot.send_telemetry({"estop": True})
-    assert await wait_for(lambda: heard)
-    pair.robot.send_telemetry({"power/battery_v": 12.0})
-    assert await wait_for(lambda: len(heard) >= 2)
-
-    assert heard[-1].values == {"power/battery_v": 12.0, "estop": True}
+    battery = lambda: pair.robot.send_telemetry({"power/battery_v": 12.0})  # noqa: E731
+    assert await pump(battery, lambda: heard[-1].values["power/battery_v"] == 12.0)
+    assert heard[-1].values == {**SAMPLE, "power/battery_v": 12.0}
 
 
-async def test_operator_and_observer_can_send(pair):
-    _declare(pair)
+async def test_every_role_can_send_and_is_told_apart_by_sender(pair):
+    pair.schema = ROBOT
     await pair.start()
-    obs_cfg = ObserverConfig(pair.room)
-    obs_cfg.add_telemetry_typed(SCHEMA)
-    obs = Observer(obs_cfg)
-    await obs.connect(URL, _make_token("observer", pair.room))
-    try:
-        heard: list[Telemetry] = []
-        pair.robot.on_telemetry(heard.append)
-        assert await wait_for(lambda: pair.robot.observers() == ["observer"])
+    observer = await pair.observer()
+    heard = []
+    pair.robot.on_telemetry(heard.append)
 
-        pair.operator.send_telemetry({"power/battery_v": 1.0})
-        obs.send_telemetry({"power/battery_v": 2.0})
+    def send():
+        pair.operator.send_telemetry({**SAMPLE, "power/battery_v": 1.0})
+        observer.send_telemetry({**SAMPLE, "power/battery_v": 2.0})
 
-        assert await wait_for(lambda: {t.sender for t in heard} == {"operator", "observer"})
-        assert pair.robot.get_telemetry("observer").values["power/battery_v"] == 2.0
-    finally:
-        await obs.disconnect()
+    assert await pump(send, lambda: {t.sender for t in heard} == {"operator", "observer"})
+    assert pair.robot.get_telemetry("observer").values["power/battery_v"] == 2.0
+    assert pair.robot.get_telemetry("operator").values["power/battery_v"] == 1.0
+    assert pair.robot.get_telemetry("robot") is None
+
+
+async def test_bad_telemetry_raises(pair):
+    pair.schema = ROBOT
+    await pair.start()
+    for peer in (pair.robot, pair.operator):
+        with pytest.raises(PortalError.UnknownField, match="unknown field: volts"):
+            peer.send_telemetry({"volts": 1.0})
+        with pytest.raises(PortalError.DtypeMismatch, match="'estop' is declared bool"):
+            peer.send_telemetry({"estop": 1})
+    assert pair.robot.metrics().transport.telemetry_sent == 0
+
+
+async def test_telemetry_needs_a_telemetry_section(pair):
+    pair.schema = BASIC
+    await pair.start()
+    for peer in (pair.robot, pair.operator):
+        with pytest.raises(PortalError.NoTelemetrySchema):
+            peer.send_telemetry({"power/battery_v": 1.0})
+    assert await wait_for(lambda: pair.operator.get_telemetry("robot") is None)

@@ -20,8 +20,7 @@ class CustomBuildHook(BuildHookInterface):
 
     def initialize(self, version, build_data):
         if self.target_name == "wheel":
-            # The wheel contains a platform-specific cdylib loaded via ctypes.
-            # Hatchling does not detect ctypes libraries as native extensions,
-            # so it would tag the wheel py3-none-any. Force the correct tag.
+            # Hatchling does not see the ctypes cdylib and would tag the wheel
+            # py3-none-any.
             build_data["pure_python"] = False
             build_data["infer_tag"] = True

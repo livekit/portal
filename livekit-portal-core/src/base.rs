@@ -62,6 +62,14 @@ impl OwnSchema {
     }
 }
 
+/// An RPC to a known peer.
+pub(crate) struct Call {
+    pub to: PeerId,
+    pub method: String,
+    pub payload: String,
+    pub timeout_ms: Option<u32>,
+}
+
 pub(crate) struct PerformRpc {
     /// `None` picks `default`, or the only other peer in the room.
     pub to: Option<PeerId>,
@@ -530,9 +538,14 @@ impl<F> Base<F> {
             }
         };
         let id = self.next_op();
+        self.send_rpc(id, Call { to, method, payload, timeout_ms });
+        Ok(id)
+    }
+
+    pub fn send_rpc(&mut self, id: OpId, call: Call) {
+        let Call { to, method, payload, timeout_ms } = call;
         self.calls.insert(id, to.clone());
         self.out.push(Output::Rpc { id, to, method, payload, timeout_ms });
-        Ok(id)
     }
 
     pub fn rpc_response(&mut self, id: OpId, result: Result<String, RpcError>) {

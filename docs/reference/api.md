@@ -271,7 +271,7 @@ peer.on_active_operator_changed(cb)                          # cb(identity | Non
 
 | Error | When |
 |---|---|
-| `NoRobot` | Operator or observer: no robot in the room. |
+| `NoRobot` | Operator or observer: no robot in the room within 1.5 s. A call made right after `connect` waits that long for the robot. |
 | `NotConnected` | Robot: before `connect`. |
 | `Rpc` | Code `2003`: the caller is neither an operator nor an observer. |
 

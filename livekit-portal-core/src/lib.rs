@@ -43,8 +43,8 @@ pub use base::{SendKeypoint, SendTelemetry};
 pub use error::{PortalError, PortalResult};
 pub use frame::FramePayload;
 pub use io::{
-    Connect, Event, Input, OpId, Output, Packet, ParticipantInfo, RobotInfo, RpcId, RpcRequest,
-    SET_ACTIVE_OPERATOR_RPC, Step,
+    Connect, Event, Input, OpId, Output, Packet, ParticipantInfo, RPC_NO_ROBOT, RobotInfo, RpcId,
+    RpcRequest, SET_ACTIVE_OPERATOR_RPC, Step,
 };
 pub use keypoint::Keypoint;
 pub use metrics::{

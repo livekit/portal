@@ -17,9 +17,9 @@ use std::collections::{HashMap, HashSet};
 use livekit_portal_core::wire::{GroupKind, TELEMETRY_TRACK, schema_name, track_name};
 use livekit_portal_core::{
     ActionSubscription, Connect, Event, FramePayload, Input, OpId, Options, Output, PerformRpc,
-    PortalCore, PortalError, Presence, RemoteCore, RemoteInit, RobotCore, RobotInit, Role, RpcId,
-    RpcRequest, SET_ACTIVE_OPERATOR_RPC, SendAction, SendKeypoint, SendState, SendTelemetry,
-    SendVideoFrame, Source, Step, TypedValue, Values, View,
+    PortalCore, PortalError, Presence, RPC_NO_ROBOT, RemoteCore, RemoteInit, RobotCore, RobotInit,
+    Role, RpcId, RpcRequest, SET_ACTIVE_OPERATOR_RPC, SendAction, SendKeypoint, SendState,
+    SendTelemetry, SendVideoFrame, Source, Step, TypedValue, Values, View,
 };
 
 const MS: u64 = 1_000;
@@ -699,6 +699,38 @@ fn a_camera_is_only_the_robots() {
         room.run_for(50 * MS);
         assert_eq!(frames(&mut room), usize::from(peer == "robot"), "from {peer}");
     }
+}
+
+#[test]
+fn a_pointer_asked_for_before_the_robot_arrives_waits_for_it() {
+    let mut room = Room::new();
+    room.remote("op", Role::Operator, Options::default());
+    room.remote("recorder", Role::Observer, Options::default());
+    room.run_for(10 * MS);
+    room.set_active_operator("recorder", "op");
+    room.run_for(500 * MS);
+    room.robot("robot", YAML);
+    room.run_for(200 * MS);
+    assert_eq!(room.core("robot").get_active_operator().as_deref(), Some("op"));
+    assert!(
+        room.events("recorder").iter().any(|e| matches!(e, Event::RpcResult { result: Ok(_), .. }))
+    );
+}
+
+#[test]
+fn a_pointer_with_no_robot_to_ask_fails_after_a_while() {
+    let mut room = Room::new();
+    room.remote("recorder", Role::Observer, Options::default());
+    room.run_for(10 * MS);
+    room.set_active_operator("recorder", "op");
+    room.run_for(1000 * MS);
+    assert!(room.events("recorder").iter().all(|e| !matches!(e, Event::RpcResult { .. })));
+    room.run_for(1000 * MS);
+    let failed = room.events("recorder").into_iter().find_map(|e| match e {
+        Event::RpcResult { result: Err(e), .. } => Some(e.code),
+        _ => None,
+    });
+    assert_eq!(failed, Some(RPC_NO_ROBOT));
 }
 
 #[test]

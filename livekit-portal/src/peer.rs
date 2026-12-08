@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use livekit::prelude::*;
 use livekit_portal_core::error::{PortalError, PortalResult};
-use livekit_portal_core::io::RPC_NOT_CONNECTED;
+use livekit_portal_core::io::{RPC_NO_ROBOT, RPC_NOT_CONNECTED};
 use livekit_portal_core::keypoint::Keypoint;
 use livekit_portal_core::metrics::{MetricsRegistry, PortalMetrics};
 use livekit_portal_core::rpc::{RpcError, RpcHandler, RpcInvocationData};
@@ -165,7 +165,10 @@ impl Shared {
             Ok(out)
         })?;
         self.execute(out);
-        rx.await.map_err(|_| PortalError::NotConnected)?.map_err(PortalError::Rpc)
+        let result = rx.await.map_err(|_| PortalError::NotConnected)?;
+        result.map_err(|e| {
+            if e.code == RPC_NO_ROBOT { PortalError::NoRobot } else { PortalError::Rpc(e) }
+        })
     }
 
     pub fn execute(&self, out: Outputs) {

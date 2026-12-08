@@ -27,6 +27,8 @@ pub const SET_ACTIVE_OPERATOR_RPC: &str = "portal.set_active_operator";
 pub const RPC_NOT_CONNECTED: u32 = 2001;
 pub const RPC_PRESENCE_FAILED: u32 = 2002;
 pub const RPC_NOT_AUTHORIZED: u32 = 2003;
+/// An operator's or observer's `set_active_operator` found no robot to ask.
+pub const RPC_NO_ROBOT: u32 = 2004;
 /// LiveKit's own codes, reused so callers see one vocabulary.
 pub const RPC_UNSUPPORTED_METHOD: u32 = 1400;
 pub const RPC_RECIPIENT_DISCONNECTED: u32 = 1503;

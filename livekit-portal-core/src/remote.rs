@@ -19,12 +19,13 @@ use livekit_portal_wire::{
     track_name,
 };
 
-use crate::base::{Base, OwnSchema, PerformRpc, check_schema_name};
+use crate::base::{Base, Call, OwnSchema, check_schema_name};
 use crate::error::{PortalError, PortalResult};
 use crate::frame::FramePayload;
 use crate::groups::{GroupSender, Pack};
 use crate::io::{
-    Connect, Event, Input, OpId, Output, RobotInfo, RpcRequest, SET_ACTIVE_OPERATOR_RPC, Step,
+    Connect, Event, Input, OpId, Output, RPC_NO_ROBOT, RPC_RECIPIENT_DISCONNECTED, RobotInfo,
+    RpcRequest, SET_ACTIVE_OPERATOR_RPC, Step,
 };
 use crate::metrics::DataStream;
 use crate::rpc::RpcError;
@@ -36,6 +37,18 @@ use crate::types::{
     Action, ActionSubscription, GroupSample, Observation, Options, Role, Source, State, Values,
     to_values,
 };
+
+/// `set_active_operator` right after `connect` is common, and the robot's attributes may not have
+/// arrived yet.
+const ROBOT_WAIT_US: u64 = 1_500_000;
+
+/// A `set_active_operator` waiting for the robot to appear.
+struct WaitingForRobot {
+    id: OpId,
+    /// The identity, empty to clear.
+    payload: String,
+    deadline_us: u64,
+}
 
 pub struct RemoteInit {
     /// `Role::Operator` or `Role::Observer`.
@@ -76,6 +89,7 @@ pub struct RemoteCore<F> {
     local_views: Vec<View>,
     /// Subscribe to every state group, not only those a view reads.
     raw_state: bool,
+    waiting_for_robot: Vec<WaitingForRobot>,
 }
 
 impl<F: FramePayload> RemoteCore<F> {
@@ -96,6 +110,7 @@ impl<F: FramePayload> RemoteCore<F> {
             rejected: false,
             local_views: Vec::new(),
             raw_state: false,
+            waiting_for_robot: Vec::new(),
         })
     }
 
@@ -143,6 +158,10 @@ impl<F: FramePayload> RemoteCore<F> {
         self.announced = None;
         self.fetching = None;
         self.rejected = false;
+        for waiting in std::mem::take(&mut self.waiting_for_robot) {
+            let result = Err(RpcError::new(RPC_RECIPIENT_DISCONNECTED, "disconnected", None));
+            self.base.emit(Event::RpcResult { id: waiting.id, result });
+        }
         self.base.disconnect();
         self.finish()
     }
@@ -240,14 +259,13 @@ impl<F: FramePayload> RemoteCore<F> {
         now_us: u64,
     ) -> PortalResult<(OpId, Vec<Output<F>>)> {
         self.base.now_us = now_us;
-        let robot = self.base.roster.robot.clone().ok_or(PortalError::NoRobot)?;
-        let id = self.base.perform_rpc(PerformRpc {
-            to: Some(robot),
-            default: None,
-            method: SET_ACTIVE_OPERATOR_RPC.to_string(),
-            payload: identity.unwrap_or_default(),
-            timeout_ms: None,
-        })?;
+        if self.base.local_peer.is_none() {
+            return Err(PortalError::NotConnected);
+        }
+        let id = self.base.next_op();
+        let payload = identity.unwrap_or_default();
+        let deadline_us = now_us.saturating_add(ROBOT_WAIT_US);
+        self.waiting_for_robot.push(WaitingForRobot { id, payload, deadline_us });
         Ok((id, self.finish()))
     }
 
@@ -329,8 +347,21 @@ impl<F: FramePayload> RemoteCore<F> {
                 None => false,
             }
         });
+        for waiting in std::mem::take(&mut self.waiting_for_robot) {
+            if let Some(to) = self.base.roster.robot.clone() {
+                let method = SET_ACTIVE_OPERATOR_RPC.to_string();
+                let call = Call { to, method, payload: waiting.payload, timeout_ms: None };
+                self.base.send_rpc(waiting.id, call);
+            } else if self.base.now_us >= waiting.deadline_us {
+                let result = Err(RpcError::new(RPC_NO_ROBOT, "no robot in the room", None));
+                self.base.emit(Event::RpcResult { id: waiting.id, result });
+            } else {
+                self.waiting_for_robot.push(waiting);
+            }
+        }
         let sync_deadline_us = self.live.as_ref().and_then(|live| live.sync.next_deadline_us());
-        self.base.finish(sync_deadline_us)
+        let robot_deadline_us = self.waiting_for_robot.iter().map(|w| w.deadline_us).min();
+        self.base.finish([sync_deadline_us, robot_deadline_us].into_iter().flatten().min())
     }
 
     fn drop_live(&mut self) {

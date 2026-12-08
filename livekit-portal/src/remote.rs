@@ -28,10 +28,6 @@ use livekit_portal_core::{
 use crate::peer::Peer;
 use crate::sinks::{ObservationDrop, RobotState};
 
-// `set_active_operator` right after `connect` is common, and the robot's
-// attributes may not have arrived yet.
-const ROBOT_WAIT: Duration = Duration::from_millis(1500);
-
 /// The robot as an operator or observer sees it.
 #[derive(Clone)]
 pub struct RobotParticipant {
@@ -236,14 +232,8 @@ impl Remote {
     }
 
     /// Asks the robot to execute `identity`'s actions. With `None` the robot
-    /// drops every action.
+    /// drops every action. Waits up to 1.5 s for a robot to ask, else `NoRobot`.
     pub async fn set_active_operator(&self, identity: Option<String>) -> PortalResult<()> {
-        let deadline = tokio::time::Instant::now() + ROBOT_WAIT;
-        while self.shared.with_core(|core, _| core.robot_identity()).is_none()
-            && tokio::time::Instant::now() < deadline
-        {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
         let call =
             self.shared.call(|core, now_us| core.remote()?.set_active_operator(identity, now_us));
         call.await.map(|_| ())

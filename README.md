@@ -24,197 +24,113 @@
   <a href="#benchmark">Benchmark</a>
 </p>
 
-LiveKit Portal connects robots to remote operators over the internet. It carries
-camera frames and robot state to the operator, and control actions back to the
-robot. It works with any robotics stack, using LiveKit Cloud or a self-hosted
-LiveKit server.
+LiveKit Portal carries camera frames and robot state from a robot to its
+operators, and control actions back, over a LiveKit room. It works with any
+robotics stack, on LiveKit Cloud or a self-hosted server, and ships an optional
+[LeRobot](docs/reference/lerobot.md) integration.
 
-## Features
+## When to use it
 
-- **Low-latency video.** Built on LiveKit's WebRTC media stack. In our
-  [benchmark](#benchmark), the full capture-to-action loop takes 26 ms round trip
-  within San Francisco, with Portal adding under 2 ms over plain LiveKit. Use
-  Portal's [metrics](docs/09-metrics.md) to measure the loop on your own setup,
-  including policy inference.
-- **Control arbitration.** Keep policies and human operators in the same session.
-  The robot accepts actions from one active operator; transfer control with one
-  call or let a supervisor coordinate handoffs. [Control handoff](docs/04-arbitration.md).
-- **Synchronized observations.** Receive camera frames and joint state together,
-  matched by capture timestamp, so a remote policy can compute its next action.
-  [Observations](docs/02-concepts.md#the-observation-model).
-- **Shared robot time.** Participants synchronize to the robot's clock, giving
-  actions, recordings, and annotations a common timeline across machines.
-  [Time sync](docs/05-portal-api.md#time-sync).
-- **Data recording sinks.** Add an observer to record alongside any operator.
-  Write Rerun archives with `RrdSink`, or implement a sink for your own storage
-  format. [Data recording](docs/03-data-recording.md).
-- **Policy evaluation.** Record inactive policies' actions for comparison, mark
-  episodes with annotations, and measure observation-to-action latency.
-  [Action subscriptions](docs/05-portal-api.md#operator-side-action-subscription)
-  and [metrics](docs/09-metrics.md).
-- **Video for models and people.** Use WebRTC video for live viewing, PNG or RAW
-  for exact RGB pixels, or MJPEG for independent frame compression.
-  [Frame video](docs/07-frame-video.md).
+Your robot has two operators: a policy in the cloud and a human ready to take
+over. The policy misses a grasp. The human takes control, demonstrates a
+correction and hands control back. You want the whole session recorded to
+improve the policy. WebRTC, WebSockets or MoQ give you transport. Three
+problems are still yours.
 
-## Why LiveKit Portal
-
-Imagine your robot has two operators: a policy running in the cloud and a human
-ready to take over. The policy misses a grasp. The human steps in, demonstrates
-a correction, then returns control. You want to record the entire session to
-improve the policy.
-
-Building this directly on vanilla WebRTC,
-[WebSockets](https://www.rfc-editor.org/rfc/rfc6455.html), or
-[Media over QUIC (MoQ)](https://datatracker.ietf.org/doc/draft-ietf-moq-transport/)
-gives you transport primitives; the robot's control arbitration remains your
-application's job. You need to track participants, choose the active operator,
-propagate handoffs, and reject commands from inactive operators. That means
-maintaining shared session state in a coordination service or realtime database,
-and handling concurrent requests and reconnects.
+**Coordinating control.** You have to track participants, pick the active
+operator, and reject everyone else's commands through handoffs and reconnects.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/why-arbitration-dark.svg">
-  <img alt="A policy and a human send actions over vanilla WebRTC, WebSockets or MoQ; session state and the gate that picks the active operator are yours to build." src="docs/images/why-arbitration-light.svg" width="100%">
+  <img alt="A policy and a human send actions over WebRTC, WebSockets or MoQ; session state and the gate that picks the active operator are yours to build." src="docs/images/why-arbitration-light.svg" width="100%">
 </picture>
 
-You also need clock synchronization and a buffering strategy for streams arriving
-at different times. As participants join from different networks, you must keep
-observations aligned without letting a slow stream add excessive control latency.
+**Keeping observations aligned.** A frame and a joint reading captured together
+arrive at different times, and a slow stream must not hold up the loop.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/why-timing-dark.svg">
   <img alt="A frame and a joint reading captured together arrive 12 ms and 85 ms later, so stamping on arrival puts them 73 ms apart." src="docs/images/why-timing-light.svg" width="100%">
 </picture>
 
-A recorder that logs only the teleoperator's inputs misses the policy's actions.
-If it timestamps incoming data on arrival, network delays become part of the
-recording: a camera frame and a joint reading captured together appear to have
-happened at different times. Separate logs from each machine leave you to
-reconstruct the handoff across different clocks.
+**Recording the whole session.** A recorder on the human's machine misses the
+policy's attempt, and per-machine logs disagree on when control changed.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/why-recording-dark.svg">
   <img alt="A teleop-only recorder loses the policy's attempt, and per-machine logs disagree on when the handoff happened." src="docs/images/why-recording-light.svg" width="100%">
 </picture>
 
-Portal puts the robot, both operators, and an independent recorder in one
-LiveKit room. The robot accepts actions from the active operator, and a single
-call transfers control. LiveKit distributes the active-operator state through
-participant attributes, so you do not need a separate database for that handoff.
-Participants synchronize to the robot's clock, so
-frames, state, actions, and episode annotations share a timeline. The recorder
-can capture both operators' actions, including what the policy proposed while
-the human was in control, with each action labeled by sender and control status.
+Portal puts the robot, both operators and an independent recorder in one room.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/portal-room-dark.svg">
   <img alt="The robot, a policy, a human and a recorder in one LiveKit room, sharing video and data tracks, the active_operator attribute and the robot's clock." src="docs/images/portal-room-light.svg" width="100%">
 </picture>
 
-That gives you the policy attempt, the human correction, and the context needed
-to compare them in one recording. Write it to a Rerun archive or your own sink,
-then choose how to align and select samples for training.
-
-LiveKit provides the foundation: multi-participant rooms and WebRTC transport
-across NAT and changing network conditions, without a VPN or manual port
-forwarding. Portal adds observation matching, clock synchronization, control
-arbitration, and recording. The same code runs on LiveKit Cloud or a self-hosted
-server.
-
-Start with one robot and one operator, then add a human or recorder as your
-application grows.
+- **One active operator.** The robot runs one operator's actions, and one call
+  moves control. [Control handoffs](docs/03-control-handoffs.md).
+- **One clock.** Everyone syncs to the robot's clock. State groups and cameras
+  publish at their own rates, and a view gives a consumer the newest sample of
+  each at one capture timestamp. [Concepts](docs/02-concepts.md).
+- **One recording.** An observer records frames, state, both operators'
+  actions and episode marks on that timeline. [Recording](docs/04-recording.md).
+- **A robot that describes itself.** The robot stores its schema in the room.
+  Operators fetch it, and its declared RPCs become tools for LiveKit agents.
+  [Schema](docs/reference/schema.md).
 
 ## Get started
 
 ```bash
-uv add livekit-portal
-# or
-pip install livekit-portal
+pip install livekit-portal    # or: uv add livekit-portal
 ```
 
-Follow the [quickstart](docs/01-quickstart.md) to run your first control loop
-without physical hardware. Then add [control handoff](docs/04-arbitration.md)
-and [data recording](docs/03-data-recording.md).
-For an existing LeRobot application, use the [LeRobot plugins](docs/reference/lerobot.md).
-To teleoperate or observe from a web page, use the [browser package](js/README.md).
+```python
+from livekit.portal import Operator, Robot
+
+robot = Robot("portal.yaml")                 # the robot's schema
+await robot.connect(url, robot_token)
+robot.send_state({"j1": 0.1, "j2": -0.3})
+
+op = Operator()                              # fetches the schema from the room
+await op.connect(url, operator_token)
+await op.find_robot_participant()
+await op.set_active_operator(op.local_identity())
+op.on_observation(lambda obs: op.send_action(policy(obs), in_reply_to_ts_us=obs.timestamp_us))
+```
+
+The [quickstart](docs/01-quickstart.md) builds this loop step by step, with no
+hardware. Then read [Concepts](docs/02-concepts.md), or go to the
+[documentation index](docs/) and the [API reference](docs/reference/api.md).
+
+- A self-hosted `livekit-server` needs `enable_participant_data_blob: true`.
+- Upgrading from v0.3? See [Migrating to v0.4](docs/07-migrating-to-v0.4.md).
+- The [browser package](js/README.md) is not ported to v0.4 yet.
 
 ## Examples
 
-<table>
-<tr>
-<td width="50%" valign="top">
-<a href="examples/python/basic">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/example-basic-dark.svg">
-  <img alt="robot.py streams video and state into a LiveKit room; teleoperator.py takes control and sends actions back; observer.py records every track." src="docs/images/example-basic-light.svg" width="100%">
-</picture>
-</a>
-<p><a href="examples/python/basic"><b>Basic</b></a><br>Robot, teleoperator and observer with synthetic video. Control handoff, RPC and recording. No hardware.</p>
-</td>
-<td width="50%" valign="top">
-<a href="examples/python/so101">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/example-so101-dark.svg">
-  <img alt="robot.py wraps the SO-101 follower and camera with LiveKitTeleoperator; teleoperator.py drives it from an SO-101 leader through LiveKitRobot and shows it in Rerun." src="docs/images/example-so101-light.svg" width="100%">
-</picture>
-</a>
-<p><a href="examples/python/so101"><b>SO-101</b></a><br>A remote leader arm driving a physical follower through the LeRobot plugins.</p>
-</td>
-</tr>
-</table>
-
-For configuration, tuning, and troubleshooting, see the [documentation](docs/).
-For methods and callbacks, see the [API reference](docs/05-portal-api.md).
+- [Basic](examples/python/basic). Robot, teleoperator and observer with
+  synthetic video: control handoff, RPC and recording. No hardware.
+- [SO-101](examples/python/so101). A remote leader arm driving a physical
+  follower through the LeRobot plugins.
+- [Benchmark](examples/python/benchmark). Latency and jitter per stream and for
+  the full loop, on your network.
 
 ## Benchmark
 
-Use the [benchmark example](examples/python/benchmark/README.md#run) to measure
-latency, jitter, and the full capture-to-action loop on your network. It streams
-synthetic video and state and replies to each observation immediately. No hardware
-required.
+Capture-to-action round trip: from capture on the robot until the operator's
+immediate reply reaches it. H264 at 640×480 and 30 fps, measured with v0.3.
 
-The sample results below use H264 at 640×480 and 30 fps. The capture-to-action
-loop is a **round trip (RTT)**, measured from capture on the robot until the
-operator's reply reaches the robot.
+| Setup | Loop RTT (p50) |
+|---|---|
+| Robot, operator and LiveKit server on one machine | 6.84 ms |
+| Two machines in San Francisco, through LiveKit Cloud | 26.0 ms |
+| San Francisco to Hanoi, through LiveKit Cloud | 264.5 ms |
 
-<table>
-<thead>
-<tr><th>Local LiveKit server</th><th>Within San Francisco</th><th>San Francisco ↔ Hanoi, Vietnam</th></tr>
-</thead>
-<tbody>
-<tr>
-<td width="33%">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/example-benchmark-dark.svg">
-  <img alt="Local benchmark: video 5.9 ms, state 1.2 ms, observation 6.2 ms, action 0.5 ms, and full loop 6.8 ms round trip at p50." src="docs/images/example-benchmark-light.svg" width="100%">
-</picture>
-</td>
-<td width="33%">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/example-benchmark-sf-dark.svg">
-  <img alt="LiveKit Cloud benchmark between two machines in San Francisco: full loop 26.0 ms round trip at p50, and under 2 ms added by Portal over plain LiveKit. One-way values are derived from round trips." src="docs/images/example-benchmark-sf-light.svg" width="100%">
-</picture>
-</td>
-<td width="33%">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/example-benchmark-cloud-dark.svg">
-  <img alt="LiveKit Cloud benchmark with the robot in San Francisco and operator in Hanoi: full loop 264.5 ms round trip at p50, within 3 ms of plain LiveKit. One-way values are derived from round trips." src="docs/images/example-benchmark-cloud-light.svg" width="100%">
-</picture>
-</td>
-</tr>
-<tr><td>Loop RTT: <b>6.84 ms p50</b></td><td>Loop RTT: <b>26.0 ms p50</b></td><td>Loop RTT: <b>264.5 ms p50</b></td></tr>
-</tbody>
-</table>
-
-Each LiveKit Cloud result is the median of three interleaved runs. One-way
-values in the Cloud diagrams are estimates derived from round trips.
-
-To measure what Portal adds over a real network, compare plain LiveKit SDK round
-trips with Portal round trips between the same machines. Portal added under
-2 ms on a 19 ms LiveKit route within San Francisco, and stayed within ±3 ms of
-plain LiveKit on a 259 ms route from San Francisco to Hanoi. See
-[Measuring overhead across regions](examples/python/benchmark/README.md#measuring-overhead-across-regions)
-for the method, full results, and delivery gaps observed on the cross-region route.
+Portal added under 2 ms over plain LiveKit within San Francisco, and stayed
+within 3 ms of it to Hanoi. See the
+[benchmark example](examples/python/benchmark/README.md) for the method and
+full results, or run it on your own setup.
 
 ## License
 

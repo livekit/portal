@@ -355,9 +355,6 @@ struct SyncMetrics {
 struct TransportMetrics {
     frames_sent: HashMap<String, u64>,
     frames_received: HashMap<String, u64>,
-    frames_dropped_publisher_full: HashMap<String, u64>,
-    bytes_sent: HashMap<String, u64>,
-    bytes_received: HashMap<String, u64>,
     states_sent: u64,
     states_received: u64,
     actions_sent: u64,
@@ -424,9 +421,6 @@ impl From<PortalMetrics> for Metrics {
             transport: TransportMetrics {
                 frames_sent: transport.frames_sent,
                 frames_received: transport.frames_received,
-                frames_dropped_publisher_full: transport.frames_dropped_publisher_full,
-                bytes_sent: transport.bytes_sent,
-                bytes_received: transport.bytes_received,
                 states_sent: transport.states_sent,
                 states_received: transport.states_received,
                 actions_sent: transport.actions_sent,

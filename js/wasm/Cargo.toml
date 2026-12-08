@@ -11,7 +11,6 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 livekit-portal-core = { path = "../../livekit-portal-core" }
-bytes = "1"
 log = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

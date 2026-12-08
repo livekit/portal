@@ -14,15 +14,11 @@
 
 use std::collections::HashMap;
 
-use bytes::Bytes;
-use livekit_portal_core::codec::Codec;
-use livekit_portal_core::frame_video::{FrameVideoTracks, RgbFrame, build_frame_payload};
 use livekit_portal_core::livekit;
 use livekit_portal_core::types::FrameSource;
 use livekit_portal_core::{
     Connect, CoreInit, Input, OpId, Output, PortalCore, RpcId, RpcRequest, SendAction,
-    SendKeypoint, SendState, SendTelemetry, SendVideoFrame, SetActiveOperator, Step,
-    VideoTransport,
+    SendKeypoint, SendState, SendTelemetry, SetActiveOperator, Step,
 };
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
@@ -39,7 +35,6 @@ type Attributes = HashMap<String, String>;
 #[wasm_bindgen]
 pub struct Core {
     inner: PortalCore<WebFrame>,
-    frame_video: FrameVideoTracks,
 }
 
 #[derive(Deserialize)]
@@ -72,13 +67,6 @@ struct PeerInput {
 struct DataInput {
     topic: String,
     from: Option<String>,
-    payload: ByteBuf,
-    now_us: f64,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct FrameBytesInput {
     payload: ByteBuf,
     now_us: f64,
 }
@@ -141,31 +129,9 @@ struct SendKeypointInput {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SendVideoFrameInput {
-    track: String,
-    timestamp_us: Option<f64>,
-    now_us: f64,
-    /// RGB24 pixels, read only for byte-frame tracks.
-    rgb: Option<ByteBuf>,
-    width: Option<u32>,
-    height: Option<u32>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct SetActiveOperatorInput {
     identity: Option<String>,
     now_us: f64,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct VideoRouteOutput {
-    timestamp_us: u64,
-    /// `"transport"`: hand the frame to the published WebRTC track.
-    /// `"bytes"`: send `payload` on the frame-video byte stream.
-    transport: &'static str,
-    payload: Option<ByteBuf>,
 }
 
 fn us(t: f64) -> u64 {
@@ -181,10 +147,7 @@ impl Core {
     #[wasm_bindgen(constructor)]
     pub fn new(config: &Config) -> Core {
         let config = config.inner.clone();
-        Core {
-            frame_video: FrameVideoTracks::new(&config),
-            inner: PortalCore::new(CoreInit { config, caps: livekit::CAPS }),
-        }
+        Core { inner: PortalCore::new(CoreInit { config, caps: livekit::CAPS }) }
     }
 
     pub fn connect(&mut self, input: JsValue) -> Result<JsValue, JsError> {
@@ -246,25 +209,6 @@ impl Core {
         };
         let input = Input::Data { stream, from: from.as_deref(), payload: &payload };
         outputs(self.step(input, now_us))
-    }
-
-    /// One frame-video byte stream, read whole.
-    #[wasm_bindgen(js_name = frameBytes)]
-    pub fn frame_bytes(&mut self, input: JsValue) -> Result<JsValue, JsError> {
-        let FrameBytesInput { payload, now_us } = js::from_value(input)?;
-        let Some(received) = self.frame_video.decode(Bytes::from(payload.into_vec())) else {
-            return outputs(Vec::new());
-        };
-        let track = received.track_name;
-        if let Some(metrics) = self.inner.metrics_registry().track(&track) {
-            metrics.record_received_bytes(
-                received.frame.timestamp_us,
-                us(now_us),
-                received.wire_len,
-            );
-        }
-        let frame = WebFrame::Pixels(received.frame);
-        outputs(self.step(Input::VideoFrame { track: &track, frame }, now_us))
     }
 
     /// A decoded WebRTC frame the driver holds as `handle`, stamped with
@@ -380,54 +324,6 @@ impl Core {
         outputs(out)
     }
 
-    /// Route one robot frame. For a byte-frame track, also encode `rgb`
-    /// into the payload to send.
-    #[wasm_bindgen(js_name = sendVideoFrame)]
-    pub fn send_video_frame(&mut self, input: JsValue) -> Result<JsValue, JsError> {
-        let SendVideoFrameInput { track, timestamp_us, now_us, rgb, width, height } =
-            js::from_value(input)?;
-        let route = self
-            .inner
-            .send_video_frame(SendVideoFrame {
-                track: &track,
-                timestamp_us: timestamp_us.map(us),
-                now_us: us(now_us),
-            })
-            .map_err(err)?;
-        let output = match route.transport {
-            VideoTransport::TransportEncoded => VideoRouteOutput {
-                timestamp_us: route.timestamp_us,
-                transport: "transport",
-                payload: None,
-            },
-            VideoTransport::ByteFrames { codec, quality } => {
-                let (Some(rgb), Some(width), Some(height)) = (rgb, width, height) else {
-                    return Err(JsError::new(&format!(
-                        "track '{track}' sends byte frames: pass rgb, width and height"
-                    )));
-                };
-                let payload = self.encode(EncodeFrame {
-                    track: &track,
-                    codec,
-                    quality,
-                    rgb: &rgb,
-                    width,
-                    height,
-                    timestamp_us: route.timestamp_us,
-                })?;
-                VideoRouteOutput {
-                    timestamp_us: route.timestamp_us,
-                    transport: "bytes",
-                    payload: Some(ByteBuf::from(payload)),
-                }
-            }
-            VideoTransport::DriverEncoded { codec } => {
-                return Err(JsError::new(&format!("no driver-side {codec:?} encoder on LiveKit")));
-            }
-        };
-        js::to_value(&output)
-    }
-
     #[wasm_bindgen(js_name = setActiveOperator)]
     pub fn set_active_operator(&mut self, input: JsValue) -> Result<JsValue, JsError> {
         let SetActiveOperatorInput { identity, now_us } = js::from_value(input)?;
@@ -447,11 +343,6 @@ impl Core {
     #[wasm_bindgen(js_name = timeSynced)]
     pub fn time_synced(&self) -> bool {
         self.inner.time_synced()
-    }
-
-    #[wasm_bindgen(js_name = receivesFrameBytes)]
-    pub fn receives_frame_bytes(&self) -> bool {
-        self.inner.receives_frame_bytes()
     }
 
     #[wasm_bindgen(js_name = activeOperator)]
@@ -492,44 +383,15 @@ impl Core {
     }
 }
 
-struct EncodeFrame<'a> {
-    track: &'a str,
-    codec: Codec,
-    quality: u8,
-    rgb: &'a [u8],
-    width: u32,
-    height: u32,
-    timestamp_us: u64,
-}
-
 impl Core {
     fn step(&mut self, input: Input<'_, WebFrame>, now_us: f64) -> Vec<Output<WebFrame>> {
         self.inner.handle(Step { input, now_us: us(now_us) })
-    }
-
-    fn encode(&self, frame: EncodeFrame<'_>) -> Result<Vec<u8>, JsError> {
-        let EncodeFrame { track, codec, quality, rgb, width, height, timestamp_us } = frame;
-        let payload = build_frame_payload(RgbFrame {
-            track_name: track,
-            codec,
-            width,
-            height,
-            timestamp_us,
-            rgb,
-            quality,
-        })
-        .map_err(err)?;
-        if let Some(metrics) = self.inner.metrics_registry().track(track) {
-            metrics.record_sent_bytes(payload.len());
-        }
-        Ok(payload)
     }
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct WireNames {
-    frame_video_topic: &'static str,
     set_active_operator_rpc: &'static str,
 }
 
@@ -537,7 +399,6 @@ struct WireNames {
 #[wasm_bindgen(js_name = wireNames)]
 pub fn wire_names() -> Result<JsValue, JsError> {
     js::to_value(&WireNames {
-        frame_video_topic: livekit::FRAME_VIDEO_TOPIC,
         set_active_operator_rpc: livekit_portal_core::SET_ACTIVE_OPERATOR_RPC,
     })
 }

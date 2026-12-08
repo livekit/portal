@@ -99,7 +99,7 @@ interface ConfigInfo {
   role: string;
   observationSync: boolean;
   slack: number;
-  videos: { name: string; webrtc: boolean }[];
+  videos: { name: string }[];
   timeSyncSource: 'portal' | 'system';
   clockSkewUs: number;
 }
@@ -122,7 +122,7 @@ export function setLogLevel(level: 'error' | 'warn' | 'info' | 'debug' | 'trace'
   logLevel = level;
   if (wasmReady) void wasmReady.then(() => setWasmLogLevel(level));
 }
-const wire = () => wireNames() as { frameVideoTopic: string; setActiveOperatorRpc: string };
+const wire = () => wireNames() as { setActiveOperatorRpc: string };
 
 class Callbacks {
   action?: (a: Action) => void;
@@ -159,7 +159,6 @@ export class Portal {
   private readonly rpcWaiters = new Map<number, (r: RpcResult) => void>();
   private nextRpc = 0;
   private onSynced?: () => void;
-  private readonly frameSenders = new Map<string, FrameSender>();
   private readonly cb = new Callbacks();
   private latest = new Latest();
 
@@ -175,10 +174,8 @@ export class Portal {
     const core = await this.ensureCore();
     const info = this.info!;
     if (this.cb.observation) this.requireObservationSync();
-    if (info.role === 'robot' && info.videos.some((v) => v.webrtc)) {
-      throw new Error(
-        'a browser robot cannot publish WebRTC video tracks yet; declare them as raw, png or mjpeg',
-      );
+    if (info.role === 'robot' && info.videos.length > 0) {
+      throw new Error('a browser robot cannot publish video tracks yet');
     }
     const room = new Room({
       adaptiveStream: false,
@@ -227,7 +224,6 @@ export class Portal {
     clearTimeout(this.timer);
     this.receivers.forEach((r) => r.stop());
     this.receivers.clear();
-    this.frameSenders.clear();
     this.frames?.clear();
     this.latest = new Latest();
     await room?.disconnect();
@@ -253,20 +249,6 @@ export class Portal {
     this.step((c, nowUs) => c.sendTelemetry({ values, timestampUs, nowUs }));
   }
 
-  /** Robot only, RAW/PNG/MJPEG tracks: one RGB24 frame. */
-  sendVideoFrame(track: string, rgb: Uint8Array, size: { width: number; height: number }, timestampUs?: number): void {
-    const route = this.connected().sendVideoFrame({ track, rgb, ...size, timestampUs, nowUs: this.rawNowUs() }) as {
-      payload: Uint8Array | null;
-    };
-    if (!route.payload) return;
-    let sender = this.frameSenders.get(track);
-    if (!sender) {
-      const lp = this.room!.localParticipant;
-      sender = new FrameSender((p) => lp.sendBytes(p, { topic: wire().frameVideoTopic }).then(() => {}));
-      this.frameSenders.set(track, sender);
-    }
-    sender.send(route.payload);
-  }
 
   /**
    * Send an annotation to everyone, this peer's own `onKeypoint` included.
@@ -646,16 +628,11 @@ export class Portal {
         this.latest = new Latest();
         step((c, nowUs) => c.linkRestored(nowUs));
       });
-    room.registerByteStreamHandler(wire().frameVideoTopic, async (reader) => {
-      if (!this.core?.receivesFrameBytes()) return;
-      const payload = concat(await reader.readAll());
-      step((c, nowUs) => c.frameBytes({ payload, nowUs }));
-    });
   }
 
   private subscribed(track: RemoteTrack, pub: RemoteTrackPublication): void {
     const name = pub.trackName;
-    const declared = this.info?.videos.some((v) => v.webrtc && v.name === name);
+    const declared = this.info?.videos.some((v) => v.name === name);
     if (this.info?.role === 'robot' || track.kind !== 'video' || !declared || this.receivers.has(name)) return;
     const receiver = new VideoReceiver(track as RemoteVideoTrack, (frame, timestampUs) => {
       const handle = this.frames!.add(name, frame);
@@ -718,41 +695,11 @@ export class Portal {
   }
 }
 
-/** Sends the newest frame per track; a frame that arrives mid-send replaces the waiting one. */
-class FrameSender {
-  private pending?: Uint8Array;
-  private busy = false;
-
-  constructor(private readonly sendBytes: (payload: Uint8Array) => Promise<void>) {}
-
-  send(payload: Uint8Array): void {
-    this.pending = payload;
-    if (!this.busy) void this.drain();
-  }
-
-  private async drain(): Promise<void> {
-    this.busy = true;
-    for (let p = this.pending; p; p = this.pending) {
-      this.pending = undefined;
-      await this.sendBytes(p).catch((e) => console.warn(`[livekit-portal] [publish-failed] frame_video: ${e}`));
-    }
-    this.busy = false;
-  }
-}
 
 function peer(p: Participant) {
   return { identity: p.identity, attributes: p.attributes };
 }
 
-function concat(chunks: Uint8Array[]): Uint8Array {
-  const out = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
-  let offset = 0;
-  for (const c of chunks) {
-    out.set(c, offset);
-    offset += c.length;
-  }
-  return out;
-}
 
 function defaultFrameMetadataWorker(): Worker {
   return new Worker(new URL('livekit-client/frame-metadata-worker', import.meta.url), { type: 'module' });

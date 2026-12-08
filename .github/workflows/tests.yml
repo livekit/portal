@@ -33,7 +33,7 @@ jobs:
   # livekit-portal-core has no LiveKit, WebRTC or system deps, so it builds and tests
   # in seconds and must keep building for the browser.
   livekit-portal-core:
-    name: livekit-portal-core (native + wasm)
+    name: livekit-portal-core and -wire (native + wasm)
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -46,11 +46,11 @@ jobs:
       - name: Add wasm32 target
         run: rustup target add wasm32-unknown-unknown
 
-      - name: cargo test -p livekit-portal-core
-        run: cargo test -p livekit-portal-core --locked
+      - name: cargo test -p livekit-portal-core -p livekit-portal-wire
+        run: cargo test -p livekit-portal-core -p livekit-portal-wire --locked
 
-      - name: cargo build -p livekit-portal-core (wasm32)
-        run: cargo build -p livekit-portal-core --locked --target wasm32-unknown-unknown
+      - name: cargo build -p livekit-portal-core -p livekit-portal-wire (wasm32)
+        run: cargo build -p livekit-portal-core -p livekit-portal-wire --locked --target wasm32-unknown-unknown
 
   # The browser package: livekit-portal-core compiled to wasm, plus the TS driver.
   js:
@@ -188,13 +188,17 @@ jobs:
         uses: livekit/dev-server-action@5d4d5337a875e2d1afd37bed03c601d159dab002 # v1.1.1
         with:
           github-token: ${{ github.token }}
-          version: v1.13.5
+          version: v1.13.11
+          # The robot stores its schema as a participant data blob.
+          config: |
+            enable_participant_data_blob: true
 
       - name: Run pytest
         working-directory: python
         env:
           LIVEKIT_URL: ws://localhost:7880
-        run: uv run pytest packages/livekit-portal/tests -v
+        # 4 workers: 8 starves the clock tests.
+        run: uv run pytest packages/livekit-portal/tests -v -n 4
 
       - name: Run stress tests
         if: github.event_name == 'workflow_dispatch'

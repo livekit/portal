@@ -23,7 +23,7 @@ import { Config, Core, initSync, wireNames } from './generated/livekit_portal_wa
 const CONTRACT = JSON.stringify({
   version: 1,
   fps: 30,
-  videos: [{ name: 'cam', codec: 'mjpeg' }],
+  videos: [{ name: 'cam', codec: 'h264' }],
   state: [
     { name: 'j1', dtype: 'f32' },
     { name: 'gripper', dtype: 'bool' },
@@ -62,7 +62,7 @@ describe('wasm core', () => {
   it('describes the config', () => {
     const info = Config.fromYaml(CONTRACT, 'lab', 'operator').describe();
     expect(info).toMatchObject({ role: 'operator', fps: 30, observationSync: true });
-    expect(info.videos).toEqual([expect.objectContaining({ name: 'cam', codec: 'mjpeg', webrtc: false })]);
+    expect(info.videos).toEqual([expect.objectContaining({ name: 'cam', codec: 'h264' })]);
   });
 
   it('publishes bytes as Uint8Array on LiveKit topics', () => {
@@ -71,10 +71,6 @@ describe('wasm core', () => {
     const [publish] = robot.sendState({ values: { j1: 0.5, gripper: true }, nowUs: T0 + 1 }) as Out[];
     expect(publish).toMatchObject({ type: 'publish', topic: 'portal_state', reliable: false, to: null });
     expect(publish!.payload).toBeInstanceOf(Uint8Array);
-    const route = robot.sendVideoFrame({ track: 'cam', rgb: new Uint8Array(4 * 4 * 3), width: 4, height: 4, nowUs: T0 });
-    expect(route.transport).toBe('bytes');
-    expect(route.payload).toBeInstanceOf(Uint8Array);
-    expect(typeof route.timestampUs).toBe('number');
   });
 
   it('carries state, keypoints and clock sync from robot to operator', () => {
@@ -117,23 +113,12 @@ describe('wasm core', () => {
     });
   });
 
-  it('decodes frame bytes into RGB frames', () => {
-    const robot = core('robot');
-    const op = core('operator');
-    robot.connect({ localIdentity: 'robot', localAttributes: {}, peers: [], nowUs: T0 });
-    op.connect({ localIdentity: 'op', localAttributes: {}, peers: [{ identity: 'robot', attributes: ROLE }], nowUs: T0 });
-    const { payload } = robot.sendVideoFrame({ track: 'cam', rgb: new Uint8Array(4 * 4 * 3), width: 4, height: 4, timestampUs: T0, nowUs: T0 });
-    const frames = events(op.frameBytes({ payload, nowUs: T0 + 1000 }) as Out[]).filter((e) => e.kind === 'videoFrame');
-    expect(frames).toHaveLength(1);
-    expect(frames[0].frame).toMatchObject({ handle: null, width: 4, height: 4, timestampUs: T0, source: 'live' });
-    expect(frames[0].frame.data).toBeInstanceOf(Uint8Array);
-  });
 
   it('maps the robot pointer to LiveKit attributes', () => {
     const robot = core('robot');
     robot.connect({ localIdentity: 'robot', localAttributes: {}, peers: [], nowUs: T0 });
     const out = robot.setActiveOperator({ identity: 'op', nowUs: T0 }) as Out[];
     expect(out).toContainEqual({ type: 'setAttributes', id: expect.any(Number), attributes: { 'lk.portal.active_operator': 'op' } });
-    expect(wireNames()).toEqual({ frameVideoTopic: 'portal_frame_video', setActiveOperatorRpc: 'portal.set_active_operator' });
+    expect(wireNames()).toEqual({ setActiveOperatorRpc: 'portal.set_active_operator' });
   });
 });

@@ -24,8 +24,6 @@ export type StallBehavior = 'drop' | 'stale' | 'omit';
 export interface VideoSpec {
   name: string;
   codec: Codec;
-  /** MJPEG only, 1..=100. */
-  quality?: number;
   max_bitrate_kbps?: number;
   simulcast?: boolean;
   screencast?: boolean;

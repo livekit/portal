@@ -17,8 +17,8 @@ use livekit_portal_core::placeholder;
 use livekit_portal_core::types::{FrameSource, VideoFrameData};
 
 /// A frame the core buffers and matches. WebRTC frames stay in the browser
-/// as `VideoFrame`s and the core only holds their handle; byte frames
-/// (RAW/PNG/MJPEG) are decoded here, so the core holds their pixels.
+/// as `VideoFrame`s and the core only holds their handle; placeholders are
+/// rendered here, so the core holds their pixels.
 #[derive(Clone)]
 pub enum WebFrame {
     Pixels(VideoFrameData),
@@ -32,12 +32,6 @@ pub struct FrameHandle {
     pub height: u32,
     pub timestamp_us: u64,
     pub source: FrameSource,
-}
-
-impl From<VideoFrameData> for WebFrame {
-    fn from(frame: VideoFrameData) -> Self {
-        WebFrame::Pixels(frame)
-    }
 }
 
 impl FramePayload for WebFrame {

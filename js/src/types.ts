@@ -22,7 +22,7 @@ export type Role = 'robot' | 'operator' | 'observer';
 
 export type DType = 'f64' | 'f32' | 'i32' | 'i16' | 'i8' | 'u32' | 'u16' | 'u8' | 'bool';
 
-export type Codec = 'h264' | 'vp8' | 'vp9' | 'av1' | 'h265' | 'raw' | 'png' | 'mjpeg';
+export type Codec = 'h264' | 'vp8' | 'vp9' | 'av1' | 'h265';
 
 /**
  * Where an observation's frame came from: a live match, a reused earlier
@@ -39,7 +39,7 @@ export type FrameSource = 'live' | 'stale' | 'omitted';
  * track, then Portal closes it. Call `frame.clone()` to keep it longer, and
  * close the clone yourself.
  *
- * RAW, PNG and MJPEG tracks, and placeholders, deliver RGB24 pixels in `data`.
+ * Placeholders deliver RGB24 pixels in `data`.
  */
 export interface VideoFrameData {
   width: number;
@@ -113,9 +113,6 @@ export interface PortalMetrics {
   transport: {
     framesSent: Record<string, number>;
     framesReceived: Record<string, number>;
-    framesDroppedPublisherFull: Record<string, number>;
-    bytesSent: Record<string, number>;
-    bytesReceived: Record<string, number>;
     statesSent: number;
     statesReceived: number;
     actionsSent: number;

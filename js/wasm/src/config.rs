@@ -81,7 +81,6 @@ struct ConfigInfo {
 struct VideoInfo {
     name: String,
     codec: &'static str,
-    webrtc: bool,
     max_bitrate_kbps: Option<u32>,
     simulcast: bool,
     screencast: bool,
@@ -109,7 +108,6 @@ impl From<&PortalConfig> for ConfigInfo {
                 .map(|s| VideoInfo {
                     name: s.name.clone(),
                     codec: codec_name(s.codec),
-                    webrtc: s.is_webrtc(),
                     max_bitrate_kbps: s.max_bitrate_kbps,
                     simulcast: s.simulcast,
                     screencast: s.screencast,
@@ -145,9 +143,6 @@ fn codec_name(codec: Codec) -> &'static str {
         Codec::Vp9 => "vp9",
         Codec::Av1 => "av1",
         Codec::H265 => "h265",
-        Codec::Raw => "raw",
-        Codec::Png => "png",
-        Codec::Mjpeg => "mjpeg",
     }
 }
 
@@ -175,12 +170,12 @@ mod tests {
     /// the YAML contract.
     #[test]
     fn json_loads_through_the_yaml_loader() {
-        let json = r#"{"version":1,"fps":60,"videos":[{"name":"cam","codec":"mjpeg","quality":70}],
+        let json = r#"{"version":1,"fps":60,"videos":[{"name":"cam","codec":"h264"}],
             "state":[{"name":"j1","dtype":"f32"}],"action":[{"name":"j1","dtype":"f32"}]}"#;
         let cfg = PortalConfig::from_yaml_str(json, "lab", Role::Operator).unwrap();
         let info = ConfigInfo::from(&cfg);
         assert_eq!((info.fps, info.role), (60, "operator"));
-        assert_eq!((info.videos[0].codec, info.videos[0].webrtc), ("mjpeg", false));
+        assert_eq!(info.videos[0].codec, "h264");
         assert_eq!(info.state[0].dtype, "f32");
     }
 
@@ -189,7 +184,7 @@ mod tests {
         let json = r#"{"version":1,"fps":0}"#;
         assert!(PortalConfig::from_yaml_str(json, "lab", Role::Robot).is_err());
         let dup =
-            r#"{"version":1,"videos":[{"name":"a","codec":"png"},{"name":"a","codec":"png"}]}"#;
+            r#"{"version":1,"videos":[{"name":"a","codec":"vp8"},{"name":"a","codec":"vp8"}]}"#;
         assert!(PortalConfig::from_yaml_str(dup, "lab", Role::Robot).is_err());
     }
 }

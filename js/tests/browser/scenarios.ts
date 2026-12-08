@@ -37,11 +37,6 @@ declare global {
 
 const SPEC: PortalSpec = {
   fps: 30,
-  videos: [
-    { name: 'cam', codec: 'mjpeg', quality: 80 },
-    { name: 'depth', codec: 'png' },
-    { name: 'raw', codec: 'raw' },
-  ],
   state: [
     { name: 'j1', dtype: 'f32' },
     { name: 'gripper', dtype: 'bool' },
@@ -53,8 +48,6 @@ const SPEC: PortalSpec = {
   ],
   telemetry: [{ name: 'battery/v', dtype: 'f32' }],
 };
-const W = 64;
-const H = 48;
 
 let url = '';
 const peers: Portal[] = [];
@@ -108,14 +101,11 @@ const operator = (room: string, identity: string, spec: PortalSpec = SPEC) =>
 const observer = (room: string, identity = 'observer') =>
   connect(new Observer(new ObserverConfig(room, SPEC)), identity, room);
 
-/** Robot loop at 30 fps: one timestamp per tick for state and every track. */
+/** Robot loop at 30 fps. */
 function drive(r: Robot): () => void {
   let i = 0;
-  const rgb = new Uint8Array(W * H * 3);
   const timer = setInterval(() => {
     const ts = r.nowUs();
-    rgb.fill(i % 256);
-    for (const track of ['cam', 'depth', 'raw']) r.sendVideoFrame(track, rgb, { width: W, height: H }, ts);
     r.sendState({ j1: i / 10, gripper: i % 2 === 0, mode: i % 3 }, ts);
     i++;
   }, 1000 / 30);
@@ -127,7 +117,7 @@ async function cleanup(): Promise<void> {
 }
 
 const scenarios: Record<string, () => Promise<void>> = {
-  async 'observations carry every byte-frame track and actions reach the robot'() {
+  async 'observations reach the operator and actions reach the robot'() {
     const room = newRoom();
     const r = await robot(room);
     const op = await operator(room, 'op');
@@ -135,11 +125,6 @@ const scenarios: Record<string, () => Promise<void>> = {
     let observations = 0;
     op.onObservation((obs) => {
       observations++;
-      for (const track of ['cam', 'depth', 'raw']) {
-        const f = obs.frames[track];
-        assert(f && f.width === W && f.height === H && f.data?.length === W * H * 3, `${track} frame shape`);
-        assert(f.timestampUs === obs.timestampUs, `${track} frame matched to its state`);
-      }
       assert(typeof obs.state.gripper === 'boolean' && Number.isInteger(obs.state.mode), 'typed state');
       op.sendAction({ j1: obs.state.j1!, gripper: obs.state.gripper! }, { inReplyToTsUs: obs.timestampUs });
     });
@@ -150,8 +135,7 @@ const scenarios: Record<string, () => Promise<void>> = {
     assert(action.active && typeof action.values.gripper === 'boolean', 'action from the active operator');
     const m = r.metrics()!;
     assert(m.policy.e2eUsP95 !== null && m.transport.actionsReceived > 0, 'robot metrics');
-    assert((op.metrics()!.transport.bytesReceived.cam ?? 0) > 0, 'operator frame bytes counted');
-    assert(op.getObservation() !== undefined && op.getVideoFrame('depth') !== undefined, 'latest values');
+    assert(op.getObservation() !== undefined, 'latest values');
     assert(Math.abs(op.nowUs() - r.nowUs()) < 50_000, 'operator clock on the robot timeline');
   },
 
@@ -327,7 +311,7 @@ const scenarios: Record<string, () => Promise<void>> = {
     const bad = new Operator(new OperatorConfig(room, { fps: 0 }));
     await rejects(bad.connect(url, await window.mintToken('bad', room)), /fps/, 'invalid contract');
     const webrtc = new Robot(new RobotConfig(room, { videos: [{ name: 'cam', codec: 'h264' }] }));
-    await rejects(webrtc.connect(url, await window.mintToken('robot', room)), /WebRTC video/, 'browser robot with h264');
+    await rejects(webrtc.connect(url, await window.mintToken('robot', room)), /video tracks/, 'browser robot with h264');
     const keyedConfig = new RobotConfig(room, SPEC);
     keyedConfig.setE2eeKey('k');
     const keyed = new Robot(keyedConfig);
@@ -339,8 +323,6 @@ const scenarios: Record<string, () => Promise<void>> = {
     throws(() => idle.sendAction({ j1: 0, gripper: true }), /not connected/, 'send before connect');
     await rejects(idle.setActiveOperator('x'), /not connected/, 'handoff before connect');
     throws(() => r.sendState({ j1: 0, gripper: true, mode: 'x' as never }), /./, 'wrong value type');
-    throws(() => r.sendVideoFrame('cam', new Uint8Array(3), { width: W, height: H }), /./, 'wrong frame size');
-    throws(() => r.sendVideoFrame('nope', new Uint8Array(W * H * 3), { width: W, height: H }), /unknown video track/, 'unknown track');
   },
 
   async 'e2ee: a shared key connects, a wrong key never syncs'() {

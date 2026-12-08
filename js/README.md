@@ -58,11 +58,9 @@ also be built from an object with the YAML file's fields:
 `new OperatorConfig('my-room', { fps: 30, videos: [...], state: [...] })`.
 
 **Frames.** WebRTC tracks deliver browser `VideoFrame`s. Portal closes each
-one a few frames later; `clone()` it to keep it. RAW, PNG and MJPEG tracks
-deliver RGB24 bytes in `data`.
+one a few frames later; `clone()` it to keep it.
 
-**Limits.** A browser robot can't publish WebRTC video yet: declare its
-tracks as RAW, PNG or MJPEG. With an E2EE key, pass
+**Limits.** A browser robot can't publish video yet. With an E2EE key, pass
 `connect(url, token, { e2eeWorker })` with `livekit-client/e2ee-worker`.
 Video is read from the decoder with `MediaStreamTrackProcessor` (Chromium),
 or from a hidden `<video>` elsewhere, which adds about 20 ms.

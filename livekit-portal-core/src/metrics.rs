@@ -104,6 +104,7 @@ pub enum DataStream {
     Telemetry,
 }
 
+#[derive(Default)]
 #[doc(hidden)]
 pub struct MetricsRegistry {
     per_track: Mutex<HashMap<String, Arc<TrackMetrics>>>,
@@ -126,44 +127,11 @@ pub struct MetricsRegistry {
     sample_ages: Mutex<SampleRing>,
 
     rtt_samples: Mutex<SampleRing>,
-    // 0 sentinel = "no sample yet"; samples of 0 are bumped to 1 on record.
-    rtt_last: AtomicU64,
     pings_sent: AtomicU64,
     pongs_received: AtomicU64,
 }
 
-impl Default for MetricsRegistry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl MetricsRegistry {
-    pub fn new() -> Self {
-        Self {
-            per_track: Mutex::new(HashMap::new()),
-            states_sent: AtomicU64::new(0),
-            states_received: AtomicU64::new(0),
-            actions_sent: AtomicU64::new(0),
-            actions_received: AtomicU64::new(0),
-            actions_dropped_stale: AtomicU64::new(0),
-            telemetry_sent: AtomicU64::new(0),
-            telemetry_received: AtomicU64::new(0),
-            state_jitter: Mutex::new(JitterState::default()),
-            action_jitter: Mutex::new(JitterState::default()),
-            e2e_samples: Mutex::new(SampleRing::new(SAMPLE_RING_CAP)),
-            correlated_received: AtomicU64::new(0),
-            observations_emitted: AtomicU64::new(0),
-            held_observations_emitted: AtomicU64::new(0),
-            observations_dropped: AtomicU64::new(0),
-            sample_ages: Mutex::new(SampleRing::new(SAMPLE_RING_CAP)),
-            rtt_samples: Mutex::new(SampleRing::new(SAMPLE_RING_CAP)),
-            rtt_last: AtomicU64::new(0),
-            pings_sent: AtomicU64::new(0),
-            pongs_received: AtomicU64::new(0),
-        }
-    }
-
     pub fn track(&self, name: &str) -> Arc<TrackMetrics> {
         self.per_track.lock().entry(name.to_string()).or_default().clone()
     }
@@ -226,7 +194,6 @@ impl MetricsRegistry {
     pub fn record_rtt(&self, rtt_us: u64) {
         self.pongs_received.fetch_add(1, Ordering::Relaxed);
         self.rtt_samples.lock().push(rtt_us);
-        self.rtt_last.store(rtt_us.max(1), Ordering::Relaxed);
     }
 
     pub fn snapshot(&self) -> PortalMetrics {
@@ -245,12 +212,10 @@ impl MetricsRegistry {
             let ring = self.sample_ages.lock();
             (ring.percentile(0.50), ring.percentile(0.95))
         };
-        let (rtt_mean, rtt_p95) = {
+        let (rtt_us_last, rtt_mean, rtt_p95) = {
             let ring = self.rtt_samples.lock();
-            (ring.mean(), ring.percentile(0.95))
+            (ring.last(), ring.mean(), ring.percentile(0.95))
         };
-        let rtt_last_raw = self.rtt_last.load(Ordering::Relaxed);
-        let rtt_us_last = (rtt_last_raw != 0).then_some(rtt_last_raw);
 
         let (e2e_p50, e2e_p95) = {
             let ring = self.e2e_samples.lock();
@@ -287,7 +252,7 @@ impl MetricsRegistry {
                 pings_sent: self.pings_sent.load(Ordering::Relaxed),
                 pongs_received: self.pongs_received.load(Ordering::Relaxed),
             },
-            // Owned by the clock; `PortalCore::metrics` fills it in.
+            // Owned by the clock; `PortalCore::get_metrics` fills it in.
             time_sync: TimeSyncMetrics::default(),
             policy: PolicyMetrics {
                 e2e_us_p50: e2e_p50,
@@ -314,7 +279,6 @@ impl MetricsRegistry {
         self.observations_dropped.store(0, Ordering::Relaxed);
         self.sample_ages.lock().clear();
         self.rtt_samples.lock().clear();
-        self.rtt_last.store(0, Ordering::Relaxed);
         self.pings_sent.store(0, Ordering::Relaxed);
         self.pongs_received.store(0, Ordering::Relaxed);
         for t in self.per_track.lock().values() {
@@ -353,8 +317,8 @@ impl TrackMetrics {
 #[derive(Default)]
 #[doc(hidden)]
 pub struct JitterState {
-    last_send_ts: Option<u64>,
-    last_recv_ts: Option<u64>,
+    /// `(send, recv)` of the previous sample.
+    last: Option<(u64, u64)>,
     pub jitter_us: u64,
 }
 
@@ -362,16 +326,14 @@ impl JitterState {
     /// RFC 3550: `J += (|D| − J) / 16`, `D = (recv − last_recv) − (send − last_send)`. `recv` must be
     /// on a local clock that never steps, or a sync correction reads as jitter.
     pub fn sample(&mut self, send_ts_us: u64, recv_ts_us: u64) {
-        if let (Some(ls), Some(lr)) = (self.last_send_ts, self.last_recv_ts) {
+        if let Some((ls, lr)) = self.last {
             let d_recv = recv_ts_us as i128 - lr as i128;
             let d_send = send_ts_us as i128 - ls as i128;
             let abs_d = (d_recv - d_send).unsigned_abs() as u64;
             let j = self.jitter_us as i128;
-            let next = j + ((abs_d as i128) - j) / 16;
-            self.jitter_us = next.max(0) as u64;
+            self.jitter_us = (j + ((abs_d as i128) - j) / 16) as u64;
         }
-        self.last_send_ts = Some(send_ts_us);
-        self.last_recv_ts = Some(recv_ts_us);
+        self.last = Some((send_ts_us, recv_ts_us));
     }
 }
 
@@ -379,22 +341,32 @@ impl JitterState {
 #[doc(hidden)]
 pub struct SampleRing {
     buf: Vec<u64>,
-    cap: usize,
     idx: usize,
     len: usize,
 }
 
+impl Default for SampleRing {
+    fn default() -> Self {
+        Self::new(SAMPLE_RING_CAP)
+    }
+}
+
 impl SampleRing {
     pub fn new(cap: usize) -> Self {
-        Self { buf: vec![0; cap], cap, idx: 0, len: 0 }
+        Self { buf: vec![0; cap], idx: 0, len: 0 }
     }
 
     pub fn push(&mut self, v: u64) {
         self.buf[self.idx] = v;
-        self.idx = (self.idx + 1) % self.cap;
-        if self.len < self.cap {
+        self.idx = (self.idx + 1) % self.buf.len();
+        if self.len < self.buf.len() {
             self.len += 1;
         }
+    }
+
+    pub fn last(&self) -> Option<u64> {
+        let cap = self.buf.len();
+        (self.len > 0).then(|| self.buf[(self.idx + cap - 1) % cap])
     }
 
     pub fn clear(&mut self) {
@@ -430,6 +402,7 @@ mod tests {
         let mut r = SampleRing::new(4);
         assert_eq!(r.percentile(0.5), None);
         assert_eq!(r.mean(), None);
+        assert_eq!(r.last(), None);
         for v in [10u64, 20, 30, 40] {
             r.push(v);
         }
@@ -439,6 +412,7 @@ mod tests {
 
         r.push(100);
         assert_eq!(r.len, 4);
+        assert_eq!(r.last(), Some(100));
         assert_eq!(r.mean(), Some((20 + 30 + 40 + 100) / 4));
     }
 
@@ -460,7 +434,7 @@ mod tests {
 
     #[test]
     fn registry_snapshot_picks_up_track_counters() {
-        let reg = MetricsRegistry::new();
+        let reg = MetricsRegistry::default();
         reg.track("cam1").record_sent();
         reg.track("cam1").record_sent();
         reg.track("cam2").record_received(0, 100);
@@ -472,7 +446,7 @@ mod tests {
 
     #[test]
     fn registry_reset_clears_everything() {
-        let reg = MetricsRegistry::new();
+        let reg = MetricsRegistry::default();
         reg.track("cam1").record_sent();
         reg.record_observation(500);
         reg.record_rtt(1000);

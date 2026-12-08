@@ -69,17 +69,14 @@ pub fn decode_action(
     fields: &[Field],
     payload: &[u8],
 ) -> Result<(Option<u64>, Vec<f64>), WireError> {
-    let Some((prefix, rest)) = payload.split_first_chunk::<IN_REPLY_TO_LEN>() else {
-        return Err(WireError::Length {
-            expected: IN_REPLY_TO_LEN + payload_len(fields),
-            got: payload.len(),
-        });
+    let expected = IN_REPLY_TO_LEN + payload_len(fields);
+    let Some((prefix, rest)) =
+        payload.split_first_chunk::<IN_REPLY_TO_LEN>().filter(|_| payload.len() == expected)
+    else {
+        return Err(WireError::Length { expected, got: payload.len() });
     };
     let in_reply_to = u64::from_le_bytes(*prefix);
-    let values = decode_group(fields, rest).map_err(|_| WireError::Length {
-        expected: IN_REPLY_TO_LEN + payload_len(fields),
-        got: payload.len(),
-    })?;
+    let values = decode_group(fields, rest)?;
     Ok(((in_reply_to != 0).then_some(in_reply_to), values))
 }
 

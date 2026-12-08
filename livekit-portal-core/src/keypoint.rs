@@ -25,7 +25,7 @@ pub struct Keypoint {
     pub sender: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct Wire {
     #[serde(rename = "type")]
     kind: String,

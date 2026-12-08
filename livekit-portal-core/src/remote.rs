@@ -15,16 +15,16 @@
 use std::sync::Arc;
 
 use livekit_portal_wire::{
-    GroupKind, RobotSchema, View, decode_action, decode_group, parse_track_name, track_name,
+    GroupKind, RobotSchema, SchemaError, View, decode_action, decode_group, parse_track_name,
+    track_name,
 };
 
-use crate::base::{Base, OwnSchema, PerformRpc, SendKeypoint, SendTelemetry, check_schema_name};
+use crate::base::{Base, OwnSchema, PerformRpc, check_schema_name};
 use crate::error::{PortalError, PortalResult};
 use crate::frame::FramePayload;
 use crate::groups::{GroupSender, Pack};
 use crate::io::{
-    Connect, Event, Input, OpId, Output, RPC_UNSUPPORTED_METHOD, RobotInfo, RpcRequest,
-    SET_ACTIVE_OPERATOR_RPC, Step,
+    Connect, Event, Input, OpId, Output, RobotInfo, RpcRequest, SET_ACTIVE_OPERATOR_RPC, Step,
 };
 use crate::metrics::DataStream;
 use crate::rpc::RpcError;
@@ -64,13 +64,14 @@ struct Live<F> {
 }
 
 pub struct RemoteCore<F> {
-    base: Base<F>,
+    pub(crate) base: Base<F>,
     expected: Option<RobotSchema>,
     live: Option<Live<F>>,
     /// The robot and the schema name it announces.
     announced: Option<(PeerId, String)>,
-    /// A fetch in flight.
+    /// A fetch in flight, or the announcement `rejected` refused.
     fetching: Option<(PeerId, String)>,
+    rejected: bool,
     /// One named like a robot view replaces it.
     local_views: Vec<View>,
     /// Subscribe to every state group, not only those a view reads.
@@ -85,24 +86,17 @@ impl<F: FramePayload> RemoteCore<F> {
         }
         let expected = expected_yaml.as_deref().map(RobotSchema::parse).transpose()?;
         let mut base = Base::new(role, options);
-        base.own_schema = own_yaml.map(OwnSchema::parse).transpose()?;
+        base.own_schema = own_yaml.map(|yaml| OwnSchema::parse(yaml, role)).transpose()?;
         Ok(Self {
             base,
             expected,
             live: None,
             announced: None,
             fetching: None,
+            rejected: false,
             local_views: Vec::new(),
             raw_state: false,
         })
-    }
-
-    pub(crate) fn base(&self) -> &Base<F> {
-        &self.base
-    }
-
-    pub(crate) fn base_mut(&mut self) -> &mut Base<F> {
-        &mut self.base
     }
 
     pub fn local_presence(&self) -> Presence {
@@ -148,6 +142,7 @@ impl<F: FramePayload> RemoteCore<F> {
         self.drop_live();
         self.announced = None;
         self.fetching = None;
+        self.rejected = false;
         self.base.disconnect();
         self.finish()
     }
@@ -156,7 +151,6 @@ impl<F: FramePayload> RemoteCore<F> {
         let Step { input, now_us } = step;
         self.base.now_us = now_us;
         match input {
-            Input::PeerJoined { peer } => self.base.peer_joined(peer),
             Input::PresenceChanged { peer, presence } => {
                 self.base.presence_changed(peer, &presence);
                 if !self.base.is_self(peer) {
@@ -179,12 +173,8 @@ impl<F: FramePayload> RemoteCore<F> {
             }
             Input::VideoFrame { peer, track, frame } => self.on_video_frame(peer, track, frame),
             Input::RpcRequest(RpcRequest { id, .. }) => {
-                let error = RpcError::new(
-                    RPC_UNSUPPORTED_METHOD,
-                    "Method not supported at destination",
-                    None,
-                );
-                self.base.out.push(Output::RpcReply { id, result: Err(error) });
+                let result = Err(RpcError::unsupported_method());
+                self.base.out.push(Output::RpcReply { id, result });
             }
             Input::RpcResponse { id, result } => self.base.rpc_response(id, result),
             Input::PresenceSet { .. } => {}
@@ -213,17 +203,12 @@ impl<F: FramePayload> RemoteCore<F> {
         }
         let timestamp_us = self.base.stamp(timestamp_us, now_us);
         let live = self.live.as_mut().ok_or(PortalError::NoRobot)?;
-        let pack =
-            Pack { values, only: group, timestamp_us, in_reply_to_us: Some(in_reply_to_ts_us) };
+        let pack = Pack { values, only: group, timestamp_us, in_reply_to_us: in_reply_to_ts_us };
         let packed = live.actions.pack(pack)?;
         // Echo what a subscriber would get from anyone else: the wire values.
         let active = self.base.local_peer.is_some()
             && self.base.local_peer == self.base.roster.active_operator;
-        let echo = match self.base.options.action_subscription {
-            ActionSubscription::None => false,
-            ActionSubscription::Active => active,
-            ActionSubscription::All => true,
-        };
+        let echo = self.base.options.action_subscription.includes(active);
         let sender = self.base.local_peer.clone().filter(|_| echo);
         for packed in packed {
             self.base.metrics.bump_sent(DataStream::Action);
@@ -270,13 +255,9 @@ impl<F: FramePayload> RemoteCore<F> {
     /// checked against it.
     pub fn add_view(&mut self, view: View) -> PortalResult<Vec<Output<F>>> {
         let live = self.live.as_mut().ok_or(PortalError::NoRobot)?;
-        live.info
-            .schema
-            .validate_view(&view)
-            .map_err(|e| PortalError::InvalidView(e.to_string()))?;
-        live.sync
-            .add_view(view_spec(&view))
-            .map_err(|e| PortalError::InvalidView(e.to_string()))?;
+        let invalid = |e: SchemaError| PortalError::InvalidView(e.to_string());
+        live.info.schema.validate_view(&view).map_err(invalid)?;
+        add_view(&mut live.sync, &view);
         self.local_views.retain(|v| v.name != view.name);
         self.local_views.push(view);
         Ok(self.finish())
@@ -292,7 +273,7 @@ impl<F: FramePayload> RemoteCore<F> {
         if let Some(live) = &mut self.live {
             live.sync.remove_view(name);
             if let Some(view) = live.info.schema.view(name) {
-                let _ = live.sync.add_view(view_spec(view));
+                add_view(&mut live.sync, view);
             }
         }
         Ok(self.finish())
@@ -303,21 +284,11 @@ impl<F: FramePayload> RemoteCore<F> {
         self.finish()
     }
 
-    pub fn send_telemetry(&mut self, input: SendTelemetry<'_>) -> PortalResult<Vec<Output<F>>> {
-        self.base.send_telemetry(input)?;
-        Ok(std::mem::take(&mut self.base.out))
-    }
-
-    pub fn send_keypoint(&mut self, input: SendKeypoint<'_>) -> PortalResult<Vec<Output<F>>> {
-        self.base.send_keypoint(input)?;
-        Ok(std::mem::take(&mut self.base.out))
-    }
-
     fn finish(&mut self) -> Vec<Output<F>> {
         if self.base.roster_events.contains(&RosterEvent::RobotLeft) {
             self.announced = None;
             // A rejected robot was never live: say it left, so its rejection is not read again.
-            if self.live.is_none() {
+            if self.rejected {
                 self.base.emit(Event::RobotChanged(None));
             }
         }
@@ -325,12 +296,14 @@ impl<F: FramePayload> RemoteCore<F> {
         let announced = self.announced.as_ref().map(|(peer, name)| (peer, name));
         if current == announced {
             self.fetching = None;
+            self.rejected = false;
         } else {
             if current.is_some() {
                 self.drop_live();
             }
             if self.fetching != self.announced {
                 self.fetching = self.announced.clone();
+                self.rejected = false;
                 if let Some((peer, name)) = self.announced.clone() {
                     self.base.out.push(Output::FetchSchema { peer, name });
                 }
@@ -376,10 +349,9 @@ impl<F: FramePayload> RemoteCore<F> {
 
     fn on_schema(&mut self, peer: &str, name: &str, result: Result<&str, String>) {
         let wanted = self.fetching.as_ref().is_some_and(|(p, n)| p == peer && n == name);
-        if !wanted {
+        if !wanted || self.rejected {
             return;
         }
-        self.fetching = None;
         match result
             .map_err(PortalError::SchemaFetch)
             .and_then(|yaml| self.build_live(peer, name, yaml))
@@ -395,13 +367,14 @@ impl<F: FramePayload> RemoteCore<F> {
                     }
                 }
                 self.base.set_telemetry(Some((&info.schema.telemetry, &info.schema_name)));
+                self.fetching = None;
                 self.live = Some(live);
                 self.base.emit(Event::RobotChanged(Some(info)));
             }
             Err(e) => {
                 log::error!("[schema] cannot use the schema of robot '{peer}': {e}");
-                // Stop following this announcement; a new one starts over.
-                self.announced = None;
+                // Kept as fetched, so only a new announcement fetches again.
+                self.rejected = true;
                 self.base.emit(Event::RobotRejected {
                     identity: peer.to_string(),
                     reason: e.to_string(),
@@ -435,21 +408,18 @@ impl<F: FramePayload> RemoteCore<F> {
         });
         let mut sync = Sync::new(groups.chain(cameras).collect());
         for view in &schema.views {
-            // Validated when the schema was parsed.
-            let _ = sync.add_view(view_spec(view));
+            add_view(&mut sync, view);
         }
         // Views this peer added for the robot's previous schema.
         self.local_views.retain(|view| {
-            let added = schema
-                .validate_view(view)
-                .map_err(|e| e.to_string())
-                .and_then(|()| sync.add_view(view_spec(view)).map_err(|e| e.to_string()));
-            if let Err(e) = &added {
+            if let Err(e) = schema.validate_view(view) {
                 log::error!("[view] '{}' does not fit robot '{peer}', removed: {e}", view.name);
+                return false;
             }
-            added.is_ok()
+            add_view(&mut sync, view);
+            true
         });
-        let actions = GroupSender::new(&schema.action);
+        let actions = GroupSender::actions(&schema.action);
         let info = Arc::new(RobotInfo {
             identity: peer.to_string(),
             schema_name: name.to_string(),
@@ -498,11 +468,7 @@ impl<F: FramePayload> RemoteCore<F> {
             }
             GroupKind::Action => {
                 let active = self.base.roster.active_operator.as_deref() == Some(peer);
-                let wanted = match self.base.options.action_subscription {
-                    ActionSubscription::None => false,
-                    ActionSubscription::Active => active,
-                    ActionSubscription::All => true,
-                };
+                let wanted = self.base.options.action_subscription.includes(active);
                 let Some(group) = schema
                     .action_group(group)
                     .filter(|_| wanted && self.base.roster.operators.contains(peer))
@@ -600,11 +566,12 @@ impl<F: FramePayload> RemoteCore<F> {
     }
 }
 
-fn view_spec(view: &View) -> ViewSpec {
-    ViewSpec {
+/// `view` has passed `RobotSchema::validate_view`, which refuses whatever `Sync::add_view` would.
+fn add_view<F: FramePayload>(sync: &mut Sync<F>, view: &View) {
+    let _ = sync.add_view(ViewSpec {
         name: view.name.clone(),
-        period_us: (1e6 / view.rate).round() as u64,
+        period_us: view.period_us(),
         include: view.include.clone(),
         tick: view.tick.clone(),
-    }
+    });
 }

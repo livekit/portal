@@ -112,7 +112,7 @@ def run(args: argparse.Namespace) -> int:
         fps = round(schema.fps)
         print(f"[convert] fps={fps}, from view {schema.view!r}")
     spec = DatasetSpec(schema=schema, fps=fps, frame_shapes=shapes)
-    writer = OUTPUTS[args.output].from_args(args)
+    writer = OUTPUTS[args.output](args)
     writer.open(spec)
     episodes = rows = 0
     try:

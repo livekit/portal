@@ -15,10 +15,12 @@
 use std::collections::HashMap;
 
 use livekit_portal_wire::encoding::payload_len;
-use livekit_portal_wire::{ActionSample, DType, Field, Group, encode_action, encode_group};
+use livekit_portal_wire::{
+    ActionSample, DType, Field, Group, decode_action, decode_group, encode_action, encode_group,
+};
 
 use crate::error::{PortalError, PortalResult};
-use crate::sync::min_gap_us;
+use crate::sync::{min_gap_us, too_soon};
 use crate::types::Values;
 
 const CLAMP_WARN_INTERVAL_US: u64 = 5_000_000;
@@ -28,8 +30,8 @@ pub struct Pack<'a> {
     /// Every value must belong to this group.
     pub only: Option<&'a str>,
     pub timestamp_us: u64,
-    /// `Some` packs an action; `Some(None)` is an action answering nothing.
-    pub in_reply_to_us: Option<Option<u64>>,
+    /// The observation an action answers. `None` for state.
+    pub in_reply_to_us: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -52,12 +54,17 @@ pub struct GroupSender {
     slots: Vec<Slot>,
     /// `(slot, position in the group)`.
     by_field: HashMap<String, (usize, usize)>,
+    actions: bool,
 }
 
 impl GroupSender {
     pub fn new(groups: &[Group]) -> Self {
         let slots = groups.iter().map(|g| (g.name.clone(), g.fields.clone(), g.period_us()));
         Self::from_slots(slots)
+    }
+
+    pub fn actions(groups: &[Group]) -> Self {
+        Self { actions: true, ..Self::new(groups) }
     }
 
     pub fn unthinned(name: &str, fields: &[Field]) -> Self {
@@ -81,7 +88,7 @@ impl GroupSender {
                 slot.fields.iter().enumerate().map(move |(f, field)| (field.name.clone(), (s, f)))
             })
             .collect();
-        Self { slots, by_field }
+        Self { slots, by_field, actions: false }
     }
 
     pub fn pack(&mut self, input: Pack<'_>) -> PortalResult<Vec<Packed>> {
@@ -110,7 +117,7 @@ impl GroupSender {
                 return Err(PortalError::DtypeMismatch {
                     field: name.clone(),
                     expected: field.dtype,
-                    got: value.dtype().variant_name(),
+                    got: value.dtype(),
                 });
             }
             let row = staged[s].get_or_insert_with(|| vec![None; self.slots[s].fields.len()]);
@@ -144,50 +151,42 @@ impl GroupSender {
             let slot = &mut self.slots[s];
             // An answer is spaced by the observation it answers, so one answer per observation
             // goes out however unevenly the answers are sent.
-            let spaced_us = in_reply_to_us.flatten().unwrap_or(timestamp_us);
-            // Earlier than the last one is a new timeline, not too soon: the first clock sync
-            // steps back.
-            let gap = slot.min_gap_us;
-            if slot.last_sent_us.is_some_and(|last| (last..last + gap).contains(&spaced_us)) {
+            let spaced_us = in_reply_to_us.unwrap_or(timestamp_us);
+            if too_soon(slot.last_sent_us, slot.min_gap_us, spaced_us) {
                 continue;
             }
             slot.last_sent_us = Some(spaced_us);
             let mut payload = Vec::with_capacity(8 + payload_len(&slot.fields));
-            let clamped = match in_reply_to_us {
-                Some(in_reply_to_us) => encode_action(
+            let clamped = match self.actions {
+                true => encode_action(
                     ActionSample { fields: &slot.fields, in_reply_to_us, values: &row },
                     &mut payload,
                 ),
-                None => encode_group(&slot.fields, &row, &mut payload),
+                false => encode_group(&slot.fields, &row, &mut payload),
             };
-            if clamped.is_empty() {
-                packed.push(Packed { group: slot.name.clone(), payload, values: row });
-                continue;
-            }
-            let warn_due = slot
-                .last_clamp_warn_us
-                .is_none_or(|at| timestamp_us >= at + CLAMP_WARN_INTERVAL_US);
-            if warn_due {
-                slot.last_clamp_warn_us = Some(timestamp_us);
-                let names: Vec<&str> =
-                    clamped.iter().map(|i| slot.fields[*i].name.as_str()).collect();
-                log::warn!(
-                    "[saturated] group '{}': values out of range for their dtype were clamped: {}",
-                    slot.name,
-                    names.join(", ")
-                );
-            }
-            let mut buf = Vec::with_capacity(8);
-            let values = slot
-                .fields
-                .iter()
-                .zip(&row)
-                .map(|(field, value)| {
-                    buf.clear();
-                    field.dtype.encode(*value, &mut buf);
-                    field.dtype.decode(&buf).unwrap_or(*value)
-                })
-                .collect();
+            let values = if clamped.is_empty() {
+                row
+            } else {
+                let warn_due = slot
+                    .last_clamp_warn_us
+                    .is_none_or(|at| timestamp_us >= at.saturating_add(CLAMP_WARN_INTERVAL_US));
+                if warn_due {
+                    slot.last_clamp_warn_us = Some(timestamp_us);
+                    let names: Vec<&str> =
+                        clamped.iter().map(|i| slot.fields[*i].name.as_str()).collect();
+                    log::warn!(
+                        "[saturated] group '{}': values out of range for their dtype were \
+                         clamped: {}",
+                        slot.name,
+                        names.join(", ")
+                    );
+                }
+                let decoded = match self.actions {
+                    true => decode_action(&slot.fields, &payload).map(|(_, values)| values),
+                    false => decode_group(&slot.fields, &payload),
+                };
+                decoded.unwrap_or(row)
+            };
             packed.push(Packed { group: slot.name.clone(), payload, values });
         }
         Ok(packed)
@@ -196,12 +195,12 @@ impl GroupSender {
 
 #[cfg(test)]
 mod tests {
-    use livekit_portal_wire::{RobotSchema, decode_action, decode_group};
+    use livekit_portal_wire::RobotSchema;
 
     use super::*;
     use crate::types::TypedValue;
 
-    const YAML: &str = "version: 2\n\
+    const YAML: &str = "version: 2\nrole: robot\n\
         state:\n  \
           - { group: arm, rate: 30, fields: [{ name: j1, dtype: f32 }, { name: j2, dtype: f32 }] }\n  \
           - { group: base, rate: 10, fields: [{ name: vx, dtype: u8 }] }\n";
@@ -283,6 +282,16 @@ mod tests {
     }
 
     #[test]
+    fn clamping_at_the_end_of_time_does_not_overflow() {
+        let schema = RobotSchema::parse(YAML).unwrap();
+        let mut sender = GroupSender::unthinned("telemetry", &schema.state[1].fields);
+        let untyped = values(&[("vx", 300.0f64.into())]);
+        for _ in 0..2 {
+            assert_eq!(pack(&mut sender, &untyped, u64::MAX).unwrap().len(), 1);
+        }
+    }
+
+    #[test]
     fn a_single_group_can_be_named() {
         let (mut sender, _) = sender();
         let base = values(&[("vx", 1u8.into())]);
@@ -296,19 +305,21 @@ mod tests {
 
     #[test]
     fn actions_carry_what_they_answer() {
-        let (mut sender, schema) = sender();
-        let base = values(&[("vx", 9u8.into())]);
-        let packed = sender
-            .pack(Pack {
-                values: &base,
-                only: None,
-                timestamp_us: 5,
-                in_reply_to_us: Some(Some(42)),
-            })
-            .unwrap();
+        let schema = RobotSchema::parse(YAML).unwrap();
+        let mut sender = GroupSender::actions(&schema.state);
+        let mut answer = |vx: TypedValue, in_reply_to_us| {
+            let base = values(&[("vx", vx)]);
+            let pack = Pack { values: &base, only: None, timestamp_us: 5, in_reply_to_us };
+            sender.pack(pack).unwrap().remove(0)
+        };
+        let packed = answer(9u8.into(), Some(42));
+        let fields = &schema.state[1].fields;
+        assert_eq!(decode_action(fields, &packed.payload).unwrap(), (Some(42), vec![9.0]));
+        let clamped = answer(300.0f64.into(), Some(1_000_000));
+        assert_eq!(clamped.values, [255.0]);
         assert_eq!(
-            decode_action(&schema.state[1].fields, &packed[0].payload).unwrap(),
-            (Some(42), vec![9.0])
+            decode_action(fields, &clamped.payload).unwrap(),
+            (Some(1_000_000), vec![255.0])
         );
     }
 
@@ -323,14 +334,14 @@ mod tests {
 
     #[test]
     fn an_answer_is_spaced_by_the_observation_it_answers() {
-        let (mut sender, _) = sender();
+        let mut sender = GroupSender::actions(&RobotSchema::parse(YAML).unwrap().state);
         let arm = values(&[("j1", 0.5f32.into()), ("j2", 1.5f32.into())]);
         let mut answer = |sent_us: u64, observed_us: Option<u64>| {
             let input = Pack {
                 values: &arm,
                 only: None,
                 timestamp_us: sent_us,
-                in_reply_to_us: Some(observed_us),
+                in_reply_to_us: observed_us,
             };
             sender.pack(input).unwrap().len()
         };

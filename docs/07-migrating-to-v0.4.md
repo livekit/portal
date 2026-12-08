@@ -52,6 +52,7 @@ After:
 
 ```yaml
 version: 2
+role: robot
 
 state:
   - group: arm
@@ -77,6 +78,7 @@ views:
 | v0.3 key | v0.4 |
 |---|---|
 | `version: 1` | `version: 2`. Version 1 and unknown keys are rejected. |
+| No role in the schema | `role: robot`, `role: operator` or `role: observer`, required. |
 | `fps` | `rate` per group, camera and view. |
 | `action_max_age_ms` | `max_age_ms` on each action group. |
 | `stall_behavior: freeze`, `reuse_stale_frames` | `stall_behavior: hold` on that group or camera. |

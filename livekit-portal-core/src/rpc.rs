@@ -17,6 +17,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::io::RPC_UNSUPPORTED_METHOD;
+
 #[derive(Debug, Clone)]
 pub struct RpcInvocationData {
     pub request_id: String,
@@ -37,6 +39,10 @@ pub struct RpcError {
 impl RpcError {
     pub fn new(code: u32, message: impl Into<String>, data: Option<String>) -> Self {
         Self { code, message: message.into(), data }
+    }
+
+    pub(crate) fn unsupported_method() -> Self {
+        Self::new(RPC_UNSUPPORTED_METHOD, "Method not supported at destination", None)
     }
 }
 

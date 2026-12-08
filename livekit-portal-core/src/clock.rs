@@ -24,7 +24,7 @@ const PONG_LEN: usize = 1 + 4 + 8 + 8 + 8;
 
 const WINDOW_US: u64 = 10_000_000;
 /// Enough for the min-rtt pick to skip an unlucky first sample.
-pub const MIN_SAMPLES_TO_SYNC: usize = 4;
+const MIN_SAMPLES_TO_SYNC: usize = 4;
 const JUMP_THRESHOLD_US: u64 = 1_000_000;
 const RESYNC_RUN: usize = 30;
 /// Jump candidates within this distance of each other count as agreeing.
@@ -176,12 +176,12 @@ impl OffsetEstimator {
     }
 
     pub fn offset_us(&self) -> Option<i64> {
-        self.synced.then(|| self.best()).flatten().map(|s| s.offset_us)
+        self.estimate().map(|s| s.offset_us)
     }
 
     /// The true offset lies within half the round trip of the sample it came from.
     pub fn uncertainty_us(&self) -> Option<u64> {
-        self.synced.then(|| self.best()).flatten().map(|s| s.rtt_us.div_ceil(2))
+        self.estimate().map(|s| s.rtt_us.div_ceil(2))
     }
 
     pub fn is_synced(&self) -> bool {
@@ -218,6 +218,10 @@ impl OffsetEstimator {
     fn best(&self) -> Option<Sample> {
         self.window.iter().min_by_key(|s| s.rtt_us).copied()
     }
+
+    fn estimate(&self) -> Option<Sample> {
+        self.best().filter(|_| self.synced)
+    }
 }
 
 /// Forward corrections apply at once; backward ones are absorbed gradually, so time never runs
@@ -247,17 +251,9 @@ impl MonotonicClock {
         }
     }
 
-    /// Never repeats, and goes backwards only when it changes timeline: at the first sync, and
+    /// Never repeats short of `u64::MAX`, and goes backwards only when it changes timeline: at the first sync, and
     /// when the robot's clock turns out more than `JUMP_THRESHOLD_US` behind.
     pub fn now(&mut self, raw_us: u64) -> u64 {
-        let candidate = self.estimate(raw_us);
-        let out = self.last_out_us.map_or(candidate, |last| candidate.max(last + 1));
-        self.last_out_us = Some(out);
-        out
-    }
-
-    /// For local measurements such as receive times. Unlike `now`, not bumped to stay unique.
-    pub fn estimate(&mut self, raw_us: u64) -> u64 {
         let elapsed = self.last_raw_us.map_or(0, |last| raw_us.saturating_sub(last));
         let behind = self.applied_offset_us - self.target_offset_us;
         let mut step = 0;
@@ -273,7 +269,10 @@ impl MonotonicClock {
         if behind <= 0 || step > 0 || self.last_raw_us.is_none() {
             self.last_raw_us = Some(raw_us);
         }
-        raw_us.saturating_add_signed(self.applied_offset_us)
+        let candidate = raw_us.saturating_add_signed(self.applied_offset_us);
+        let out = self.last_out_us.map_or(candidate, |last| candidate.max(last.saturating_add(1)));
+        self.last_out_us = Some(out);
+        out
     }
 
     /// Lags the target while slewing back.
@@ -328,11 +327,6 @@ impl ClockSync {
 
     pub fn now(&mut self, raw_us: u64) -> u64 {
         self.clock.now(raw_us)
-    }
-
-    /// Applied or not. Drives the ping rate.
-    pub fn has_estimate(&self) -> bool {
-        self.estimator.is_synced()
     }
 
     /// Always on the robot and with `TimeSyncSource::System`, else once the first estimate lands.
@@ -397,7 +391,8 @@ impl ClockSync {
         let next = self.next_ping_us.filter(|next| now_us >= *next)?;
         let seq = self.seq;
         self.seq = self.seq.wrapping_add(1);
-        let interval = match self.has_estimate() {
+        // Applied or not.
+        let interval = match self.estimator.is_synced() {
             true => SYNCED_PING_INTERVAL_US,
             false => UNSYNCED_PING_INTERVAL_US,
         };
@@ -609,6 +604,13 @@ mod tests {
     }
 
     #[test]
+    fn the_clock_stops_at_the_end_of_time() {
+        let mut clock = MonotonicClock::default();
+        assert_eq!(clock.now(u64::MAX), u64::MAX);
+        assert_eq!(clock.now(u64::MAX), u64::MAX);
+    }
+
+    #[test]
     fn forward_correction_applies_immediately() {
         let mut clock = MonotonicClock::default();
         clock.now(1_000);
@@ -623,7 +625,6 @@ mod tests {
         assert_eq!(fresh.now(10 * S), 5 * S);
 
         let mut already_read = MonotonicClock::default();
-        already_read.estimate(10 * S);
         already_read.now(10 * S);
         already_read.set_target(-5 * S as i64);
         assert_eq!(already_read.now(10 * S + 1), 5 * S + 1);
@@ -725,10 +726,10 @@ mod tests {
         for i in 0..MIN_SAMPLES_TO_SYNC as u64 {
             clock.record("robot-a", exchange(i * 250 * MS, 2 * S as i64, MS, MS, 0));
         }
-        assert!(clock.has_estimate());
+        assert!(clock.estimator.is_synced());
         let event = clock.record("robot-b", exchange(2 * S, 7 * S as i64, MS, MS, 0));
         assert_eq!(event, EstimatorEvent::Pending);
-        assert!(!clock.has_estimate());
+        assert!(!clock.estimator.is_synced());
     }
 
     #[test]

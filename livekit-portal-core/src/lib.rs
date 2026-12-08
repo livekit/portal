@@ -59,7 +59,7 @@ pub use types::{
     TimeSyncSource, TypedValue, Values, VideoFrameData,
 };
 
-use base::{Base, PerformRpc as BasePerformRpc, sorted};
+use base::{Base, PerformRpc as BasePerformRpc};
 use metrics::MetricsRegistry;
 
 pub struct PerformRpc {
@@ -79,7 +79,7 @@ impl<F: FramePayload> PortalCore<F> {
     pub fn robot(&mut self) -> PortalResult<&mut RobotCore<F>> {
         match self {
             PortalCore::Robot(robot) => Ok(robot),
-            PortalCore::Remote(remote) => Err(PortalError::WrongRole(remote.base().role)),
+            PortalCore::Remote(remote) => Err(PortalError::WrongRole(remote.base.role)),
         }
     }
 
@@ -92,15 +92,15 @@ impl<F: FramePayload> PortalCore<F> {
 
     fn base(&self) -> &Base<F> {
         match self {
-            PortalCore::Robot(robot) => robot.base(),
-            PortalCore::Remote(remote) => remote.base(),
+            PortalCore::Robot(robot) => &robot.base,
+            PortalCore::Remote(remote) => &remote.base,
         }
     }
 
     fn base_mut(&mut self) -> &mut Base<F> {
         match self {
-            PortalCore::Robot(robot) => robot.base_mut(),
-            PortalCore::Remote(remote) => remote.base_mut(),
+            PortalCore::Robot(robot) => &mut robot.base,
+            PortalCore::Remote(remote) => &mut remote.base,
         }
     }
 
@@ -126,17 +126,15 @@ impl<F: FramePayload> PortalCore<F> {
     }
 
     pub fn send_telemetry(&mut self, input: SendTelemetry<'_>) -> PortalResult<Vec<Output<F>>> {
-        match self {
-            PortalCore::Robot(robot) => robot.send_telemetry(input),
-            PortalCore::Remote(remote) => remote.send_telemetry(input),
-        }
+        let base = self.base_mut();
+        base.send_telemetry(input)?;
+        Ok(std::mem::take(&mut base.out))
     }
 
     pub fn send_keypoint(&mut self, input: SendKeypoint<'_>) -> PortalResult<Vec<Output<F>>> {
-        match self {
-            PortalCore::Robot(robot) => robot.send_keypoint(input),
-            PortalCore::Remote(remote) => remote.send_keypoint(input),
-        }
+        let base = self.base_mut();
+        base.send_keypoint(input)?;
+        Ok(std::mem::take(&mut base.out))
     }
 
     /// The outcome arrives as `Event::RpcResult` for the returned id.
@@ -180,7 +178,7 @@ impl<F: FramePayload> PortalCore<F> {
                 robot.schema().rpcs.iter().map(|r| r.name.clone()).collect()
             }
             PortalCore::Remote(remote) => {
-                let own = remote.base().own_schema.as_ref();
+                let own = remote.base.own_schema.as_ref();
                 own.map(|o| o.schema.rpcs.iter().map(|r| r.name.clone()).collect())
                     .unwrap_or_default()
             }
@@ -200,7 +198,9 @@ impl<F: FramePayload> PortalCore<F> {
     }
 
     pub fn observers(&self) -> Vec<PeerId> {
-        sorted(&self.base().roster.observers)
+        let mut observers: Vec<PeerId> = self.base().roster.observers.iter().cloned().collect();
+        observers.sort();
+        observers
     }
 
     pub fn robot_identity(&self) -> Option<PeerId> {

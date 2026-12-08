@@ -18,7 +18,9 @@
 // a peer cannot speak for another.
 //
 // The core's lock is taken only to step it; callbacks and I/O run after it
-// is released, so a user callback may call back in.
+// is released, so a user callback may call back in. Steps run on several tasks
+// at once, so what the next step must see (the wake time, sync, the robot, a
+// call's result) is applied before the lock is released, in the core's order.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,21 +32,21 @@ use livekit_portal_core::error::{PortalError, PortalResult};
 use livekit_portal_core::io::RPC_NOT_CONNECTED;
 use livekit_portal_core::keypoint::Keypoint;
 use livekit_portal_core::metrics::{MetricsRegistry, PortalMetrics};
+use livekit_portal_core::rpc::{RpcError, RpcHandler, RpcInvocationData};
 use livekit_portal_core::types::*;
 use livekit_portal_core::{
     Connect, Event, Input, OpId, Output, Packet, ParticipantInfo, ParticipantSchema, PerformRpc,
-    PortalCore, Presence, RobotSchema, RpcId, RpcRequest, SET_ACTIVE_OPERATOR_RPC, SendKeypoint,
-    SendTelemetry, Step,
+    PortalCore, Presence, RpcId, RpcRequest, SET_ACTIVE_OPERATOR_RPC, SendKeypoint, SendTelemetry,
+    Step,
 };
 use parking_lot::Mutex;
 use tokio::runtime::Handle;
 use tokio::sync::{oneshot, watch};
-use tokio::task::JoinHandle;
 
+use crate::AbortOnDrop;
 use crate::clock::RawClock;
 use crate::data::{DataIo, OutPacket, schema_id};
 use crate::driver::EventLoop;
-use crate::rpc::{RpcError, RpcHandler, RpcInvocationData};
 use crate::sinks::{RobotState, Sinks};
 use crate::video::{VideoPublisher, VideoPublisherOptions, VideoReceiver};
 
@@ -54,26 +56,23 @@ const SCHEMA_FETCH_TRIES: u32 = 5;
 const SCHEMA_FETCH_PAUSE: Duration = Duration::from_millis(200);
 
 type Core = PortalCore<VideoFrameData>;
+type Outputs = Vec<Output<VideoFrameData>>;
 type RpcOutcome = Result<String, RpcError>;
 
-#[derive(Clone)]
 pub(crate) struct Conn {
     pub room: Arc<Room>,
-    pub local_participant: LocalParticipant,
     pub io: Arc<DataIo>,
     // The send API is called from threads with no runtime (a binding's own
     // event loop), so what it starts is spawned on the one `connect` ran on.
-    pub runtime: Handle,
+    runtime: Handle,
 }
 
 pub(crate) struct Shared {
     core: Mutex<Core>,
     pub sinks: Sinks,
     pub metrics: Arc<MetricsRegistry>,
-    // Robot only.
-    schema: Option<Arc<RobotSchema>>,
     clock: RawClock,
-    conn: Mutex<Option<Conn>>,
+    conn: Mutex<Option<Arc<Conn>>>,
     // By `(publisher, track name)`.
     pub video_receivers: Mutex<HashMap<(String, String), VideoReceiver>>,
     pub wake: watch::Sender<Option<u64>>,
@@ -95,91 +94,103 @@ impl Shared {
         self.core.lock().role()
     }
 
-    pub fn conn(&self) -> Option<Conn> {
+    pub fn conn(&self) -> Option<Arc<Conn>> {
         self.conn.lock().clone()
     }
 
     pub fn step(&self, input: Input<'_, VideoFrameData>) {
-        // Read before locking: a clock packet's arrival time must not
-        // include the wait for the lock.
-        let (now_us, session) = (self.now_us(), self.sinks.session());
-        let out = self.core.lock().handle(Step { input, now_us });
-        self.execute_from(out, session);
+        let session = self.sinks.session();
+        let out = self.produce(|core, now_us| Ok(core.handle(Step { input, now_us })));
+        self.execute_from(out.unwrap_or_default(), session);
     }
 
+    /// For reads, and for calls that produce no outputs.
     pub fn with_core<T>(&self, f: impl FnOnce(&mut Core, u64) -> T) -> T {
         let now_us = self.now_us();
         f(&mut self.core.lock(), now_us)
     }
 
+    /// Runs `f` on the core and applies what other steps must see in order.
+    pub fn produce(
+        &self,
+        f: impl FnOnce(&mut Core, u64) -> PortalResult<Outputs>,
+    ) -> PortalResult<Outputs> {
+        // Read before locking: a clock packet's arrival time must not
+        // include the wait for the lock.
+        let now_us = self.now_us();
+        let mut core = self.core.lock();
+        let out = f(&mut core, now_us)?;
+        self.settle(&out);
+        Ok(out)
+    }
+
+    fn settle(&self, out: &Outputs) {
+        for output in out {
+            match output {
+                Output::ScheduleWake { at_us } => {
+                    self.wake.send_replace(*at_us);
+                }
+                Output::Emit(Event::TimeSynced) => {
+                    self.synced.send_replace(true);
+                }
+                Output::Emit(Event::RpcResult { id, result }) => {
+                    if let Some(tx) = self.op_waiters.lock().remove(id) {
+                        let _ = tx.send(result.clone());
+                    }
+                }
+                Output::Emit(event) => self.sinks.settle(event),
+                _ => {}
+            }
+        }
+    }
+
     pub fn send(
         &self,
-        f: impl FnOnce(&mut Core, u64) -> PortalResult<Vec<Output<VideoFrameData>>>,
+        f: impl FnOnce(&mut Core, u64) -> PortalResult<Outputs>,
     ) -> PortalResult<()> {
-        let out = self.with_core(f)?;
+        let out = self.produce(f)?;
         self.execute(out);
         Ok(())
     }
 
     pub async fn call(
         &self,
-        f: impl FnOnce(&mut Core, u64) -> PortalResult<(OpId, Vec<Output<VideoFrameData>>)>,
+        f: impl FnOnce(&mut Core, u64) -> PortalResult<(OpId, Outputs)>,
     ) -> PortalResult<String> {
         let (tx, rx) = oneshot::channel();
-        let out = {
-            let now_us = self.now_us();
-            let mut core = self.core.lock();
-            let (id, out) = f(&mut core, now_us)?;
+        // The waiter is in place before the result can be settled.
+        let out = self.produce(|core, now_us| {
+            let (id, out) = f(core, now_us)?;
             self.op_waiters.lock().insert(id, tx);
-            out
-        };
+            Ok(out)
+        })?;
         self.execute(out);
         rx.await.map_err(|_| PortalError::NotConnected)?.map_err(PortalError::Rpc)
     }
 
-    pub fn execute(&self, out: Vec<Output<VideoFrameData>>) {
+    pub fn execute(&self, out: Outputs) {
         self.execute_from(out, self.sinks.session());
     }
 
-    /// `session` is the one the outputs were produced in.
-    fn execute_from(&self, out: Vec<Output<VideoFrameData>>, session: u64) {
+    /// `session` is the one the outputs were produced in. After a disconnect, a
+    /// call's output has nowhere to go: the disconnect already failed the call.
+    fn execute_from(&self, out: Outputs, session: u64) {
         if out.is_empty() {
             return;
         }
         let conn = self.conn();
+        let _runtime = conn.as_ref().map(|conn| conn.runtime.enter());
         let this = &self.this;
         for output in out {
+            let lp = || conn.as_ref().map(|conn| conn.room.local_participant());
             match (output, &conn) {
-                (Output::Emit(event), _) => {
-                    match &event {
-                        Event::TimeSynced => {
-                            self.synced.send_replace(true);
-                        }
-                        Event::RpcResult { id, result } => {
-                            if let Some(tx) = self.op_waiters.lock().remove(id) {
-                                let _ = tx.send(result.clone());
-                            }
-                        }
-                        _ => {}
-                    }
-                    self.sinks.dispatch(event, session);
-                }
-                (Output::ScheduleWake { at_us }, _) => {
-                    self.wake.send_replace(at_us);
-                }
+                (Output::Emit(event), _) => self.sinks.dispatch(event, session),
                 (Output::RpcReply { id, result }, _) => {
                     if let Some(tx) = self.rpc_waiters.lock().remove(&id) {
                         let _ = tx.send(result);
                     }
                 }
-                (Output::Rpc { id, .. }, None) => {
-                    let error = RpcError::new(RPC_NOT_CONNECTED, "not connected", None);
-                    self.step(Input::RpcResponse { id, result: Err(error) });
-                }
-                (Output::SetPresence { id: Some(id), .. }, None) => {
-                    self.step(Input::PresenceSet { id, result: Err("not connected".into()) });
-                }
-                (_, None) => {}
+                (Output::ScheduleWake { .. }, _) | (_, None) => {}
                 (Output::PushFrame { track, timestamp_us, payload }, Some(conn)) => {
                     conn.io.push(&track, timestamp_us, payload)
                 }
@@ -192,17 +203,17 @@ impl Shared {
                 (Output::Unsubscribe { peer, track }, Some(conn)) => {
                     conn.io.unsubscribe(&peer, &track)
                 }
-                (Output::DefineSchema { name, yaml }, Some(conn)) => {
-                    let lp = conn.local_participant.clone();
-                    conn.runtime.spawn(async move {
+                (Output::DefineSchema { name, yaml }, Some(_)) => {
+                    let lp = lp().expect("connected");
+                    tokio::spawn(async move {
                         if let Err(e) = lp.define_schema(schema_id(&name), yaml.to_string()).await {
                             log::warn!("[schema] storing schema '{name}' again failed: {e}");
                         }
                     });
                 }
-                (Output::FetchSchema { peer, name }, Some(conn)) => {
-                    let (lp, this) = (conn.local_participant.clone(), this.clone());
-                    conn.runtime.spawn(async move {
+                (Output::FetchSchema { peer, name }, Some(_)) => {
+                    let (lp, this) = (lp().expect("connected"), this.clone());
+                    tokio::spawn(async move {
                         let mut result = Err(String::new());
                         for attempt in 0..SCHEMA_FETCH_TRIES {
                             if attempt > 0 {
@@ -220,9 +231,9 @@ impl Shared {
                         }
                     });
                 }
-                (Output::SetPresence { id, presence }, Some(conn)) => {
-                    let (lp, this) = (conn.local_participant.clone(), this.clone());
-                    conn.runtime.spawn(async move {
+                (Output::SetPresence { id, presence }, Some(_)) => {
+                    let (lp, this) = (lp().expect("connected"), this.clone());
+                    tokio::spawn(async move {
                         let attributes = presence.active_operator_attributes();
                         let result = set_attributes(&lp, attributes).await;
                         if let Err(e) = &result {
@@ -233,9 +244,9 @@ impl Shared {
                         }
                     });
                 }
-                (Output::Rpc { id, to, method, payload, timeout_ms }, Some(conn)) => {
-                    let (lp, this) = (conn.local_participant.clone(), this.clone());
-                    conn.runtime.spawn(async move {
+                (Output::Rpc { id, to, method, payload, timeout_ms }, Some(_)) => {
+                    let (lp, this) = (lp().expect("connected"), this.clone());
+                    tokio::spawn(async move {
                         let mut data = PerformRpcData {
                             destination_identity: to,
                             method,
@@ -299,8 +310,8 @@ pub struct Peer {
     pub(crate) shared: Arc<Shared>,
     // Serializes `connect` and `disconnect`, so a disconnect waiting on the
     // room cannot be overtaken by a connect whose state it would tear down.
-    lifecycle: tokio::sync::Mutex<()>,
-    event_task: Mutex<Option<JoinHandle<()>>>,
+    // Holds the event loop.
+    lifecycle: tokio::sync::Mutex<Option<AbortOnDrop>>,
     pub(crate) video_publishers: Mutex<HashMap<String, Arc<VideoPublisher>>>,
     // Kept across connections and applied again on each connect.
     rpc_handlers: Mutex<HashMap<String, RpcHandler>>,
@@ -336,14 +347,9 @@ impl Peer {
     pub(crate) fn new(core: Core) -> Self {
         let options = core.options();
         let clock = RawClock { source: options.time_sync_source, skew_us: options.clock_skew_us };
-        let schema = match &core {
-            PortalCore::Robot(robot) => Some(robot.schema().clone()),
-            PortalCore::Remote(_) => None,
-        };
         let shared = Arc::new_cyclic(|this| Shared {
             sinks: Sinks::default(),
             metrics: core.metrics_registry().clone(),
-            schema,
             clock,
             core: Mutex::new(core),
             conn: Mutex::new(None),
@@ -357,8 +363,7 @@ impl Peer {
         });
         Self {
             shared,
-            lifecycle: tokio::sync::Mutex::new(()),
-            event_task: Mutex::new(None),
+            lifecycle: tokio::sync::Mutex::new(None),
             video_publishers: Mutex::new(HashMap::new()),
             rpc_handlers: Mutex::new(HashMap::new()),
         }
@@ -367,7 +372,7 @@ impl Peer {
     /// The token needs `canUpdateOwnMetadata`: a peer announces its role as
     /// participant attributes.
     pub async fn connect(&self, url: &str, token: &str) -> PortalResult<()> {
-        let _lifecycle = self.lifecycle.lock().await;
+        let mut event_task = self.lifecycle.lock().await;
         if self.shared.conn().is_some() {
             return Err(PortalError::AlreadyConnected);
         }
@@ -405,12 +410,11 @@ impl Peer {
             .map_err(|e| PortalError::Room(e.to_string()))?;
         let room = Arc::new(room);
         let lp = room.local_participant();
-        *self.shared.conn.lock() = Some(Conn {
+        *self.shared.conn.lock() = Some(Arc::new(Conn {
             room: room.clone(),
-            local_participant: lp.clone(),
             io: DataIo::new(&lp, Arc::downgrade(&self.shared)),
             runtime: Handle::current(),
-        });
+        }));
 
         let shared = &self.shared;
         let joined: PortalResult<()> = async {
@@ -441,8 +445,9 @@ impl Peer {
                 });
                 self.rpc_handlers.lock().insert(SET_ACTIVE_OPERATOR_RPC.to_string(), handler);
             }
-            for (method, handler) in self.rpc_handlers.lock().clone() {
-                register_handler(&lp, method, handler);
+            // Under the lock, so a method unregistered meanwhile stays unregistered.
+            for (method, handler) in self.rpc_handlers.lock().iter() {
+                register_handler(&lp, method.clone(), handler.clone());
             }
 
             let peers = room
@@ -450,7 +455,7 @@ impl Peer {
                 .into_values()
                 .map(|p| (p.identity().to_string(), Presence::from_attributes(&p.attributes())))
                 .collect();
-            let out = shared.with_core(|core, now_us| {
+            let out = shared.produce(|core, now_us| {
                 core.connect(Connect {
                     local_peer: lp.identity().to_string(),
                     // A token can seed the pointer, so the gate holds before
@@ -484,14 +489,13 @@ impl Peer {
                 ))
             })?;
 
-            if let Some(schema) = &shared.schema {
-                for video in &schema.videos {
-                    let metrics = shared.metrics.track(&video.name);
-                    let publisher = VideoPublisher::new(VideoPublisherOptions { video, metrics });
-                    publisher.publish(&lp).await?;
-                    log::info!("published video track '{}'", video.name);
-                    self.video_publishers.lock().insert(video.name.clone(), Arc::new(publisher));
-                }
+            let schema = shared.with_core(|core, _| core.robot().ok().map(|r| r.schema().clone()));
+            for video in schema.iter().flat_map(|schema| &schema.videos) {
+                let metrics = shared.metrics.track(&video.name);
+                let options = VideoPublisherOptions { video, metrics, local_participant: &lp };
+                let publisher = VideoPublisher::publish(options).await?;
+                log::info!("published video track '{}'", video.name);
+                self.video_publishers.lock().insert(video.name.clone(), Arc::new(publisher));
             }
             let synced = shared.with_core(|core, _| core.is_time_synced());
             shared.synced.send_replace(synced);
@@ -499,20 +503,20 @@ impl Peer {
         }
         .await;
         if let Err(e) = joined {
-            self.teardown();
+            self.teardown(&mut event_task);
             let _ = room.close().await;
             return Err(e);
         }
 
         let event_loop =
             EventLoop { shared: self.shared.clone(), events, wake: self.shared.wake.subscribe() };
-        *self.event_task.lock() = Some(tokio::spawn(event_loop.run()));
+        *event_task = Some(AbortOnDrop(tokio::spawn(event_loop.run())));
         log::info!("connected as {role:?}");
         Ok(())
     }
 
     pub async fn disconnect(&self) -> PortalResult<()> {
-        let _lifecycle = self.lifecycle.lock().await;
+        let mut event_task = self.lifecycle.lock().await;
         let Some(conn) = self.shared.conn() else {
             return Ok(());
         };
@@ -520,20 +524,16 @@ impl Peer {
         // The cleanup happens even if closing fails, or the next connect
         // would find this one half torn down.
         let closed = conn.room.close().await.map_err(|e| PortalError::Room(e.to_string()));
-        self.teardown();
+        self.teardown(&mut event_task);
         closed
     }
 
-    fn teardown(&self) {
-        if let Some(task) = self.event_task.lock().take() {
-            task.abort();
-        }
+    fn teardown(&self, event_task: &mut Option<AbortOnDrop>) {
+        *event_task = None;
         *self.shared.conn.lock() = None;
-        let out = self.shared.with_core(|core, _| core.disconnect());
-        self.shared.execute(out);
-        for (_, receiver) in self.shared.video_receivers.lock().drain() {
-            receiver.abort();
-        }
+        let out = self.shared.produce(|core, _| Ok(core.disconnect()));
+        self.shared.execute(out.unwrap_or_default());
+        self.shared.video_receivers.lock().clear();
         self.video_publishers.lock().clear();
         self.shared.op_waiters.lock().clear();
         self.shared.rpc_waiters.lock().clear();
@@ -615,22 +615,25 @@ impl Peer {
         timestamp_us: Option<u64>,
     ) -> PortalResult<Vec<String>> {
         let conn = self.shared.conn().ok_or(PortalError::NotConnected)?;
-        let out = self.shared.with_core(|core, now_us| {
+        let out = self.shared.produce(|core, now_us| {
             core.send_keypoint(SendKeypoint { kind, payload, timestamp_us, now_us })
         })?;
+        let mut rest = Vec::new();
         for output in out {
             match output {
                 // Awaited here, not queued, so a failure reaches the caller.
                 Output::SendPacket { kind: kind @ Packet::Keypoint, payload, reliable, to } => {
                     let packet = OutPacket { kind, payload, reliable, to };
-                    conn.local_participant
+                    conn.room
+                        .local_participant()
                         .publish_data(packet.into())
                         .await
                         .map_err(|e| PortalError::Room(e.to_string()))?;
                 }
-                other => self.shared.execute(vec![other]),
+                other => rest.push(other),
             }
         }
+        self.shared.execute(rest);
         Ok(self.shared.with_core(|core, _| core.observers()))
     }
 
@@ -689,15 +692,13 @@ impl Peer {
         let mut changed = self.shared.sinks.participants.subscribe();
         let found = async {
             loop {
-                changed.borrow_and_update();
                 let present =
                     self.participants(role).into_iter().find(|p| p.identity() == identity);
                 if let Some(participant) = present {
                     return participant;
                 }
-                if changed.changed().await.is_err() {
-                    std::future::pending::<()>().await;
-                }
+                // Never an error: `shared` owns the sender.
+                let _ = changed.changed().await;
             }
         };
         let role = if role == Role::Operator { "operator" } else { "observer" };
@@ -729,14 +730,14 @@ impl Peer {
         if let Some(conn) = self.shared.conn() {
             // Registering starts a negotiation that spawns a task.
             let _guard = conn.runtime.enter();
-            register_handler(&conn.local_participant, method.to_string(), handler);
+            register_handler(&conn.room.local_participant(), method.to_string(), handler);
         }
     }
 
     pub fn unregister_rpc_method(&self, method: &str) {
         self.rpc_handlers.lock().remove(method);
         if let Some(conn) = self.shared.conn() {
-            conn.local_participant.unregister_rpc_method(method.to_string());
+            conn.room.local_participant().unregister_rpc_method(method.to_string());
         }
     }
 
@@ -783,14 +784,10 @@ impl Peer {
 
 impl Drop for Peer {
     fn drop(&mut self) {
-        // The event loop and the receive tasks hold the shared state, so
-        // without this a peer dropped while connected would never be freed.
-        if let Some(task) = self.event_task.lock().take() {
-            task.abort();
-        }
-        for (_, receiver) in self.shared.video_receivers.lock().drain() {
-            receiver.abort();
-        }
+        // The video receive tasks hold the shared state, so without this a peer
+        // dropped while connected would never be freed. The event loop stops
+        // with `lifecycle`.
+        self.shared.video_receivers.lock().clear();
         *self.shared.conn.lock() = None;
     }
 }

@@ -28,6 +28,7 @@ use livekit_portal::{
 
 const SCHEMA: &str = r#"
 version: 2
+role: robot
 meta: { description: "Test arm" }
 
 state:

@@ -2,6 +2,7 @@
 # where teleoperator.py fetches it.
 
 version: 2
+role: robot
 meta: { description: "SO-101 follower arm with one camera" }
 
 # Field names are the follower's lerobot feature keys.

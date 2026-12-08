@@ -182,10 +182,8 @@ impl Core {
     #[wasm_bindgen(js_name = peerJoined)]
     pub fn peer_joined(&mut self, input: JsValue) -> Result<JsValue, JsError> {
         let PeerInput { identity, attributes, now_us } = js::from_value(input)?;
-        let mut out = self.step(Input::PeerJoined { peer: &identity }, now_us);
         let presence = livekit::presence(&attributes);
-        out.extend(self.step(Input::PresenceChanged { peer: &identity, presence }, now_us));
-        outputs(out)
+        outputs(self.step(Input::PresenceChanged { peer: &identity, presence }, now_us))
     }
 
     #[wasm_bindgen(js_name = attributesChanged)]

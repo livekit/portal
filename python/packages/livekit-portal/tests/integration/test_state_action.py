@@ -22,7 +22,6 @@ from livekit.portal import PortalError
 
 from .conftest import FOREVER_MS, group, pump, schema
 
-pytestmark = pytest.mark.asyncio
 
 EVERY = {"rate": 200, "max_age_ms": FOREVER_MS}
 ROBOT = schema(

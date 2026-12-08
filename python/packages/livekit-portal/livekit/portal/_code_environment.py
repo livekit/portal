@@ -19,6 +19,7 @@ import base64
 import inspect
 import json
 import os
+import pkgutil
 import sys
 import textwrap
 from dataclasses import dataclass, field
@@ -33,6 +34,8 @@ _MAX_OUTPUTS = 1000
 _MAX_IMAGES = 32
 _MAX_TEXT_CHARS = 1_000_000
 
+_LIMITS = f"{_MAX_OUTPUTS} outputs, {_MAX_IMAGES} images and {_MAX_TEXT_CHARS:,} characters"
+
 SYSTEM_PROMPT = """\
 You control a physical robot by writing Python that runs in a live code environment
 connected to it. Code you run moves real hardware.
@@ -45,7 +48,8 @@ Tools
   If running is true, the code is still going and outputs holds what it has produced so far.
 - get_outputs(wait_s): returns the outputs produced since your last read of a run that
   is still going.
-- interrupt(): stops the run. Variables are kept.
+- interrupt(): stops the run, and any task it started that is still going. Variables are
+  kept.
 
 The environment
 - It is one long-lived Python session. Variables, imports and functions persist between
@@ -70,8 +74,8 @@ Outputs
 - You see only what the code prints or passes to send_output, and the traceback of an
   uncaught error. The value of the last line is not returned.
 - Send what you need to decide the next step, not everything. Do not send a frame on
-  every iteration of a loop. One read returns at most 1000 outputs, 32 images and a
-  million characters; the rest is dropped and counted.
+  every iteration of a loop. One read returns at most {limits};
+  the rest is dropped and counted.
 
 How to work
 - Read the schema, then look before you act: send an observation and a camera frame.
@@ -135,8 +139,8 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
     },
     {
         "name": "interrupt",
-        "description": "Stop the current run. Variables are kept. A motion the robot started "
-        "from an RPC may continue.",
+        "description": "Stop the current run, and any task a run started that is still going. "
+        "Variables are kept. A motion the robot started from an RPC may continue.",
         "parameters": {"type": "object", "properties": {}},
     },
 ]
@@ -187,7 +191,7 @@ def _tool_spec(tool: Callable[..., Any]) -> Dict[str, str]:
         raise TypeError(f"a tool is a named function, not {tool!r}")
     module, qualname = tool.__module__, tool.__qualname__
     if module != "__main__" and "<locals>" not in qualname:
-        return {"name": name, "module": module, "qualname": qualname}
+        return {"name": name, "target": f"{module}:{qualname}"}
     try:
         source = textwrap.dedent(inspect.getsource(tool))
     except (OSError, TypeError) as e:
@@ -251,7 +255,7 @@ class CodeEnvironment:
         self._process: Optional[asyncio.subprocess.Process] = None
         self._reader: Optional[asyncio.Task] = None
         self._pending: List[Output] = []
-        self._dropped = 0
+        self._images = self._chars = self._dropped = 0
         self._reading = asyncio.Lock()
         self._running = False
         self._done = asyncio.Event()
@@ -268,7 +272,8 @@ class CodeEnvironment:
         robot. The token needs what any operator's does."""
         if self._process is not None:
             raise RuntimeError("already connected")
-        self._pending, self._dropped, self._running = [], 0, False
+        self._pending, self._images, self._chars, self._dropped = [], 0, 0, 0
+        self._running = False
         process = self._process = await asyncio.create_subprocess_exec(
             sys.executable,
             "-m",
@@ -325,9 +330,11 @@ class CodeEnvironment:
             await reader
 
     def _send(self, message: Dict[str, Any]) -> None:
-        if self._process is None or self._process.stdin is None or self._process.returncode is not None:
+        process, reader = self._process, self._reader
+        if process is None or process.returncode is not None or (reader is not None and reader.done()):
             raise RuntimeError("the code environment is not connected")
-        self._process.stdin.write((json.dumps(message) + "\n").encode())
+        assert process.stdin is not None
+        process.stdin.write((json.dumps(message) + "\n").encode())
 
     async def _read(self, stdout: asyncio.StreamReader) -> None:
         ended = "the code environment process exited"
@@ -342,8 +349,11 @@ class CodeEnvironment:
                     self._running = False
                     self._done.set()
         except ValueError as e:
-            # One output larger than a line may be: the stream cannot be read past it.
+            # One output larger than a line may be: the stream cannot be read past it,
+            # and a process nothing reads must not keep running or stay in the room.
             ended = f"the code environment stopped being read: {e}"
+            if self._process is not None:
+                self._process.kill()
         finally:
             if self._running:
                 self._pending.append(Output("error", ended))
@@ -351,19 +361,19 @@ class CodeEnvironment:
                 self._done.set()
 
     def _push(self, output: Output) -> None:
-        pending = self._pending
-        images = sum(1 for held in pending if held.type == "image")
-        chars = sum(len(str(held.value)) for held in pending if held.type != "image")
+        image = output.type == "image"
+        size = 0 if image else len(str(output.value))
         over = (
-            len(pending) >= _MAX_OUTPUTS
-            or (output.type == "image" and images >= _MAX_IMAGES)
-            or (output.type != "image" and chars + len(str(output.value)) > _MAX_TEXT_CHARS)
+            len(self._pending) >= _MAX_OUTPUTS
+            or (self._images >= _MAX_IMAGES if image else self._chars + size > _MAX_TEXT_CHARS)
         )
         # An error is what ended the run: always kept.
         if over and output.type != "error":
             self._dropped += 1
-        else:
-            pending.append(output)
+            return
+        self._pending.append(output)
+        self._images += image
+        self._chars += size
 
     async def _collect(self, wait_s: float) -> RunResult:
         # One reader at a time: outputs are handed out once, to whoever asked first.
@@ -373,11 +383,10 @@ class CodeEnvironment:
                     await asyncio.wait_for(self._done.wait(), max(wait_s, 0))
                 except asyncio.TimeoutError:
                     pass
-            outputs, self._pending = self._pending, []
+            outputs, self._pending, self._images, self._chars = self._pending, [], 0, 0
             if self._dropped:
                 note = (
-                    f"{self._dropped} more outputs were dropped: one read returns at most "
-                    f"{_MAX_OUTPUTS} outputs, {_MAX_IMAGES} images and {_MAX_TEXT_CHARS} characters. "
+                    f"{self._dropped} more outputs were dropped: one read returns at most {_LIMITS}. "
                     "Send less, and not on every iteration of a loop."
                 )
                 outputs.append(Output("text", note))
@@ -409,17 +418,17 @@ class CodeEnvironment:
         return await self._collect(wait_s)
 
     async def interrupt(self) -> RunResult:
-        """Stop the current run. Variables are kept. A motion the robot
-        started from an RPC may continue."""
-        if self._running:
-            self._send({"op": "interrupt"})
+        """Stop the current run and any task a run left going. Variables are
+        kept. A motion the robot started from an RPC may continue."""
+        self._send({"op": "interrupt"})
         return await self._collect(_INTERRUPT_WAIT_S)
 
     def get_system_prompt(self) -> str:
         """Text for any agent's system prompt: the four tools, what the
         environment holds, and how to work with a robot through it."""
         tools = "\n".join(_describe(tool) for tool in self._tools) or "None."
-        return SYSTEM_PROMPT.replace("{tools}", tools).replace("{context}", self._context or "None.")
+        prompt = SYSTEM_PROMPT.replace("{limits}", _LIMITS).replace("{tools}", tools)
+        return prompt.replace("{context}", self._context or "None.")
 
     def get_tool_schemas(self) -> List[Dict[str, Any]]:
         """The four tools as `{name, description, parameters}` definitions,
@@ -443,31 +452,21 @@ class CodeEnvironment:
     def get_tools(self) -> List[Any]:
         """The four tools as LiveKit Agents function tools. Each returns its
         result as JSON text, images base64-encoded. Needs `livekit-agents`."""
-        try:
-            from livekit.agents import function_tool
-        except ImportError as e:
-            raise ImportError(
-                "get_tools() builds LiveKit Agents tools: install `livekit-agents`, "
-                "or use get_tool_schemas() and call_tool() with another framework"
-            ) from e
+        from . import _function_tools
 
-        def tool(spec: Dict[str, Any]) -> Any:
-            async def call(raw_arguments: Dict[str, Any]) -> str:
-                return json.dumps((await self.call_tool(spec["name"], raw_arguments)).to_json())
+        async def call(name: str, arguments: Dict[str, Any]) -> str:
+            return json.dumps((await self.call_tool(name, arguments)).to_json())
 
-            return function_tool(call, raw_schema=spec)
-
-        return [tool(spec) for spec in TOOL_SCHEMAS]
+        return _function_tools(TOOL_SCHEMAS, call, "get_tool_schemas() and call_tool()")
 
 
 def _mcp_content(result: RunResult) -> List[Dict[str, Any]]:
     content: List[Dict[str, Any]] = []
     for output in result.outputs:
         if output.type == "image":
-            data = base64.b64encode(output.data or b"").decode("ascii")
             label = f"image {output.name or ''} ts={output.ts}".replace("  ", " ")
             content.append({"type": "text", "text": label})
-            content.append({"type": "image", "data": data, "mimeType": output.mime})
+            content.append({"type": "image", "data": output.to_json()["data"], "mimeType": output.mime})
         elif output.type == "json":
             content.append({"type": "text", "text": json.dumps(output.value)})
         else:
@@ -542,16 +541,6 @@ async def serve_mcp(env: CodeEnvironment, stdin: Any = None, stdout: Any = None)
     await asyncio.gather(*calls)
 
 
-def _load(spec: str) -> Callable[..., Any]:
-    import importlib
-
-    module, _, qualname = spec.partition(":")
-    target: Any = importlib.import_module(module)
-    for part in qualname.split("."):
-        target = getattr(target, part)
-    return target
-
-
 def add_parser(subparsers: Any) -> None:
     parser = subparsers.add_parser(
         "code-env",
@@ -576,7 +565,7 @@ def _run(args: Any) -> int:
         return 2
 
     async def serve() -> None:
-        env = CodeEnvironment(tools=[_load(spec) for spec in args.tool], context=args.context)
+        env = CodeEnvironment(tools=[pkgutil.resolve_name(spec) for spec in args.tool], context=args.context)
         await env.connect(args.url, args.token)
         try:
             await serve_mcp(env)

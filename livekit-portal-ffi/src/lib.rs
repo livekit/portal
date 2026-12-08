@@ -646,18 +646,10 @@ impl Inner {
         }
     }
 
-    fn role(&self) -> core::Role {
-        match self {
-            Inner::Robot(_) => core::Role::Robot,
-            Inner::Operator(_) => core::Role::Operator,
-            Inner::Observer(_) => core::Role::Observer,
-        }
-    }
-
     fn robot(&self) -> PortalResult<&core::Robot> {
         match self {
             Inner::Robot(robot) => Ok(robot),
-            _ => Err(wrong_role(self.role())),
+            _ => Err(wrong_role(self.peer().role())),
         }
     }
 
@@ -755,8 +747,6 @@ impl Portal {
                 });
                 let cb = callbacks.clone();
                 remote.on_state(move |state| cb.on_state(state.into()));
-                // Registering turns raw state on; the host asks for it.
-                remote.set_raw_state(false);
                 let (cb, live) = (callbacks.clone(), dtypes.clone());
                 remote.on_robot_changed(move |robot| {
                     let dtypes = robot.map(|r| Dtypes::of(r.get_schema())).unwrap_or_default();
@@ -777,7 +767,7 @@ impl Portal {
     }
 
     pub fn role(&self) -> Role {
-        self.inner.role().into()
+        self.inner.peer().role().into()
     }
 
     pub fn send_state(
@@ -822,7 +812,7 @@ impl Portal {
     ) -> PortalResult<()> {
         let values = typed(&values, &self.dtypes().action);
         let Inner::Operator(operator) = &self.inner else {
-            return Err(wrong_role(self.inner.role()));
+            return Err(wrong_role(self.inner.peer().role()));
         };
         Ok(operator.send_action(&values, group.as_deref(), timestamp_us, in_reply_to_ts_us)?)
     }
@@ -1041,7 +1031,7 @@ mod tests {
     #[test]
     fn only_bools_are_typed_by_the_schema() {
         let schema = core::RobotSchema::parse(
-            "version: 2\nstate:\n  - { name: on, dtype: bool }\n  - { name: n, dtype: u8 }\n",
+            "version: 2\nrole: robot\nstate:\n  - { name: on, dtype: bool }\n  - { name: n, dtype: u8 }\n",
         )
         .unwrap();
         let dtypes = Dtypes::of(&schema);

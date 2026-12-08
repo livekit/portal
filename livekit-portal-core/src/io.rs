@@ -76,9 +76,6 @@ pub struct Step<'a, F> {
 }
 
 pub enum Input<'a, F> {
-    PeerJoined {
-        peer: &'a str,
-    },
     PresenceChanged {
         peer: &'a str,
         presence: Presence,
@@ -224,6 +221,12 @@ pub struct ParticipantInfo {
     /// Exactly as the participant wrote it.
     pub yaml: Option<Arc<str>>,
     pub schema: Option<Arc<ParticipantSchema>>,
+}
+
+impl ParticipantInfo {
+    pub(crate) fn bare(identity: &str, role: Role) -> Self {
+        Self { identity: identity.to_string(), role, schema_name: None, yaml: None, schema: None }
+    }
 }
 
 #[derive(Debug)]

@@ -14,11 +14,8 @@
 
 from __future__ import annotations
 
-import pytest
 
 from .conftest import group, pump, schema
-
-pytestmark = pytest.mark.asyncio
 
 
 async def test_out_of_range_action_is_clamped_with_one_warning(pair, capfd):

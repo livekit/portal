@@ -14,7 +14,9 @@
 
 from __future__ import annotations
 
+import gc
 import time
+import weakref
 
 import numpy as np
 import pytest
@@ -40,6 +42,7 @@ DTYPES = {
 FIELDS = [{"name": f"s_{d}", "dtype": d} for d in DTYPES]
 SCHEMA = {
     "version": 2,
+    "role": "robot",
     "state": FIELDS,
     "action": [{"name": f"a_{d}", "dtype": d} for d in DTYPES],
     "telemetry": [{"name": "battery", "dtype": "f32"}, {"name": "charging", "dtype": "bool"}],
@@ -70,7 +73,7 @@ def test_every_record_is_typed():
         )
     )
     assert type(action.values["a_u32"]) is int and type(action.values["a_f32"]) is float
-    assert (action.ts, action.in_reply_to_ts_us, action.sender, action.active) == (7, 5, "op", False)
+    assert (action.timestamp_us, action.in_reply_to_ts_us, action.sender, action.active) == (7, 5, "op", False)
 
     telemetry = d.wrap_telemetry(
         ffi.Telemetry(values={"battery": 0.5, "charging": 0.0}, timestamp_us=9, sender="robot")
@@ -86,7 +89,7 @@ def test_observations_are_typed_and_flatten_to_one_state():
         ffi.Observation(view="policy", timestamp_us=5, groups={"default": sample}, frames={})
     )
     group = obs.groups["default"]
-    assert (obs.view, obs.timestamp_us, group.ts, group.source) == ("policy", 5, 4, Source.HELD)
+    assert (obs.view, obs.timestamp_us, group.timestamp_us, group.source) == ("policy", 5, 4, Source.HELD)
     assert group.values["s_bool"] is True and type(group.values["s_i8"]) is int
     assert obs.state == group.values
 
@@ -217,3 +220,20 @@ def test_recording_needs_the_robot_first():
     observer.stop_recording()
     with pytest.raises(RuntimeError, match="find_robot_participant"):
         observer.record_to(object())  # type: ignore[arg-type]
+
+
+async def test_invalid_keypoint_arguments_fail_before_sending():
+    op = Operator()
+    with pytest.raises(TypeError, match="type must be a str"):
+        await op.send_keypoint(1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="payload must be a dict"):
+        await op.send_keypoint("idle", ["not", "a", "dict"])  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("role", [Operator, Observer])
+def test_a_dropped_peer_is_freed(role):
+    peer = role()
+    alive = weakref.ref(peer)
+    del peer
+    gc.collect()
+    assert alive() is None

@@ -42,6 +42,11 @@ pub fn min_gap_us(period_us: u64) -> u64 {
     period_us.saturating_mul(4) / 5
 }
 
+/// Earlier than `last` is a new timeline, not too soon: the first clock sync steps back.
+pub fn too_soon(last: Option<u64>, gap_us: u64, ts: u64) -> bool {
+    last.is_some_and(|last| (last..last.saturating_add(gap_us)).contains(&ts))
+}
+
 /// How long a tick waits for a stream that is late.
 fn wait_budget_us(view_period_us: u64) -> u64 {
     view_period_us.saturating_mul(2).max(MIN_WAIT_BUDGET_US)
@@ -610,16 +615,9 @@ mod tests {
     use StallBehavior::{Drop, Hold, Omit};
 
     #[test]
-    fn a_view_of_one_group_emits_every_sample() {
-        let mut rig = Rig::new(vec![group("arm", 30, Drop)], vec![view("v", 30, &["arm"])]);
-        assert_eq!(seen(rig.values("arm", 1000)), [obs("v", 1000, &[("arm", 1000, Live)])]);
-        assert_eq!(seen(rig.values("arm", 1033)), [obs("v", 1033, &[("arm", 1033, Live)])]);
-    }
-
-    #[test]
     fn an_irregular_ticker_does_not_wait_for_itself() {
         let mut rig = Rig::new(vec![group("arm", 30, Drop)], vec![view("v", 30, &["arm"])]);
-        rig.values("arm", 1000);
+        assert_eq!(seen(rig.values("arm", 1000)), [obs("v", 1000, &[("arm", 1000, Live)])]);
         assert!(rig.values("arm", 1010).is_empty(), "too soon for a tick");
         assert_eq!(seen(rig.values("arm", 1040)), [obs("v", 1040, &[("arm", 1040, Live)])]);
     }
@@ -676,8 +674,13 @@ mod tests {
         rig.values("base", 1000);
         rig.values("base", 1010);
         // base broke its spacing, so a tick waits for a newer base sample.
+        // Without the break, 1010 + 80 > 1020 would settle this at once.
         assert!(rig.values("arm", 1020).is_empty());
-        for i in 1..=30 {
+        assert_eq!(
+            seen(rig.values("base", 1110)),
+            [obs("v", 1020, &[("arm", 1020, Live), ("base", 1010, Live)])]
+        );
+        for i in 2..=30 {
             rig.values("base", 1010 + i * 100);
         }
         // Thirty at the declared spacing later, "not due yet" holds again.
@@ -872,20 +875,6 @@ mod tests {
         assert_eq!(
             rig.sync.add_view(not_included),
             Err(SyncError::UnknownStream { view: "w".into(), stream: "nope".into() })
-        );
-    }
-
-    #[test]
-    fn a_stream_that_breaks_its_rate_is_always_waited_for() {
-        let streams = vec![group("arm", 30, Drop), group("base", 10, Drop)];
-        let mut rig = Rig::new(streams, vec![view("v", 30, &["arm", "base"])]);
-        rig.values("base", 1000);
-        rig.values("base", 1010);
-        // Without the break, 1010 + 80 > 1020 would settle this at once.
-        assert!(rig.values("arm", 1020).is_empty());
-        assert_eq!(
-            seen(rig.values("base", 1110)),
-            [obs("v", 1020, &[("arm", 1020, Live), ("base", 1010, Live)])]
         );
     }
 

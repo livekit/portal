@@ -130,6 +130,7 @@ class LiveKitTeleoperator(Teleoperator):
             )
             self._schema_source = {
                 "version": 2,
+                "role": "robot",
                 "state": group(state_keys),
                 "action": group(action_keys, **max_age),
                 "videos": videos,

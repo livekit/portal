@@ -42,6 +42,7 @@ from livekit.portal.recording import RrdSink  # noqa: E402
 
 YAML = """
 version: 2
+role: robot
 state:
   - group: arm
     rate: 50

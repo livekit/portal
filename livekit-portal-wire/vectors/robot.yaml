@@ -1,4 +1,5 @@
 version: 2
+role: robot
 meta: { description: "Golden vector robot" }
 
 state:

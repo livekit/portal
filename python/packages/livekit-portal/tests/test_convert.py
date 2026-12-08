@@ -51,6 +51,7 @@ def _session(fields=FIELDS, cameras=("wrist",), state=None) -> SessionInfo:
     f32 = [{"name": n, "dtype": "f32"} for n in fields]
     schema = {
         "version": 2,
+        "role": "robot",
         "state": f32 if state is None else state,
         "action": f32,
         "videos": [{"name": c, "codec": "h264"} for c in cameras],
@@ -175,6 +176,7 @@ def test_stale_samples_keep_a_row_out(tmp_path):
 
 MULTI_RATE = {
     "version": 2,
+    "role": "robot",
     "state": [
         {"group": "arm", "rate": 30, "fields": [{"name": "shoulder", "dtype": "f32"}]},
         {"group": "base", "rate": 10, "fields": [{"name": "vx", "dtype": "f32"}]},

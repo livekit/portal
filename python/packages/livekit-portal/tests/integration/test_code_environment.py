@@ -25,7 +25,6 @@ from livekit.portal._code_environment import serve_mcp
 
 from .conftest import FOREVER_MS, URL, group, schema, wait_for
 
-pytestmark = pytest.mark.asyncio
 
 MOVE_TO = {
     "name": "move_to",
@@ -41,7 +40,7 @@ ROBOT = schema(
     [group("arm", {"a": "f32"}, rate=100, max_age_ms=FOREVER_MS)],
     rpcs=[MOVE_TO, {"name": "home"}],
 )
-POLICY = {"version": 2, "rpcs": [{"name": "run_task", "meta": {"description": "Run a task."}}]}
+POLICY = {"version": 2, "role": "operator", "rpcs": [{"name": "run_task", "meta": {"description": "Run a task."}}]}
 
 
 @pytest.fixture
@@ -192,6 +191,34 @@ async def test_a_run_stops_when_the_parent_goes_away(env):
     assert await asyncio.wait_for(process.wait(), 5) == 0
 
 
+async def test_an_interrupt_stops_what_a_run_left_going(env):
+    code = (
+        "async def drive():\n    while True:\n        await asyncio.sleep(0.01)\n"
+        "driving = asyncio.ensure_future(drive())"
+    )
+    assert not (await env.run_code(code)).running
+    await env.interrupt()
+    await asyncio.sleep(0.2)
+    assert _values(await env.run_code("print(driving.cancelled())")) == [("text", "True")]
+
+
+async def test_an_output_too_large_to_read_ends_the_environment(pair, monkeypatch):
+    from livekit.portal import _code_environment
+
+    monkeypatch.setattr(_code_environment, "_LINE_LIMIT", 10_000)
+    pair.schema = ROBOT
+    await pair.start_robot()
+    environment = CodeEnvironment()
+    await environment.connect(URL, pair.token("agent"))
+    try:
+        flooded = await environment.run_code("send_output('x' * 20_000)")
+        assert flooded.outputs[-1].type == "error" and not flooded.running
+        with pytest.raises(RuntimeError, match="not connected"):
+            await environment.run_code("print('hi')", wait_s=1)
+    finally:
+        await environment.disconnect()
+
+
 async def test_a_loop_cannot_flood_the_agent(env):
     flood = await env.run_code("for i in range(1500):\n    send_output(i)\nprint('end')")
     assert len(flood.outputs) == 1001 and flood.outputs[999].value == 999
@@ -209,7 +236,7 @@ async def test_outputs_go_once_to_whoever_asked_first(env):
     assert _values(first) == [("text", "b")] and second.outputs == [] and not second.running
 
 
-async def test_the_tools_are_livekit_agents_tools(env, pair):
+async def test_the_tools_are_livekit_agents_tools(env):
     pytest.importorskip("livekit.agents")
     tools = {tool.info.name: tool for tool in env.get_tools()}
     assert list(tools) == ["get_robot_schema", "run_code", "get_outputs", "interrupt"]
@@ -217,12 +244,6 @@ async def test_the_tools_are_livekit_agents_tools(env, pair):
     assert ran == {"outputs": [{"type": "text", "value": "42"}], "running": False}
     schema = json.loads(await tools["get_robot_schema"](raw_arguments={}))
     assert "rpcs" in schema["outputs"][0]["value"]
-
-    operator = Operator()
-    await operator.connect(URL, pair.token("op"))
-    robot = await operator.find_robot_participant()
-    assert [tool.info.name for tool in robot.get_rpc_tools()] == ["move_to", "home"]
-    await operator.disconnect()
 
 
 async def test_the_tools_are_served_over_mcp(env):

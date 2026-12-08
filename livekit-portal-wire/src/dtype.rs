@@ -31,22 +31,6 @@ pub enum DType {
 }
 
 impl DType {
-    /// Matches the `TypedValue` variant, so `DtypeMismatch` names the declared
-    /// type the way it names the value sent.
-    pub fn variant_name(self) -> &'static str {
-        match self {
-            DType::F64 => "F64",
-            DType::F32 => "F32",
-            DType::I32 => "I32",
-            DType::I16 => "I16",
-            DType::I8 => "I8",
-            DType::U32 => "U32",
-            DType::U16 => "U16",
-            DType::U8 => "U8",
-            DType::Bool => "Bool",
-        }
-    }
-
     /// Spelling in the yaml.
     pub fn name(self) -> &'static str {
         match self {
@@ -71,124 +55,51 @@ impl DType {
         }
     }
 
-    /// Returns `true` when the value did not fit: an integer saturated, `Bool`
-    /// got `NaN`, or a finite value overflowed `F32`.
+    /// Returns `true` when the value did not fit: an integer saturated (`as` saturates, and
+    /// maps `NaN` to 0), `Bool` got `NaN`, or a finite value overflowed `F32`.
     pub fn encode(self, v: f64, out: &mut Vec<u8>) -> bool {
         match self {
-            DType::F64 => {
-                out.extend_from_slice(&v.to_le_bytes());
-                false
-            }
-            DType::F32 => {
-                let f = v as f32;
-                out.extend_from_slice(&f.to_le_bytes());
-                v.is_finite() && !f.is_finite()
-            }
-            DType::I32 => {
-                let (x, sat) = saturate_i32(v);
-                out.extend_from_slice(&x.to_le_bytes());
-                sat
-            }
-            DType::I16 => {
-                let (x, sat) = saturate_i16(v);
-                out.extend_from_slice(&x.to_le_bytes());
-                sat
-            }
-            DType::I8 => {
-                let (x, sat) = saturate_i8(v);
-                out.extend_from_slice(&x.to_le_bytes());
-                sat
-            }
-            DType::U32 => {
-                let (x, sat) = saturate_u32(v);
-                out.extend_from_slice(&x.to_le_bytes());
-                sat
-            }
-            DType::U16 => {
-                let (x, sat) = saturate_u16(v);
-                out.extend_from_slice(&x.to_le_bytes());
-                sat
-            }
-            DType::U8 => {
-                let (x, sat) = saturate_u8(v);
-                out.extend_from_slice(&x.to_le_bytes());
-                sat
-            }
-            DType::Bool => {
-                let saturated = v.is_nan();
-                out.push(if v != 0.0 && !v.is_nan() { 1 } else { 0 });
-                saturated
-            }
+            DType::F64 => out.extend_from_slice(&v.to_le_bytes()),
+            DType::F32 => out.extend_from_slice(&(v as f32).to_le_bytes()),
+            DType::I32 => out.extend_from_slice(&(v as i32).to_le_bytes()),
+            DType::I16 => out.extend_from_slice(&(v as i16).to_le_bytes()),
+            DType::I8 => out.extend_from_slice(&(v as i8).to_le_bytes()),
+            DType::U32 => out.extend_from_slice(&(v as u32).to_le_bytes()),
+            DType::U16 => out.extend_from_slice(&(v as u16).to_le_bytes()),
+            DType::U8 => out.push(v as u8),
+            DType::Bool => out.push(u8::from(v != 0.0 && !v.is_nan())),
+        }
+        let outside = |min: f64, max: f64| v.is_nan() || v < min || v > max;
+        match self {
+            DType::F64 => false,
+            DType::F32 => v.is_finite() && !(v as f32).is_finite(),
+            DType::I32 => outside(i32::MIN.into(), i32::MAX.into()),
+            DType::I16 => outside(i16::MIN.into(), i16::MAX.into()),
+            DType::I8 => outside(i8::MIN.into(), i8::MAX.into()),
+            DType::U32 => outside(0.0, u32::MAX.into()),
+            DType::U16 => outside(0.0, u16::MAX.into()),
+            DType::U8 => outside(0.0, u8::MAX.into()),
+            DType::Bool => v.is_nan(),
         }
     }
 
     pub fn decode(self, buf: &[u8]) -> Result<f64, WireError> {
-        let need = self.size_bytes();
-        if buf.len() < need {
-            return Err(WireError::Length { expected: need, got: buf.len() });
-        }
-        fn head<const N: usize>(buf: &[u8], expected: usize) -> Result<[u8; N], WireError> {
-            buf.first_chunk().copied().ok_or(WireError::Length { expected, got: buf.len() })
+        fn head<const N: usize>(buf: &[u8]) -> Result<[u8; N], WireError> {
+            buf.first_chunk().copied().ok_or(WireError::Length { expected: N, got: buf.len() })
         }
         Ok(match self {
-            DType::F64 => f64::from_le_bytes(head(buf, need)?),
-            DType::F32 => f32::from_le_bytes(head(buf, need)?) as f64,
-            DType::I32 => i32::from_le_bytes(head(buf, need)?) as f64,
-            DType::I16 => i16::from_le_bytes(head(buf, need)?) as f64,
-            DType::I8 => i8::from_le_bytes(head(buf, need)?) as f64,
-            DType::U32 => u32::from_le_bytes(head(buf, need)?) as f64,
-            DType::U16 => u16::from_le_bytes(head(buf, need)?) as f64,
-            DType::U8 => u8::from_le_bytes(head(buf, need)?) as f64,
-            DType::Bool => {
-                if buf[0] == 0 {
-                    0.0
-                } else {
-                    1.0
-                }
-            }
+            DType::F64 => f64::from_le_bytes(head(buf)?),
+            DType::F32 => f32::from_le_bytes(head(buf)?).into(),
+            DType::I32 => i32::from_le_bytes(head(buf)?).into(),
+            DType::I16 => i16::from_le_bytes(head(buf)?).into(),
+            DType::I8 => i8::from_le_bytes(head(buf)?).into(),
+            DType::U32 => u32::from_le_bytes(head(buf)?).into(),
+            DType::U16 => u16::from_le_bytes(head(buf)?).into(),
+            DType::U8 => u8::from_le_bytes(head(buf)?).into(),
+            DType::Bool => f64::from(head::<1>(buf)?[0] != 0),
         })
     }
 }
-
-/// `NaN` maps to 0 and counts as saturated; exactly `MIN` or `MAX` does not.
-macro_rules! saturate_signed {
-    ($name:ident, $t:ty) => {
-        fn $name(v: f64) -> ($t, bool) {
-            if v.is_nan() {
-                (0, true)
-            } else if v > <$t>::MAX as f64 {
-                (<$t>::MAX, true)
-            } else if v < <$t>::MIN as f64 {
-                (<$t>::MIN, true)
-            } else {
-                (v as $t, false)
-            }
-        }
-    };
-}
-
-macro_rules! saturate_unsigned {
-    ($name:ident, $t:ty) => {
-        fn $name(v: f64) -> ($t, bool) {
-            if v.is_nan() {
-                (0, true)
-            } else if v < 0.0 {
-                (0, true)
-            } else if v > <$t>::MAX as f64 {
-                (<$t>::MAX, true)
-            } else {
-                (v as $t, false)
-            }
-        }
-    };
-}
-
-saturate_signed!(saturate_i32, i32);
-saturate_signed!(saturate_i16, i16);
-saturate_signed!(saturate_i8, i8);
-saturate_unsigned!(saturate_u32, u32);
-saturate_unsigned!(saturate_u16, u16);
-saturate_unsigned!(saturate_u8, u8);
 
 #[cfg(test)]
 mod tests {
@@ -230,6 +141,10 @@ mod tests {
             (DType::I8, -128.0, (-128.0, false)),
             (DType::U16, 65535.0, (65535.0, false)),
             (DType::U8, 0.0, (0.0, false)),
+            (DType::U8, -0.5, (0.0, true)),
+            (DType::I8, 127.5, (127.0, true)),
+            (DType::I16, f64::NAN, (0.0, true)),
+            (DType::U32, f64::INFINITY, (4_294_967_295.0, true)),
         ] {
             assert_eq!(encode_decode(dtype, input), want, "{dtype:?} {input}");
         }

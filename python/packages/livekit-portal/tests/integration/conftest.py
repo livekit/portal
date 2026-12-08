@@ -60,7 +60,7 @@ def video(name: str, codec: str = "vp8", rate: float = 30, **options: Any) -> di
 
 
 def schema(state=(), action=(), **sections: Any) -> dict:
-    return {"version": 2, "state": list(state), "action": list(action), **sections}
+    return {"version": 2, "role": "robot", "state": list(state), "action": list(action), **sections}
 
 
 BASIC = schema([{"name": "j", "dtype": "f32"}], [{"name": "a", "dtype": "f32"}])
@@ -84,13 +84,7 @@ async def wait_for(
     interval_s: float = 0.05,
 ) -> bool:
     """Use instead of a fixed sleep, which races the transfer under load."""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout_s
-    while loop.time() < deadline:
-        if predicate():
-            return True
-        await asyncio.sleep(interval_s)
-    return bool(predicate())
+    return await pump(lambda: None, predicate, timeout_s, interval_s)
 
 
 async def pump(send, until, timeout_s: float = 15.0, interval_s: float = 0.02) -> bool:

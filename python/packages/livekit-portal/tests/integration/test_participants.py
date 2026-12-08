@@ -16,14 +16,14 @@ from __future__ import annotations
 
 import pytest
 
-from livekit.portal import Observer, Operator, ParticipantSchema, PortalError, Role
+from livekit.portal import Observer, Operator, ParticipantSchema, PortalError, Robot, Role
 
 from .conftest import URL, wait_for
 
-pytestmark = pytest.mark.asyncio
 
 POLICY = """\
 version: 2
+role: operator
 meta: { description: "A pick and place policy." }   # what an agent reads
 rpcs:
   - name: run_task
@@ -41,7 +41,7 @@ def _policy() -> Operator:
 async def test_an_operator_describes_itself_to_every_peer(pair):
     await pair.start(claim=False)
     await pair.add(_policy(), "policy")
-    recorder = await pair.add(Observer(schema={"version": 2, "meta": {"job": "record"}}), "recorder")
+    recorder = await pair.add(Observer(schema={"version": 2, "role": "observer", "meta": {"job": "record"}}), "recorder")
 
     for reader in (pair.robot, pair.operator, recorder):
         found = await reader.find_operator_participant("policy")
@@ -59,7 +59,7 @@ async def test_an_operator_describes_itself_to_every_peer(pair):
     assert plain.get_rpc_tool_schemas() == []
 
     observer = await pair.operator.find_observer_participant("recorder")
-    assert observer.get_schema() == ParticipantSchema(meta={"job": "record"}, rpcs={})
+    assert observer.get_schema() == ParticipantSchema(role="observer", meta={"job": "record"}, rpcs={})
     assert [p.identity for p in recorder.get_observer_participants()] == []
 
     assert await pair.operator.perform_rpc("run_task", "cup", destination="policy") == "ran:cup"
@@ -84,7 +84,13 @@ async def test_an_operator_must_handle_the_rpcs_it_declares(pair):
 
 
 async def test_a_robot_schema_is_not_an_operators_schema():
-    robot_yaml = "version: 2\nstate:\n  - { name: j, dtype: f32 }\n"
-    with pytest.raises(PortalError.Schema, match="only a robot's schema may have"):
+    robot_yaml = "version: 2\nrole: robot\nstate:\n  - { name: j, dtype: f32 }\n"
+    with pytest.raises(PortalError.Schema, match="a robot's schema .`role: robot`."):
         Operator(schema=robot_yaml)
     Operator(robot_schema=robot_yaml)
+    with pytest.raises(PortalError.Schema, match="`role: robot` is needed"):
+        Operator(robot_schema=POLICY)
+    with pytest.raises(PortalError.Schema, match="and this peer is an observer"):
+        Observer(schema=POLICY)
+    with pytest.raises(PortalError.Schema, match="`role` is missing"):
+        Robot("version: 2\nstate:\n  - { name: j, dtype: f32 }\n")

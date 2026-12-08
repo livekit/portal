@@ -17,12 +17,7 @@ use std::collections::HashMap;
 use bytes::Bytes;
 use livekit_portal_wire::{DType, Field};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Role {
-    Robot,
-    Operator,
-    Observer,
-}
+pub use livekit_portal_wire::Role;
 
 /// Values travel as `f64` inside the core (every integer dtype fits its 53-bit mantissa); this is
 /// the typed form handed to user code.
@@ -87,12 +82,6 @@ impl TypedValue {
                 }
             }
         }
-    }
-}
-
-impl From<TypedValue> for f64 {
-    fn from(v: TypedValue) -> Self {
-        v.as_f64()
     }
 }
 
@@ -179,6 +168,17 @@ pub enum ActionSubscription {
     Active,
     /// Includes the actions the robot ignores (`Action::active == false`).
     All,
+}
+
+impl ActionSubscription {
+    /// Whether an action from an operator that is or is not the active one is wanted.
+    pub fn includes(self, active: bool) -> bool {
+        match self {
+            ActionSubscription::None => false,
+            ActionSubscription::Active => active,
+            ActionSubscription::All => true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

@@ -135,19 +135,22 @@ class ParticipantSchema:
     """How an operator or observer describes itself. The data sections
     (`state`, `action`, `videos`, `views`) belong to the robot's schema."""
 
+    role: str
+    """`operator` or `observer`."""
     meta: Dict[str, Any]
     rpcs: Dict[str, Rpc]
 
     @classmethod
     def parse(cls, schema: SchemaSource) -> "ParticipantSchema":
         """Parse a schema. Raises `PortalError.Schema` if it is not valid,
-        or if it is a robot's."""
+        or if its `role` is `robot`."""
         return cls._from_json(_ffi.participant_schema_to_json(schema_text(schema)))
 
     @classmethod
     def _from_json(cls, text: str) -> "ParticipantSchema":
         doc = json.loads(text)
-        return cls(meta=doc["meta"], rpcs={r["name"]: Rpc(**r) for r in doc["rpcs"]})
+        rpcs = {r["name"]: Rpc(**r) for r in doc["rpcs"]}
+        return cls(role=doc["role"], meta=doc["meta"], rpcs=rpcs)
 
 
 def schema_text(schema: SchemaSource) -> str:

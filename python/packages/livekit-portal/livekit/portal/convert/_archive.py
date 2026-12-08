@@ -25,6 +25,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import numpy as np
 
+from .. import Keypoint
 from .._schema import RobotSchema, View
 
 logger = logging.getLogger(__name__)
@@ -41,17 +42,9 @@ class Schema:
     state: List[str]
     action: List[str]
     cameras: List[str]
-    view: str = "default"
-    fps: float = 30.0
+    view: str
+    fps: float
     """Rows per second: the view's rate, or its tick stream's if that is lower."""
-
-
-@dataclass(frozen=True)
-class Keypoint:
-    type: str
-    payload: Dict[str, Any]
-    timestamp_us: int
-    sender: str
 
 
 @dataclass(frozen=True)

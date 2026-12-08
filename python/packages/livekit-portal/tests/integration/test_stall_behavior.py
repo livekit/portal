@@ -14,13 +14,11 @@
 
 from __future__ import annotations
 
-import pytest
 
 from livekit.portal import Source
 
 from .conftest import H, W, frame, group, pump, schema, video
 
-pytestmark = pytest.mark.asyncio
 
 MAX_AGE_MS = 300
 

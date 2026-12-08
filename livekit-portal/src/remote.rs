@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::ops::Deref;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::Duration;
 
 use livekit_portal_core::error::{PortalError, PortalResult};
@@ -25,8 +25,8 @@ use livekit_portal_core::{
     ParticipantSchema, PortalCore, RemoteCore, RemoteInit, RobotInfo, RobotSchema, SendAction, View,
 };
 
-use crate::peer::{Peer, Shared};
-use crate::sinks::{Callback, ObservationDrop, RobotState};
+use crate::peer::Peer;
+use crate::sinks::{ObservationDrop, RobotState};
 
 // `set_active_operator` right after `connect` is common, and the robot's
 // attributes may not have arrived yet.
@@ -36,7 +36,6 @@ const ROBOT_WAIT: Duration = Duration::from_millis(1500);
 #[derive(Clone)]
 pub struct RobotParticipant {
     info: Arc<RobotInfo>,
-    shared: Weak<Shared>,
 }
 
 impl RobotParticipant {
@@ -57,25 +56,6 @@ impl RobotParticipant {
     pub fn get_raw_schema(&self) -> &str {
         &self.info.yaml
     }
-
-    /// Fires when the robot's schema changes or the robot leaves (`None`).
-    /// `self` keeps describing the old robot.
-    pub fn on_change(&self, callback: impl Fn(Option<&RobotParticipant>) + Send + Sync + 'static) {
-        if let Some(shared) = self.shared.upgrade() {
-            on_robot_changed(&shared, callback);
-        }
-    }
-}
-
-fn on_robot_changed(
-    shared: &Arc<Shared>,
-    callback: impl Fn(Option<&RobotParticipant>) + Send + Sync + 'static,
-) {
-    let weak = Arc::downgrade(shared);
-    shared.sinks.robot_changed.set(move |info| {
-        let robot = info.clone().map(|info| RobotParticipant { info, shared: weak.clone() });
-        callback(robot.as_ref());
-    });
 }
 
 /// The schemas an operator or observer is built with. Both are yaml text.
@@ -119,25 +99,23 @@ impl Remote {
         self.shared.with_core(|core, _| core.get_own_schema()).map(|(yaml, _)| yaml)
     }
 
-    fn participant(&self, info: Arc<RobotInfo>) -> RobotParticipant {
-        RobotParticipant { info, shared: Arc::downgrade(&self.shared) }
-    }
-
     /// `None` until the robot is in the room and its schema has arrived.
     pub fn get_robot_participant(&self) -> Option<RobotParticipant> {
         match &*self.shared.sinks.robot.borrow() {
-            RobotState::Ready(info) => Some(self.participant(info.clone())),
+            RobotState::Ready(info) => Some(RobotParticipant { info: info.clone() }),
             _ => None,
         }
     }
 
     /// Fires when the robot's schema arrives or changes, and when the robot
-    /// leaves (`None`). Shares its slot with `RobotParticipant::on_change`.
+    /// leaves (`None`).
     pub fn on_robot_changed(
         &self,
         callback: impl Fn(Option<&RobotParticipant>) + Send + Sync + 'static,
     ) {
-        on_robot_changed(&self.shared, callback);
+        self.shared.sinks.robot_changed.set(move |info| {
+            callback(info.clone().map(|info| RobotParticipant { info }).as_ref());
+        });
     }
 
     /// Waits for the robot, its schema, and the first sync with its clock.
@@ -163,7 +141,7 @@ impl Remote {
         self.wait_time_synced(left).await.map_err(|_| {
             PortalError::TimeSyncTimeout(u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX))
         })?;
-        Ok(self.participant(info))
+        Ok(RobotParticipant { info })
     }
 
     /// The robot's views, with this peer's own added or replacing them.
@@ -202,9 +180,7 @@ impl Remote {
         match view {
             None => sinks.observation_by_view.callback.set(callback),
             Some(view) => {
-                let slot = Arc::new(Callback::default());
-                slot.set(callback);
-                sinks.view_callbacks.lock().insert(view.to_string(), slot);
+                sinks.view_callbacks.lock().insert(view.to_string(), Arc::new(callback));
             }
         }
     }
@@ -228,10 +204,9 @@ impl Remote {
         self.shared.sinks.state_by_group.get(group)
     }
 
-    /// Turns on `set_raw_state`.
+    /// Fires for the groups a view reads, or for every group with `set_raw_state`.
     pub fn on_state(&self, callback: impl Fn(&State) + Send + Sync + 'static) {
         self.shared.sinks.state_by_group.callback.set(callback);
-        self.set_raw_state(true);
     }
 
     /// Limited to what `Options::action_subscription` selects.
@@ -257,9 +232,7 @@ impl Remote {
         track: &str,
         callback: impl Fn(&VideoFrameData) + Send + Sync + 'static,
     ) {
-        let slot = Arc::new(Callback::default());
-        slot.set(callback);
-        self.shared.sinks.video_callbacks.lock().insert(track.to_string(), slot);
+        self.shared.sinks.video_callbacks.lock().insert(track.to_string(), Arc::new(callback));
     }
 
     /// Asks the robot to execute `identity`'s actions. With `None` the robot

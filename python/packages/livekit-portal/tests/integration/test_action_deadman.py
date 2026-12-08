@@ -16,11 +16,9 @@ from __future__ import annotations
 
 import asyncio
 
-import pytest
 
 from .conftest import FOREVER_MS, group, pump, schema, wait_for
 
-pytestmark = pytest.mark.asyncio
 
 MAX_AGE_MS = 300
 ROBOT = schema(

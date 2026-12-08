@@ -21,18 +21,20 @@ from __future__ import annotations
 import ast
 import asyncio
 import base64
+import contextvars
 import dataclasses
-import importlib
 import inspect
 import io
 import json
 import linecache
 import os
+import pkgutil
 import signal
 import struct
 import sys
 import threading
 import traceback
+import weakref
 import zlib
 from collections.abc import Mapping
 from typing import Any, Callable, Dict, Iterator, List, Optional
@@ -44,6 +46,10 @@ from typing import Any, Callable, Dict, Iterator, List, Optional
 class _Interrupted(BaseException):
     """Raised inside a run to stop it. Not `KeyboardInterrupt`: asyncio
     re-raises that one out of the event loop."""
+
+
+# Set inside a run, so every task the run starts, and every task those start, carries it.
+_IN_RUN = contextvars.ContextVar("in_run", default=False)
 
 
 def _png(rgb: bytes, width: int, height: int) -> bytes:
@@ -142,16 +148,11 @@ def _rpc_function(perform: Callable[..., Any], identity: str, spec: Dict[str, An
     name, parameters = spec["name"], spec.get("parameters") or {}
     required = list(parameters.get("required", []))
 
-    async def call(*args: Any, **kwargs: Any) -> str:
-        if len(args) > 1 or (args and kwargs):
-            raise TypeError(f"{name}() takes keyword arguments, or one payload")
-        missing = [arg for arg in required if arg not in kwargs] if not args else []
+    async def call(**kwargs: Any) -> str:
+        missing = [arg for arg in required if arg not in kwargs]
         if missing:
             raise TypeError(f"{name}() missing required argument {missing[0]!r}")
-        payload = args[0] if args else (kwargs or "")
-        if not isinstance(payload, str):
-            payload = json.dumps(payload)
-        return await perform(name, payload, destination=identity)
+        return await perform(name, json.dumps(kwargs) if kwargs else "", destination=identity)
 
     call.__name__ = call.__qualname__ = name
     described = spec.get("description") or "No description."
@@ -200,15 +201,14 @@ class Rpcs:
             return f"<{e}>"
 
 
-class Participants(Mapping):
-    """The other operators or observers in the room, by identity."""
+class Operators(Mapping):
+    """The other operators in the room, by identity."""
 
-    def __init__(self, operator: Any, role: str) -> None:
+    def __init__(self, operator: Any) -> None:
         self._operator = operator
-        self._role = role
 
     def _list(self) -> List[Any]:
-        return getattr(self._operator, f"get_{self._role}_participants")()
+        return self._operator.get_operator_participants()
 
     def _find(self, identity: str) -> Any:
         return next((p for p in self._list() if p.identity == identity), None)
@@ -216,8 +216,8 @@ class Participants(Mapping):
     def __getitem__(self, identity: str) -> Rpcs:
         if self._find(identity) is None:
             present = ", ".join(p.identity for p in self._list()) or "none"
-            raise KeyError(f"no {self._role} {identity!r} in the room; present: {present}")
-        label = f"{self._role} '{identity}'"
+            raise KeyError(f"no operator {identity!r} in the room; present: {present}")
+        label = f"operator '{identity}'"
         return Rpcs(self._operator.perform_rpc, label, lambda: self._find(identity))
 
     def __iter__(self) -> Iterator[str]:
@@ -227,17 +227,14 @@ class Participants(Mapping):
         return len(self._list())
 
     def __repr__(self) -> str:
-        return f"<{self._role}s: {', '.join(self) or 'none'}>"
+        return f"<operators: {', '.join(self) or 'none'}>"
 
 
 def _load_tool(tool: Dict[str, str], namespace: Dict[str, Any]) -> None:
     if "source" in tool:
         exec(compile(tool["source"], f"<tool {tool['name']}>", "exec"), namespace)
-        return
-    target: Any = importlib.import_module(tool["module"])
-    for part in tool["qualname"].split("."):
-        target = getattr(target, part)
-    namespace[tool["name"]] = target
+    else:
+        namespace[tool["name"]] = pkgutil.resolve_name(tool["target"])
 
 
 class _Stdout(io.TextIOBase):
@@ -277,6 +274,8 @@ class Worker:
         self._stdout = _Stdout(self._output)
         sys.stdout = self._stdout  # type: ignore[assignment]
         self._run: Optional[asyncio.Task] = None
+        # What runs left going: interrupted with the run.
+        self._spawned: "weakref.WeakSet[asyncio.Task]" = weakref.WeakSet()
         self._runs = 0
         self.namespace: Dict[str, Any] = {}
         self.operator: Any = None
@@ -313,37 +312,42 @@ class Worker:
             asyncio=asyncio,
             operator=operator,
             robot=Rpcs(operator.perform_rpc, "the robot", operator.get_robot_participant),
-            operators=Participants(operator, "operator"),
+            operators=Operators(operator),
             send_output=self.send_output,
         )
         for tool in config["tools"]:
             _load_tool(tool, self.namespace)
         self.send({"event": "ready", "identity": operator.identity, "yaml": robot.get_raw_schema()})
 
+    def task_factory(self, loop: asyncio.AbstractEventLoop, coro: Any, **kwargs: Any) -> asyncio.Task:
+        task = asyncio.Task(coro, loop=loop, **kwargs)
+        context = kwargs.get("context")
+        if context.get(_IN_RUN, False) if context is not None else _IN_RUN.get():
+            self._spawned.add(task)
+        return task
+
+    def _interruptible(self) -> List[asyncio.Task]:
+        return [task for task in (self._run, *self._spawned) if task is not None and not task.done()]
+
     def on_sigint(self, _signum: int, _frame: Any) -> None:
         try:
             current = asyncio.current_task()
         except RuntimeError:
             return
-        # Only code of the run itself is interrupted, never the event loop.
-        if self._run is not None and current is self._run:
+        # Only code a run started is interrupted, never the event loop.
+        if current is not None and current in self._interruptible():
             raise _Interrupted
 
     def interrupt(self, loop: asyncio.AbstractEventLoop) -> None:
-        """From another thread. Cancelling stops a run that is awaiting; the
+        """From another thread. Cancelling stops a task that is awaiting; the
         signal stops one that is busy or blocked outside the event loop."""
 
         def cancel() -> None:
-            if self._run is not None:
-                self._run.cancel()
+            for task in self._interruptible():
+                task.cancel()
 
         loop.call_soon_threadsafe(cancel)
-        if hasattr(signal, "pthread_kill"):
-            signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
-        else:
-            import _thread
-
-            _thread.interrupt_main()
+        signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
 
     async def run(self, code: str) -> None:
         self._run = asyncio.ensure_future(self._execute(code))
@@ -357,6 +361,7 @@ class Worker:
             self.send({"event": "done"})
 
     async def _execute(self, code: str) -> None:
+        _IN_RUN.set(True)
         self._runs += 1
         filename = f"<run {self._runs}>"
         linecache.cache[filename] = (len(code), None, code.splitlines(True), filename)
@@ -365,16 +370,15 @@ class Worker:
             result = eval(compiled, self.namespace)
             if inspect.isawaitable(result):
                 await result
-        except (asyncio.CancelledError, _Interrupted):
-            self._stdout.end_run()
-            self._output({"type": "error", "value": "interrupted"})
         except BaseException as e:  # noqa: BLE001
+            text = "interrupted"
+            if not isinstance(e, (asyncio.CancelledError, _Interrupted)):
+                trace = e.__traceback__
+                # Drop this file's own frames from the top.
+                while trace is not None and trace.tb_frame.f_code.co_filename == __file__:
+                    trace = trace.tb_next
+                text = "".join(traceback.format_exception(type(e), e, trace)).rstrip()
             self._stdout.end_run()
-            trace = e.__traceback__
-            # Drop this file's own frames from the top.
-            while trace is not None and trace.tb_frame.f_code.co_filename == __file__:
-                trace = trace.tb_next
-            text = "".join(traceback.format_exception(type(e), e, trace)).rstrip()
             self._output({"type": "error", "value": text})
         finally:
             self._stdout.end_run()
@@ -382,6 +386,7 @@ class Worker:
 
 async def _main(worker: Worker) -> None:
     loop = asyncio.get_running_loop()
+    loop.set_task_factory(worker.task_factory)
     try:
         await worker.start(json.loads(worker.inbox.readline()))
     except BaseException as e:  # noqa: BLE001

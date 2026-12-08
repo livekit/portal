@@ -12,24 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use livekit_portal_wire::{
     GroupKind, RobotSchema, decode_action, parse_track_name, schema_name, track_name,
 };
 
-use crate::base::{Base, SendKeypoint, SendTelemetry};
+use crate::base::Base;
 use crate::error::{PortalError, PortalResult};
 use crate::groups::{GroupSender, Pack};
 use crate::io::{
     Connect, Event, Input, OpId, Output, RPC_CALLER_ROSTER_WAIT_US, RPC_NOT_AUTHORIZED,
-    RPC_PRESENCE_FAILED, RPC_UNSUPPORTED_METHOD, RpcId, RpcRequest, SET_ACTIVE_OPERATOR_RPC, Step,
+    RPC_NOT_CONNECTED, RPC_PRESENCE_FAILED, RpcId, RpcRequest, SET_ACTIVE_OPERATOR_RPC, Step,
 };
 use crate::metrics::DataStream;
 use crate::rpc::RpcError;
 use crate::session::{PeerId, Presence, RosterEvent};
-use crate::sync::min_gap_us;
+use crate::sync::{min_gap_us, too_soon};
 use crate::types::{Action, Options, Role, Values, to_values};
 
 pub struct RobotInit {
@@ -74,7 +74,7 @@ struct WaitingRpc {
 }
 
 pub struct RobotCore<F> {
-    base: Base<F>,
+    pub(crate) base: Base<F>,
     yaml: Arc<str>,
     schema: Arc<RobotSchema>,
     schema_name: String,
@@ -84,7 +84,7 @@ pub struct RobotCore<F> {
     /// Per group, from the active operator.
     latest_actions: HashMap<String, LatestAction>,
     /// Warned once about tagging another schema.
-    schema_warned: Vec<PeerId>,
+    schema_warned: HashSet<PeerId>,
     /// Oldest first. Only the first is in flight, so the room and this robot see them land in
     /// the same order.
     setting_active: VecDeque<SetActive>,
@@ -113,18 +113,10 @@ impl<F> RobotCore<F> {
             schema: Arc::new(schema),
             video_sent_us: HashMap::new(),
             latest_actions: HashMap::new(),
-            schema_warned: Vec::new(),
+            schema_warned: HashSet::new(),
             setting_active: VecDeque::new(),
             waiting_rpcs: Vec::new(),
         })
-    }
-
-    pub(crate) fn base(&self) -> &Base<F> {
-        &self.base
-    }
-
-    pub(crate) fn base_mut(&mut self) -> &mut Base<F> {
-        &mut self.base
     }
 
     pub fn schema(&self) -> &Arc<RobotSchema> {
@@ -163,10 +155,12 @@ impl<F> RobotCore<F> {
     pub fn disconnect(&mut self) -> Vec<Output<F>> {
         self.base.disconnect();
         self.latest_actions.clear();
-        self.setting_active.clear();
+        let not_connected = || Err(RpcError::new(RPC_NOT_CONNECTED, "robot not connected", None));
+        for SetActive { id, caller, .. } in std::mem::take(&mut self.setting_active) {
+            self.answer(id, caller, not_connected());
+        }
         for waiting in std::mem::take(&mut self.waiting_rpcs) {
-            let error = RpcError::new(crate::io::RPC_NOT_CONNECTED, "robot not connected", None);
-            self.base.out.push(Output::RpcReply { id: waiting.id, result: Err(error) });
+            self.base.out.push(Output::RpcReply { id: waiting.id, result: not_connected() });
         }
         self.finish()
     }
@@ -175,7 +169,6 @@ impl<F> RobotCore<F> {
         let Step { input, now_us } = step;
         self.base.now_us = now_us;
         match input {
-            Input::PeerJoined { peer } => self.base.peer_joined(peer),
             Input::PresenceChanged { peer, presence } => {
                 self.base.presence_changed(peer, &presence)
             }
@@ -232,8 +225,7 @@ impl<F> RobotCore<F> {
         let video = self.schema.video(track).ok_or_else(unknown)?;
         let timestamp_us = self.base.stamp(timestamp_us, now_us);
         let last = self.video_sent_us.get(track).copied();
-        let gap = min_gap_us(video.period_us());
-        if last.is_some_and(|last| (last..last + gap).contains(&timestamp_us)) {
+        if too_soon(last, min_gap_us(video.period_us()), timestamp_us) {
             return Ok(None);
         }
         self.video_sent_us.insert(track.to_string(), timestamp_us);
@@ -266,16 +258,6 @@ impl<F> RobotCore<F> {
         }
         let id = self.change_active_operator(identity, None);
         Ok((id, self.finish()))
-    }
-
-    pub fn send_telemetry(&mut self, input: SendTelemetry<'_>) -> PortalResult<Vec<Output<F>>> {
-        self.base.send_telemetry(input)?;
-        Ok(std::mem::take(&mut self.base.out))
-    }
-
-    pub fn send_keypoint(&mut self, input: SendKeypoint<'_>) -> PortalResult<Vec<Output<F>>> {
-        self.base.send_keypoint(input)?;
-        Ok(std::mem::take(&mut self.base.out))
     }
 
     fn announce_schema(&mut self) {
@@ -326,10 +308,9 @@ impl<F> RobotCore<F> {
         if !is_action || schema == Some(self.schema_name.as_str()) {
             return;
         }
-        if self.schema_warned.iter().any(|p| p == peer) {
+        if !self.schema_warned.insert(peer.to_string()) {
             return;
         }
-        self.schema_warned.push(peer.to_string());
         log::warn!(
             "[schema-mismatch] ignoring actions from '{peer}': its track '{track}' is tagged \
              with schema {schema:?}, this robot's is '{}'",
@@ -380,9 +361,8 @@ impl<F> RobotCore<F> {
     fn on_rpc_request(&mut self, request: RpcRequest<'_>) {
         let RpcRequest { id, method, from, payload } = request;
         if method != SET_ACTIVE_OPERATOR_RPC {
-            let error =
-                RpcError::new(RPC_UNSUPPORTED_METHOD, "Method not supported at destination", None);
-            self.base.out.push(Output::RpcReply { id, result: Err(error) });
+            let result = Err(RpcError::unsupported_method());
+            self.base.out.push(Output::RpcReply { id, result });
             return;
         }
         self.waiting_rpcs.push(WaitingRpc {
@@ -413,10 +393,9 @@ impl<F> RobotCore<F> {
     }
 
     fn on_presence_set(&mut self, id: OpId, result: Result<(), String>) {
-        if self.setting_active.front().map(|write| write.id) != Some(id) {
-            return;
-        }
-        let Some(SetActive { identity, caller, .. }) = self.setting_active.pop_front() else {
+        let Some(SetActive { identity, caller, .. }) =
+            self.setting_active.pop_front_if(|write| write.id == id)
+        else {
             return;
         };
         let reply = match result {
@@ -433,11 +412,15 @@ impl<F> RobotCore<F> {
                 Err(RpcError::new(RPC_PRESENCE_FAILED, message, None))
             }
         };
-        match caller {
-            Some(caller) => self.base.out.push(Output::RpcReply { id: caller, result: reply }),
-            // The robot's own call.
-            None => self.base.emit(Event::RpcResult { id, result: reply }),
-        }
+        self.answer(id, caller, reply);
         self.write_active_operator();
+    }
+
+    /// `caller` is `None` for the robot's own call.
+    fn answer(&mut self, id: OpId, caller: Option<RpcId>, result: Result<String, RpcError>) {
+        match caller {
+            Some(caller) => self.base.out.push(Output::RpcReply { id: caller, result }),
+            None => self.base.emit(Event::RpcResult { id, result }),
+        }
     }
 }

@@ -16,13 +16,11 @@ from __future__ import annotations
 
 import asyncio
 
-import pytest
 
 from livekit.portal import Operator
 
 from .conftest import group, identities, pump, schema, wait_for, FOREVER_MS
 
-pytestmark = pytest.mark.asyncio
 
 ROBOT = schema(
     [group("arm", {"j": "f32"}, rate=100)],

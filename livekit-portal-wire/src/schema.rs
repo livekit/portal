@@ -93,10 +93,12 @@ impl StallBehavior {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Field {
     pub name: String,
     pub dtype: DType,
+    #[serde(default)]
     pub meta: Meta,
 }
 
@@ -151,7 +153,8 @@ impl Video {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct View {
     pub name: String,
     pub rate: f64,
@@ -161,12 +164,59 @@ pub struct View {
     pub tick: Option<String>,
 }
 
+impl View {
+    pub fn period_us(&self) -> u64 {
+        period_us(self.rate)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rpc {
     pub name: String,
     /// JSON Schema of the payload.
     pub params: Option<serde_json::Value>,
     pub meta: Meta,
+}
+
+/// Whose schema it is. Every schema names it, so one passed in the wrong place fails at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Robot,
+    Operator,
+    Observer,
+}
+
+impl Role {
+    pub fn name(self) -> &'static str {
+        match self {
+            Role::Robot => "robot",
+            Role::Operator => "operator",
+            Role::Observer => "observer",
+        }
+    }
+}
+
+fn check_role(found: Option<Role>, wanted: &[Role]) -> Result<Role, SchemaError> {
+    let names = wanted.iter().map(|r| format!("`role: {}`", r.name())).collect::<Vec<_>>();
+    let Some(found) = found else {
+        return invalid(format!("`role` is missing: add {}", names.join(" or ")));
+    };
+    if wanted.contains(&found) {
+        return Ok(found);
+    }
+    let hint = if found == Role::Robot {
+        ". To check the robot this peer expects, pass the file as the robot schema instead"
+    } else {
+        ""
+    };
+    invalid(format!(
+        "it is {} {}'s schema (`role: {}`), and {} is needed here{hint}",
+        if found == Role::Robot { "a" } else { "an" },
+        found.name(),
+        found.name(),
+        names.join(" or "),
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -184,6 +234,7 @@ pub struct RobotSchema {
 impl RobotSchema {
     pub fn parse(yaml: &str) -> Result<Self, SchemaError> {
         let raw = parse_raw(yaml)?;
+        check_role(raw.role, &[Role::Robot])?;
         Self::try_from(raw)
     }
 
@@ -272,6 +323,7 @@ impl RobotSchema {
         let view = |v: &View| json!({ "name": v.name, "rate": v.rate, "include": v.include, "tick": v.tick });
         json!({
             "version": SCHEMA_VERSION,
+            "role": Role::Robot.name(),
             "meta": self.meta,
             "state": self.state.iter().map(group).collect::<Vec<_>>(),
             "action": self.action.iter().map(group).collect::<Vec<_>>(),
@@ -289,8 +341,10 @@ impl RobotSchema {
 
 /// How an operator or observer describes itself. The data sections belong to the robot: only it
 /// defines what is on the wire.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ParticipantSchema {
+    /// `Operator` or `Observer`.
+    pub role: Role,
     pub meta: Meta,
     pub rpcs: Vec<Rpc>,
 }
@@ -298,6 +352,7 @@ pub struct ParticipantSchema {
 impl ParticipantSchema {
     pub fn parse(yaml: &str) -> Result<Self, SchemaError> {
         let raw = parse_raw(yaml)?;
+        let role = check_role(raw.role, &[Role::Operator, Role::Observer])?;
         let robot_only = [
             ("state", raw.state.is_empty()),
             ("action", raw.action.is_empty()),
@@ -314,12 +369,13 @@ impl ParticipantSchema {
         }
         let rpcs: Vec<Rpc> = raw.rpcs.into_iter().map(Rpc::try_from).collect::<Result<_, _>>()?;
         check_unique(rpcs.iter().map(|r| &r.name), "rpcs")?;
-        Ok(Self { meta: raw.meta, rpcs })
+        Ok(Self { role, meta: raw.meta, rpcs })
     }
 
     pub fn to_json(&self) -> serde_json::Value {
         let rpcs: Vec<_> = self.rpcs.iter().map(rpc_json).collect();
-        serde_json::json!({ "version": SCHEMA_VERSION, "meta": self.meta, "rpcs": rpcs })
+        let (version, role) = (SCHEMA_VERSION, self.role.name());
+        serde_json::json!({ "version": version, "role": role, "meta": self.meta, "rpcs": rpcs })
     }
 
     pub fn rpc_tools(&self) -> serde_json::Value {
@@ -395,6 +451,7 @@ struct RawVersion {
 struct RawConfig {
     #[expect(dead_code, reason = "the key must be accepted here; `RawVersion` reads it")]
     version: u32,
+    role: Option<Role>,
     #[serde(default)]
     meta: Meta,
     #[serde(default)]
@@ -402,12 +459,12 @@ struct RawConfig {
     #[serde(default)]
     action: Vec<RawEntry>,
     #[serde(default)]
-    telemetry: Vec<RawField>,
+    telemetry: Vec<Field>,
     #[serde(default)]
     videos: Vec<RawVideo>,
     /// Absent means one view of everything; `[]` means none.
     #[serde(default)]
-    views: Option<Vec<RawView>>,
+    views: Option<Vec<View>>,
     #[serde(default)]
     rpcs: Vec<RawRpc>,
 }
@@ -420,20 +477,11 @@ struct RawEntry {
     rate: Option<f64>,
     max_age_ms: Option<u32>,
     stall_behavior: Option<StallBehavior>,
-    fields: Option<Vec<RawField>>,
+    fields: Option<Vec<Field>>,
     #[serde(default)]
     meta: Meta,
     name: Option<String>,
     dtype: Option<DType>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawField {
-    name: String,
-    dtype: DType,
-    #[serde(default)]
-    meta: Meta,
 }
 
 #[derive(Deserialize)]
@@ -453,15 +501,6 @@ struct RawVideo {
     height: Option<u32>,
     #[serde(default)]
     meta: Meta,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawView {
-    name: String,
-    rate: f64,
-    include: Vec<String>,
-    tick: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -509,10 +548,6 @@ impl TryFrom<RawConfig> for RobotSchema {
             }
             return Ok(config);
         };
-        let views: Vec<View> = views
-            .into_iter()
-            .map(|v| View { name: v.name, rate: v.rate, include: v.include, tick: v.tick })
-            .collect();
         check_unique(views.iter().map(|v| &v.name), "views")?;
         for view in &views {
             config.validate_view(view)?;
@@ -578,7 +613,7 @@ fn groups(group_kind: GroupKind, entries: Vec<RawEntry>) -> Result<Vec<Group>, S
             })
             .collect::<Result<Vec<_>, _>>()?
     } else {
-        let mut raw_fields = Vec::with_capacity(entries.len());
+        let mut bare = Vec::with_capacity(entries.len());
         for entry in entries {
             let extra = entry.rate.is_some()
                 || entry.max_age_ms.is_some()
@@ -590,14 +625,14 @@ fn groups(group_kind: GroupKind, entries: Vec<RawEntry>) -> Result<Vec<Group>, S
                      a `group`"
                 ));
             };
-            raw_fields.push(RawField { name, dtype, meta: entry.meta });
+            bare.push(Field { name, dtype, meta: entry.meta });
         }
         vec![Group {
             name: DEFAULT_GROUP.to_string(),
             rate: DEFAULT_RATE,
             max_age_ms: None,
             stall_behavior: StallBehavior::default(),
-            fields: fields(kind, raw_fields)?,
+            fields: fields(kind, bare)?,
             meta: Meta::new(),
         }]
     };
@@ -611,14 +646,10 @@ fn groups(group_kind: GroupKind, entries: Vec<RawEntry>) -> Result<Vec<Group>, S
     Ok(groups)
 }
 
-fn fields(context: &str, raw: Vec<RawField>) -> Result<Vec<Field>, SchemaError> {
-    let fields = raw
-        .into_iter()
-        .map(|f| {
-            check_name(&f.name, &format!("{context}: field"))?;
-            Ok(Field { name: f.name, dtype: f.dtype, meta: f.meta })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+fn fields(context: &str, fields: Vec<Field>) -> Result<Vec<Field>, SchemaError> {
+    for field in &fields {
+        check_name(&field.name, &format!("{context}: field"))?;
+    }
     check_unique(fields.iter().map(|f| &f.name), context)?;
     Ok(fields)
 }
@@ -723,6 +754,7 @@ mod tests {
 
     const FULL: &str = r#"
 version: 2
+role: robot
 meta: { description: "SO-101 arm on a wheeled base" }
 
 state:
@@ -787,7 +819,7 @@ rpcs:
     #[test]
     fn no_views_means_one_view_of_everything() {
         let config = RobotSchema::parse(
-            "version: 2\n\
+            "version: 2\nrole: robot\n\
              state:\n  - { group: base, rate: 10, fields: [{ name: vx, dtype: f32 }] }\n\
              videos:\n  - { name: front, codec: vp8 }\n",
         )
@@ -801,21 +833,21 @@ rpcs:
                 tick: None,
             }]
         );
-        assert!(RobotSchema::parse("version: 2\n").unwrap().views.is_empty());
-        let none = "version: 2\nstate:\n  - { name: j1, dtype: f32 }\nviews: []\n";
+        assert!(RobotSchema::parse("version: 2\nrole: robot\n").unwrap().views.is_empty());
+        let none = "version: 2\nrole: robot\nstate:\n  - { name: j1, dtype: f32 }\nviews: []\n";
         assert!(RobotSchema::parse(none).unwrap().views.is_empty());
     }
 
     #[test]
     fn a_flat_field_list_is_one_default_group() {
         let config = RobotSchema::parse(
-            "version: 2\nstate:\n  - { name: j1, dtype: f32 }\n  - { name: grip, dtype: bool }\n",
+            "version: 2\nrole: robot\nstate:\n  - { name: j1, dtype: f32 }\n  - { name: grip, dtype: bool }\n",
         )
         .unwrap();
         let group = &config.state[0];
         assert_eq!((group.name.as_str(), group.rate, group.payload_len()), ("default", 30.0, 5));
         assert!(
-            err("version: 2\nstate:\n  - { name: j1, dtype: f32 }\n  - { group: g, fields: [{ name: a, dtype: u8 }] }\n")
+            err("version: 2\nrole: robot\nstate:\n  - { name: j1, dtype: f32 }\n  - { group: g, fields: [{ name: a, dtype: u8 }] }\n")
                 .contains("mixes groups with bare fields")
         );
     }
@@ -828,7 +860,7 @@ rpcs:
 
     #[test]
     fn invalid_configs_say_why() {
-        let group = |body: &str| format!("version: 2\nstate:\n  - {body}\n");
+        let group = |body: &str| format!("version: 2\nrole: robot\nstate:\n  - {body}\n");
         for (yaml, want) in [
             (group("{ group: 'a b', fields: [{ name: a, dtype: u8 }] }"), "group name is"),
             (group("{ group: a..b, fields: [{ name: a, dtype: u8 }] }"), "group name is"),
@@ -840,47 +872,47 @@ rpcs:
             (group("{ group: g, stall_behavior: freeze, fields: [{ name: a, dtype: u8 }] }"), "unknown variant `freeze`, expected one of drop, hold, omit"),
             (group("{ group: g, fields: [{ name: a, dtype: u8 }, { name: a, dtype: u8 }] }"), "'a' is declared twice"),
             (
-                "version: 2\nstate:\n  - { group: g, fields: [{ name: a, dtype: u8 }] }\n  - { group: h, fields: [{ name: a, dtype: u8 }] }\n".to_string(),
+                "version: 2\nrole: robot\nstate:\n  - { group: g, fields: [{ name: a, dtype: u8 }] }\n  - { group: h, fields: [{ name: a, dtype: u8 }] }\n".to_string(),
                 "state fields: 'a' is declared twice",
             ),
-            ("version: 2\nvideos:\n  - { name: cam, codec: mjpeg }\n".to_string(), "unknown variant `mjpeg`, expected one of h264, vp8"),
-            ("version: 2\nvideos:\n  - { name: cam, codec: h264, width: 640 }\n".to_string(), "`width` and `height` together"),
-            ("version: 2\nrpcs:\n  - { name: portal.x }\n".to_string(), "reserved"),
-            ("version: 2\nrpcs:\n  - { name: go, params: 3 }\n".to_string(), "JSON Schema object"),
+            ("version: 2\nrole: robot\nvideos:\n  - { name: cam, codec: mjpeg }\n".to_string(), "unknown variant `mjpeg`, expected one of h264, vp8"),
+            ("version: 2\nrole: robot\nvideos:\n  - { name: cam, codec: h264, width: 640 }\n".to_string(), "`width` and `height` together"),
+            ("version: 2\nrole: robot\nrpcs:\n  - { name: portal.x }\n".to_string(), "reserved"),
+            ("version: 2\nrole: robot\nrpcs:\n  - { name: go, params: 3 }\n".to_string(), "JSON Schema object"),
             (group("{ group: g, max_age_m: 5, fields: [{ name: a, dtype: u8 }] }"), "max_age_m"),
-            ("version: 2\nobservation_sync: true\n".to_string(), "observation_sync"),
+            ("version: 2\nrole: robot\nobservation_sync: true\n".to_string(), "observation_sync"),
             (
-                "version: 2\naction:\n  - { group: g, stall_behavior: hold, fields: [{ name: a, dtype: u8 }] }\n".to_string(),
+                "version: 2\nrole: robot\naction:\n  - { group: g, stall_behavior: hold, fields: [{ name: a, dtype: u8 }] }\n".to_string(),
                 "`stall_behavior` is for state groups and cameras",
             ),
-            (format!("version: 2\n# {}\n", "x".repeat(MAX_YAML_BYTES)), "over the 50000 byte limit"),
+            (format!("version: 2\nrole: robot\n# {}\n", "x".repeat(MAX_YAML_BYTES)), "over the 50000 byte limit"),
             (group("{ name: a, dtype: u8, rate: 5 }"), "needs a `group`"),
             (group("{ group: g }"), "has no fields"),
             (
-                "version: 2\nstate:\n  - { group: g, fields: [{ name: a, dtype: u8 }] }\n  - { group: g, fields: [{ name: b, dtype: u8 }] }\n".to_string(),
+                "version: 2\nrole: robot\nstate:\n  - { group: g, fields: [{ name: a, dtype: u8 }] }\n  - { group: g, fields: [{ name: b, dtype: u8 }] }\n".to_string(),
                 "'g' is declared twice",
             ),
             (group("{ group: a/b, fields: [{ name: a, dtype: u8 }] }"), "a group name is letters"),
             (group("{ group: g, max_age_ms: 0, fields: [{ name: a, dtype: u8 }] }"), "`max_age_ms` must be above 0"),
             (
-                "version: 2\nvideos:\n  - { name: cam, codec: vp8, max_bitrate_kbps: 0 }\n".to_string(),
+                "version: 2\nrole: robot\nvideos:\n  - { name: cam, codec: vp8, max_bitrate_kbps: 0 }\n".to_string(),
                 "`max_bitrate_kbps` must be above 0",
             ),
             (
-                "version: 2\nvideos:\n  - { name: cam, codec: vp8 }\n  - { name: cam, codec: vp8 }\n".to_string(),
+                "version: 2\nrole: robot\nvideos:\n  - { name: cam, codec: vp8 }\n  - { name: cam, codec: vp8 }\n".to_string(),
                 "videos: 'cam' is declared twice",
             ),
             (
-                "version: 2\nstate:\n  - { name: a, dtype: u8 }\nviews:\n  - { name: v, include: [default] }\n".to_string(),
+                "version: 2\nrole: robot\nstate:\n  - { name: a, dtype: u8 }\nviews:\n  - { name: v, include: [default] }\n".to_string(),
                 "rate",
             ),
             (
-                "version: 2\nstate:\n  - { name: a, dtype: u8 }\nviews:\n  - { name: v, rate: 5, include: [default] }\n  - { name: v, rate: 5, include: [default] }\n".to_string(),
+                "version: 2\nrole: robot\nstate:\n  - { name: a, dtype: u8 }\nviews:\n  - { name: v, rate: 5, include: [default] }\n  - { name: v, rate: 5, include: [default] }\n".to_string(),
                 "views: 'v' is declared twice",
             ),
-            ("version: 2\nrpcs:\n  - { name: home }\n  - { name: home }\n".to_string(), "rpcs: 'home' is declared twice"),
+            ("version: 2\nrole: robot\nrpcs:\n  - { name: home }\n  - { name: home }\n".to_string(), "rpcs: 'home' is declared twice"),
             (
-                "version: 2\ntelemetry:\n  - { name: a, dtype: u8 }\n  - { name: a, dtype: u8 }\n".to_string(),
+                "version: 2\nrole: robot\ntelemetry:\n  - { name: a, dtype: u8 }\n  - { name: a, dtype: u8 }\n".to_string(),
                 "'a' is declared twice",
             ),
         ] {
@@ -890,23 +922,49 @@ rpcs:
     }
 
     #[test]
+    fn a_robot_schema_says_it_is_one() {
+        let err = |yaml: &str| RobotSchema::parse(yaml).unwrap_err().to_string();
+        assert!(err("version: 2\n").contains("`role` is missing: add `role: robot`"));
+        let got = err("version: 2\nrole: operator\n");
+        assert!(
+            got.contains("an operator's schema (`role: operator`), and `role: robot` is needed"),
+            "{got}"
+        );
+    }
+
+    #[test]
     fn a_participant_schema_is_meta_and_rpcs() {
-        let yaml = "version: 2\nmeta: { description: policy }\nrpcs:\n  - { name: run_task, meta: { description: Run. } }\n";
+        let yaml = "version: 2\nrole: operator\nmeta: { description: policy }\nrpcs:\n  - { name: run_task, meta: { description: Run. } }\n";
         let schema = ParticipantSchema::parse(yaml).unwrap();
-        assert_eq!(schema.meta["description"], "policy");
+        assert_eq!((schema.role, &schema.meta["description"]), (Role::Operator, &"policy".into()));
         assert_eq!(schema.rpc_tools()[0]["name"], "run_task");
         assert_eq!(schema.to_json()["rpcs"][0]["meta"]["description"], "Run.");
-        assert_eq!(ParticipantSchema::parse("version: 2\n").unwrap(), ParticipantSchema::default());
+        assert_eq!(
+            ParticipantSchema::parse("version: 2\nrole: observer\n").unwrap().role,
+            Role::Observer
+        );
 
         for (yaml, want) in [
             (
-                "version: 2\nstate:\n  - { name: a, dtype: u8 }\n",
+                "version: 2\nrole: operator\nstate:\n  - { name: a, dtype: u8 }\n",
                 "`state` section, which only a robot's",
             ),
-            ("version: 2\nvideos:\n  - { name: cam, codec: vp8 }\n", "`videos` section"),
-            ("version: 2\nviews: []\n", "`views` section"),
-            ("version: 2\nrpcs:\n  - { name: go }\n  - { name: go }\n", "'go' is declared twice"),
-            ("version: 2\nrpcs:\n  - { name: portal.x }\n", "reserved"),
+            (
+                "version: 2\nrole: operator\nvideos:\n  - { name: cam, codec: vp8 }\n",
+                "`videos` section",
+            ),
+            ("version: 2\nrole: operator\nviews: []\n", "`views` section"),
+            (
+                "version: 2\nrole: operator\nrpcs:\n  - { name: go }\n  - { name: go }\n",
+                "'go' is declared twice",
+            ),
+            ("version: 2\nrole: operator\nrpcs:\n  - { name: portal.x }\n", "reserved"),
+            ("version: 2\n", "`role` is missing: add `role: operator` or `role: observer`"),
+            (
+                "version: 2\nrole: robot\n",
+                "a robot's schema (`role: robot`), and `role: operator` or `role: observer` is needed here. To check the robot",
+            ),
+            ("version: 2\nrole: pilot\n", "unknown variant `pilot`"),
             ("version: 3\n", "unsupported schema version"),
         ] {
             let got = ParticipantSchema::parse(yaml).unwrap_err().to_string();
@@ -918,7 +976,7 @@ rpcs:
     fn views_must_point_at_something() {
         let yaml = |view: &str| {
             format!(
-                "version: 2\n\
+                "version: 2\nrole: robot\n\
                  state:\n  - {{ group: base, fields: [{{ name: vx, dtype: f32 }}] }}\n\
                  videos:\n  - {{ name: front, codec: h264 }}\n\
                  views:\n  - {view}\n"
@@ -937,7 +995,7 @@ rpcs:
             err(&yaml("{ name: v, rate: 5, include: [base], tick: front }"))
                 .contains("not in `include`")
         );
-        let clash = "version: 2\n\
+        let clash = "version: 2\nrole: robot\n\
              state:\n  - { group: front, fields: [{ name: vx, dtype: f32 }] }\n\
              videos:\n  - { name: front, codec: h264 }\n";
         assert!(err(clash).contains("names both a camera and a state group"));
@@ -946,7 +1004,7 @@ rpcs:
     #[test]
     fn json_form_fills_in_defaults() {
         let schema = RobotSchema::parse(
-            "version: 2\nstate:\n  - { name: j1, dtype: f32, meta: { unit: rad } }\n\
+            "version: 2\nrole: robot\nstate:\n  - { name: j1, dtype: f32, meta: { unit: rad } }\n\
              rpcs:\n  - { name: home, meta: { description: Go home } }\n  \
              - { name: stop }\n",
         )
@@ -968,6 +1026,7 @@ rpcs:
     #[test]
     fn wire_differences_are_names_and_dtypes_only() {
         const BASE: &str = "version: 2
+role: robot
 state:
   - group: arm
     rate: 50

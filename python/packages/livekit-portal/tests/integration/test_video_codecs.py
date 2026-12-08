@@ -21,8 +21,6 @@ from livekit.portal import PortalError, Source, frame_bytes_to_numpy_rgb
 
 from .conftest import H, W, frame, pump, schema, video
 
-pytestmark = pytest.mark.asyncio
-
 
 async def _frames_flow(pair, **options) -> None:
     pair.schema = schema([], videos=[video("cam", **options)], views=[])

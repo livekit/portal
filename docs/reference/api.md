@@ -40,7 +40,6 @@ Enum arguments take the name in any case or the enum member
 ```text
 await peer.connect(url, token)
 await peer.disconnect()
-peer.close()
 peer.identity        # Optional[str], set after connect
 peer.role                    # Role.ROBOT | Role.OPERATOR | Role.OBSERVER
 ```
@@ -49,7 +48,7 @@ peer.role                    # Role.ROBOT | Role.OPERATOR | Role.OBSERVER
   `lk.portal.role` and `lk.portal.version` attributes on connect.
 - `connect` stores the peer's schema in the room, if it has one. That needs
   participant data blobs enabled on the server.
-- `Observer.disconnect()` and `Observer.close()` also stop a recording.
+- `Observer.disconnect()` also stops a recording.
 
 | Error | When |
 |---|---|
@@ -97,7 +96,6 @@ fetched and the clock has synced once.
 | `schema_name` | `portal/<hash of the yaml>`. |
 | `get_schema()`, `get_raw_schema()` | The parsed schema, and the yaml text unchanged. |
 | `get_rpc_tools()`, `get_rpc_tool_schemas()` | See [RPC](#rpc). |
-| `on_change(cb)` | The same slot as `on_robot_changed`. |
 
 | Error | When |
 |---|---|
@@ -483,7 +481,7 @@ livekit-portal code-env --url ... --token ...   # the same tools over MCP, on st
 | `get_robot_schema()` | The robot's yaml, as written. |
 | `run_code(code, wait_s=30)` | `{outputs, running}` once the code ends or after `wait_s`. One run at a time. |
 | `get_outputs(wait_s=30)` | What a run that is still going has pushed since the last read. Each output goes to one reader. |
-| `interrupt()` | Stops the run. Variables are kept. |
+| `interrupt()` | Stops the run, and any task a run started that is still going. Variables are kept. |
 
 | In the code | |
 |---|---|

@@ -36,6 +36,7 @@ VECTOR = REPO / "livekit-portal-wire" / "vectors" / "robot.yaml"
 
 YAML = """
 version: 2
+role: robot
 state:
   - group: arm
     rate: 50
@@ -47,6 +48,7 @@ action:
 """
 AS_DICT = {
     "version": 2,
+    "role": "robot",
     "state": [
         {
             "group": "arm",
@@ -59,7 +61,7 @@ AS_DICT = {
 
 
 def _with(**sections) -> dict:
-    return {"version": 2, "state": [{"name": "j", "dtype": "f32"}], **sections}
+    return {"version": 2, "role": "robot", "state": [{"name": "j", "dtype": "f32"}], **sections}
 
 
 def test_path_text_and_dict_give_the_same_schema(tmp_path):
@@ -146,6 +148,7 @@ def test_meta_is_kept_wherever_it_is_written():
     schema = RobotSchema.parse(
         {
             "version": 2,
+            "role": "robot",
             "meta": {"robot": "so101"},
             "state": [
                 {
@@ -192,7 +195,7 @@ def test_a_schema_needs_a_version_and_valid_yaml():
     with pytest.raises(PortalError.Schema, match="version"):
         Robot("state:\n  - { name: j, dtype: f32 }\n")
     with pytest.raises(PortalError.Schema, match="yaml parse error"):
-        Robot("version: 2\nstate: [unclosed\n")
+        Robot("version: 2\nrole: robot\nstate: [unclosed\n")
 
 
 def test_the_schema_name_is_a_hash_of_the_text():

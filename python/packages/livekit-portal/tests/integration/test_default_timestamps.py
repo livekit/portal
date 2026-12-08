@@ -14,11 +14,9 @@
 
 from __future__ import annotations
 
-import pytest
 
 from .conftest import FOREVER_MS, frame, group, pump, schema, video, wait_for
 
-pytestmark = pytest.mark.asyncio
 
 SKEW_US = 5_000_000
 ROBOT = schema(

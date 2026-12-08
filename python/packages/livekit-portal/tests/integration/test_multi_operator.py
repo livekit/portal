@@ -22,7 +22,6 @@ from livekit.portal import Operator, Robot
 
 from .conftest import group, identities, pump, schema, wait_for, FOREVER_MS, URL
 
-pytestmark = pytest.mark.asyncio
 
 ROBOT = schema(
     [group("arm", {"j": "f32"}, rate=100)],

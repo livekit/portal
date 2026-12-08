@@ -20,7 +20,6 @@ from livekit.portal import PortalError
 
 from .conftest import BASIC, pump, schema, wait_for
 
-pytestmark = pytest.mark.asyncio
 
 SAMPLE = {"power/battery_v": 24.5, "estop": True, "errors": 3}
 

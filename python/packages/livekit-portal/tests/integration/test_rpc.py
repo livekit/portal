@@ -23,7 +23,6 @@ from livekit.portal import Operator, PortalError, Robot, RpcError
 
 from .conftest import identities, schema, wait_for, URL
 
-pytestmark = pytest.mark.asyncio
 
 DECLARED = schema(
     [{"name": "j", "dtype": "f32"}],

@@ -24,10 +24,10 @@ from livekit.portal import livekit_portal_ffi as ffi
 
 from .conftest import FOREVER_MS, group, pump, schema, wait_for
 
-pytestmark = pytest.mark.asyncio
 
 YAML = """
 version: 2
+role: robot
 meta: { description: "Test arm" }
 state:
   - group: arm
@@ -145,7 +145,7 @@ async def test_a_robot_back_with_another_schema_replaces_the_old_one(pair):
     await pair.start()
     old = pair.found
     changes = []
-    old.on_change(changes.append)
+    pair.operator.on_robot_changed(changes.append)
     assert await pump(
         lambda: pair.robot.send_state({"j": 1.0}), lambda: pair.operator.get_observation()
     )

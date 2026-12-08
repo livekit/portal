@@ -24,7 +24,6 @@ from livekit.portal import Observer, PortalError, Source, View
 
 from .conftest import H, W, frame, group, pump, schema, video, wait_for
 
-pytestmark = pytest.mark.asyncio
 
 ROBOT = schema(
     [group("arm", {"j1": "f32", "j2": "f32"}, rate=50), group("base", {"vx": "f64"}, rate=10)],

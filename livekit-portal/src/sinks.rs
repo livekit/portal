@@ -23,7 +23,7 @@ use livekit_portal_core::{Event, RobotInfo};
 use parking_lot::Mutex;
 use tokio::sync::watch;
 
-type Shared<A> = Arc<dyn Fn(&A) + Send + Sync>;
+pub(crate) type Shared<A> = Arc<dyn Fn(&A) + Send + Sync>;
 
 pub(crate) struct Callback<A: ?Sized>(Mutex<Option<Shared<A>>>);
 
@@ -38,15 +38,19 @@ impl<A: ?Sized> Callback<A> {
         *self.0.lock() = Some(Arc::new(callback));
     }
 
-    // A panic in user code would kill the task delivering events.
     fn fire(&self, arg: &A, what: &str) {
         // Called outside the lock: a callback may set a callback on this slot.
         let callback = self.0.lock().clone();
-        if let Some(callback) = callback
-            && catch_unwind(AssertUnwindSafe(|| callback(arg))).is_err()
-        {
-            log::error!("[callback-panic] the {what} callback panicked; delivery continues");
+        if let Some(callback) = callback {
+            fire(&callback, arg, what);
         }
+    }
+}
+
+// A panic in user code would kill the task delivering events.
+fn fire<A: ?Sized>(callback: &Shared<A>, arg: &A, what: &str) {
+    if catch_unwind(AssertUnwindSafe(|| callback(arg))).is_err() {
+        log::error!("[callback-panic] the {what} callback panicked; delivery continues");
     }
 }
 
@@ -106,12 +110,12 @@ pub(crate) struct Sinks {
     pub state_by_group: Latest<State>,
     pub telemetry_by_sender: Latest<Telemetry>,
     pub observation_by_view: Latest<Observation>,
-    pub view_callbacks: Mutex<HashMap<String, Arc<Callback<Observation>>>>,
+    pub view_callbacks: Mutex<HashMap<String, Shared<Observation>>>,
     pub observation_dropped: Callback<ObservationDrop>,
     // Filled on the receive task, ahead of the callback, so a slow callback
     // never ages `get_video_frame`.
     pub video_latest: Mutex<HashMap<String, VideoFrameData>>,
-    pub video_callbacks: Mutex<HashMap<String, Arc<Callback<VideoFrameData>>>>,
+    pub video_callbacks: Mutex<HashMap<String, Shared<VideoFrameData>>>,
     pub keypoint: Callback<Keypoint>,
     pub time_synced: Callback<()>,
     pub operator_joined: Callback<str>,
@@ -173,6 +177,25 @@ impl Sinks {
         }
     }
 
+    /// What the robot and the participants are, as of `event`. Called under the core's
+    /// lock, so it lands in the order the core produced it; `dispatch` fires the callbacks.
+    pub fn settle(&self, event: &Event<VideoFrameData>) {
+        match event {
+            Event::RobotChanged(info) => {
+                self.clear_latest();
+                self.robot.send_replace(match info {
+                    Some(info) => RobotState::Ready(info.clone()),
+                    None => RobotState::Unknown,
+                });
+            }
+            Event::RobotRejected { reason, .. } => {
+                self.robot.send_replace(RobotState::Rejected(reason.clone()));
+            }
+            Event::ParticipantChanged { .. } => self.participants.send_modify(|n| *n += 1),
+            _ => {}
+        }
+    }
+
     /// `session` is the one the event was received in.
     pub fn dispatch(&self, event: Event<VideoFrameData>, session: u64) {
         let current = || self.session() == session;
@@ -193,7 +216,7 @@ impl Sinks {
                 let view = observation.view.clone();
                 let callback = self.view_callbacks.lock().get(&view).cloned();
                 if let Some(callback) = callback {
-                    callback.fire(&observation, "observation");
+                    fire(&callback, &observation, "observation");
                 }
                 self.observation_by_view.deliver(&view, observation, "observation", current);
             }
@@ -204,7 +227,7 @@ impl Sinks {
             Event::VideoFrame { track, frame } => {
                 let callback = self.video_callbacks.lock().get(&track).cloned();
                 if let Some(callback) = callback {
-                    callback.fire(&frame, "video frame");
+                    fire(&callback, &frame, "video frame");
                 }
             }
             Event::Keypoint(keypoint) => self.keypoint.fire(&keypoint, "keypoint"),
@@ -214,19 +237,11 @@ impl Sinks {
             Event::ActiveOperatorChanged(id) => {
                 self.active_operator_changed.fire(&id, "active-operator-changed")
             }
-            Event::RobotChanged(info) => {
-                self.clear_latest();
-                self.robot.send_replace(match &info {
-                    Some(info) => RobotState::Ready(info.clone()),
-                    None => RobotState::Unknown,
-                });
-                self.robot_changed.fire(&info, "robot-changed");
-            }
-            Event::RobotRejected { reason, .. } => {
-                self.robot.send_replace(RobotState::Rejected(reason));
-            }
-            Event::ParticipantChanged { .. } => self.participants.send_modify(|n| *n += 1),
-            Event::RpcResult { .. } => {}
+            Event::RobotChanged(info) => self.robot_changed.fire(&info, "robot-changed"),
+            // Applied by `settle`.
+            Event::RobotRejected { .. }
+            | Event::ParticipantChanged { .. }
+            | Event::RpcResult { .. } => {}
         }
     }
 
@@ -264,19 +279,6 @@ mod tests {
     }
 
     #[test]
-    fn a_panicking_callback_does_not_propagate() {
-        let sinks = Sinks::default();
-        sinks.keypoint.set(|_| panic!("boom"));
-        let keypoint = Keypoint {
-            kind: "idle".into(),
-            payload: Map::new(),
-            timestamp_us: 1,
-            sender: "op".into(),
-        };
-        sinks.dispatch(Event::Keypoint(keypoint), sinks.session());
-    }
-
-    #[test]
     fn the_latest_slot_updates_even_if_the_callback_panics() {
         let sinks = Sinks::default();
         sinks.state_by_group.callback.set(|_| panic!("boom"));
@@ -300,12 +302,9 @@ mod tests {
     fn a_new_robot_clears_what_was_latest() {
         let sinks = Sinks::default();
         sinks.dispatch(Event::State(state("arm", 1)), sinks.session());
-        sinks.dispatch(Event::RobotChanged(None), sinks.session());
+        sinks.settle(&Event::RobotChanged(None));
         assert!(sinks.state_by_group.get("arm").is_none());
-        sinks.dispatch(
-            Event::RobotRejected { identity: "robot".into(), reason: "no".into() },
-            sinks.session(),
-        );
+        sinks.settle(&Event::RobotRejected { identity: "robot".into(), reason: "no".into() });
         assert!(matches!(&*sinks.robot.borrow(), RobotState::Rejected(reason) if reason == "no"));
     }
 }

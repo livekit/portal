@@ -45,10 +45,6 @@ class LeRobotV3:
         group.add_argument("--image-writer-threads", type=int, default=4,
                            help="encoder threads (default 4; use 1 after a libdispatch abort)")
 
-    @staticmethod
-    def from_args(args: argparse.Namespace) -> "LeRobotV3":
-        return LeRobotV3(args)
-
     def __init__(self, args: argparse.Namespace) -> None:
         if args.push and args.repo_id.startswith("local/"):
             raise ValueError("--push needs a Hub --repo-id, <user>/<name>")

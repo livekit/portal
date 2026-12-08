@@ -21,8 +21,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
-import threading
 import weakref
 import traceback
 from dataclasses import dataclass
@@ -32,7 +30,15 @@ import numpy as np
 
 from . import livekit_portal_ffi as _ffi
 from ._frame import frame_bytes_to_numpy_rgb
-from ._recording import ObserverMetrics, Recorder, SessionInfo, Sink, _Converters
+from ._recording import (
+    DEFAULT_MAX_QUEUED_FRAMES,
+    DEFAULT_METRICS_INTERVAL_S,
+    ObserverMetrics,
+    Recorder,
+    SessionInfo,
+    Sink,
+    _Converters,
+)
 from ._schema import (
     Casts,
     Field,
@@ -48,8 +54,6 @@ from ._schema import (
     check,
     schema_text,
 )
-
-_log = logging.getLogger(__name__)
 
 Role = _ffi.Role
 Source = _ffi.Source
@@ -78,10 +82,6 @@ class GroupSample:
     source: "Source"
     """`LIVE`, `HELD` (older than `max_age`, kept by `stall_behavior: hold`)
     or `OMITTED` (zeros, `stall_behavior: omit`)."""
-
-    @property
-    def ts(self) -> int:
-        return self.timestamp_us
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,10 +114,6 @@ class Action:
     `action_subscription="all"`."""
     in_reply_to_ts_us: Optional[int] = None
     """Timestamp of the observation this action answers, if any."""
-
-    @property
-    def ts(self) -> int:
-        return self.timestamp_us
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,15 +219,16 @@ class _Dispatcher(_ffi.PortalCallbacks):
         }
         return Observation(o.view, o.timestamp_us, groups, o.frames)
 
+    def _deliver(self, kind: str, raw: Any, wrap: Callable[[Any], Any]) -> None:
+        self._tap(kind, raw)
+        if kind in self.callbacks:
+            self._fire(kind, wrap(raw))
+
     def on_action(self, action: _ffi.Action) -> None:
-        self._tap("action", action)
-        if "action" in self.callbacks:
-            self._fire("action", self.wrap_action(action))
+        self._deliver("action", action, self.wrap_action)
 
     def on_state(self, state: _ffi.State) -> None:
-        self._tap("state", state)
-        if "state" in self.callbacks:
-            self._fire("state", self.wrap_state(state))
+        self._deliver("state", state, self.wrap_state)
 
     def on_observation(self, observation: _ffi.Observation) -> None:
         every = self.callbacks.get("observation")
@@ -265,23 +262,15 @@ class _Dispatcher(_ffi.PortalCallbacks):
         self._fire("time_synced")
 
     def on_keypoint(self, keypoint: _ffi.Keypoint) -> None:
-        self._tap("keypoint", keypoint)
-        if "keypoint" in self.callbacks:
-            self._fire("keypoint", _wrap_keypoint(keypoint))
+        self._deliver("keypoint", keypoint, _wrap_keypoint)
 
     def on_telemetry(self, telemetry: _ffi.Telemetry) -> None:
-        self._tap("telemetry", telemetry)
-        if "telemetry" in self.callbacks:
-            self._fire("telemetry", self.wrap_telemetry(telemetry))
+        self._deliver("telemetry", telemetry, self.wrap_telemetry)
 
     def on_robot_changed(self, robot: Optional[_ffi.RobotInfo]) -> None:
         hook = self.robot_hook
         if hook is not None:
             hook(robot)
-
-
-_uniffi_bound_loop: Optional[asyncio.AbstractEventLoop] = None
-_uniffi_bound_loop_lock = threading.Lock()
 
 
 def _safely_call(cb: Callable[..., Any], *args: Any) -> None:
@@ -348,26 +337,12 @@ class _Peer:
         announces its role as participant attributes."""
         loop = asyncio.get_running_loop()
         self._dispatcher.loop = loop
-        # UniFFI's async-trait dispatch (RPC handlers) is process-global, so
-        # peers on different loops in one process collide.
-        global _uniffi_bound_loop
-        with _uniffi_bound_loop_lock:
-            if _uniffi_bound_loop is not loop:
-                if _uniffi_bound_loop is not None and _uniffi_bound_loop.is_running():
-                    _log.warning(
-                        "livekit-portal: peers bound to different asyncio loops in one process; "
-                        "every awaited call and RPC handler runs on the most recently connected "
-                        "loop, so keep all peers of a process on one loop"
-                    )
-                _uniffi_bound_loop = loop
-                _ffi.uniffi_set_default_event_loop(loop)
+        # RPC handlers run on this loop: UniFFI keeps one, process-wide.
+        _ffi.uniffi_set_default_event_loop(loop)
         await self._inner.connect(url, token)
 
     async def disconnect(self) -> None:
         await self._inner.disconnect()
-
-    def close(self) -> None:
-        """Nothing to do: the Rust side is freed with the last reference."""
 
     @property
     def role(self) -> "Role":
@@ -587,24 +562,33 @@ class Robot(_Peer):
         self._dispatcher.callbacks["action"] = callback
 
 
-def _rpc_tools(owner: "_Peer", identity: str, specs: List[Dict[str, Any]]) -> List[Any]:
+def _function_tools(
+    specs: List[Dict[str, Any]], call: Callable[[str, Dict[str, Any]], Any], instead: str
+) -> List[Any]:
+    """LiveKit Agents function tools, one per `{name, description,
+    parameters}` spec. `call(name, arguments)` runs one."""
     try:
         from livekit.agents import function_tool
     except ImportError as e:
         raise ImportError(
-            "get_rpc_tools() builds LiveKit Agents tools: install `livekit-agents`, "
-            "or use get_rpc_tool_schemas() with another framework"
+            f"this builds LiveKit Agents tools: install `livekit-agents`, or use {instead} "
+            "with another framework"
         ) from e
 
-    def tool(spec: Dict[str, Any]) -> Any:
-        async def call(raw_arguments: Dict[str, Any]) -> str:
-            return await owner.perform_rpc(
-                spec["name"], json.dumps(raw_arguments), destination=identity
-            )
+    def tool(name: str) -> Any:
+        async def run(raw_arguments: Dict[str, Any]) -> str:
+            return await call(name, raw_arguments)
 
-        return function_tool(call, raw_schema=spec)
+        return run
 
-    return [tool(spec) for spec in specs]
+    return [function_tool(tool(spec["name"]), raw_schema=spec) for spec in specs]
+
+
+def _rpc_tools(owner: "_Peer", identity: str, specs: List[Dict[str, Any]]) -> List[Any]:
+    async def call(name: str, arguments: Dict[str, Any]) -> str:
+        return await owner.perform_rpc(name, json.dumps(arguments), destination=identity)
+
+    return _function_tools(specs, call, "get_rpc_tool_schemas()")
 
 
 class Participant:
@@ -669,11 +653,6 @@ class RobotParticipant:
         """The yaml as the robot wrote it, comments included: what to hand
         a model as context."""
         return self._info.yaml
-
-    def on_change(self, callback: Callable[[Optional["RobotParticipant"]], Any]) -> None:
-        """Fire when the robot comes back with a different schema, or
-        leaves (`None`). This object keeps describing the old robot."""
-        self._owner._dispatcher.callbacks["robot_changed"] = callback
 
     def get_rpc_tool_schemas(self) -> List[Dict[str, Any]]:
         """Every RPC the schema declares, as `{name, description,
@@ -861,10 +840,7 @@ class Observer(_Remote):
     hand control between operators with `set_active_operator`."""
 
     _role = Role.OBSERVER
-
-    def __init__(self, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-        self._recorder: Optional[Recorder] = None
+    _recorder: Optional[Recorder] = None
 
     async def disconnect(self) -> None:
         """Disconnect, then finish any recording: queued records are written
@@ -874,15 +850,12 @@ class Observer(_Remote):
         finally:
             await asyncio.to_thread(self.stop_recording)
 
-    def close(self) -> None:
-        self.stop_recording()
-
     def record_to(
         self,
         sink: Sink,
         *,
-        max_queued_frames: int = 64,
-        metrics_interval_s: Optional[float] = 1.0,
+        max_queued_frames: int = DEFAULT_MAX_QUEUED_FRAMES,
+        metrics_interval_s: Optional[float] = DEFAULT_METRICS_INTERVAL_S,
     ) -> None:
         """Write everything this observer hears to `sink`, plus `get_metrics()`
         every `metrics_interval_s` seconds (`None` turns that off).

@@ -20,8 +20,6 @@ from livekit.portal import Operator, PortalError, Robot
 
 from .conftest import _make_token, identities, new_room, wait_for, BASIC, URL
 
-pytestmark = pytest.mark.asyncio
-
 
 async def test_connect_fails_without_metadata_grant():
     room = new_room()

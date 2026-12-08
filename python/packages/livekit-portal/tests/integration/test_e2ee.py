@@ -20,7 +20,6 @@ from livekit.portal import Observer, Operator, PortalError, Source
 
 from .conftest import H, W, frame, group, pump, schema, video, wait_for
 
-pytestmark = pytest.mark.asyncio
 
 KEY_A = b"a" * 32
 KEY_B = b"b" * 32

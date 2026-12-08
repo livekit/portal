@@ -24,7 +24,6 @@ from livekit.portal import livekit_portal_ffi as ffi
 
 from .conftest import identities, wait_for, RawPeer
 
-pytestmark = pytest.mark.asyncio
 
 KEYPOINT = json.dumps({"type": "idle", "payload": {}, "timestamp_us": 1}).encode()
 STEER = "portal.set_active_operator"

@@ -23,7 +23,6 @@ from livekit.portal import Operator, TimeSyncSource
 
 from .conftest import frame, group, identities, pump, schema, video, wait_for, FOREVER_MS, H, W
 
-pytestmark = pytest.mark.asyncio
 
 SKEW_US = 5_000_000
 ROBOT = schema(

@@ -45,17 +45,10 @@ impl EventLoop {
                     self.handle(event);
                 }
                 _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
-                    // The core asks again if it still needs waking.
-                    self.wake.borrow_and_update();
                     self.shared.step(Input::Wake);
-                    deadline = self.deadline();
-                    continue;
                 }
-                changed = self.wake.changed() => {
-                    if changed.is_err() {
-                        break;
-                    }
-                }
+                // Never an error: `shared` owns the sender.
+                _ = self.wake.changed() => {}
             }
             deadline = self.deadline();
         }
@@ -86,10 +79,7 @@ impl EventLoop {
                     shared: shared.clone(),
                     metrics: shared.metrics.track(&name),
                 });
-                let key = (peer, name.to_string());
-                if let Some(old) = shared.video_receivers.lock().insert(key, receiver) {
-                    old.abort();
-                }
+                shared.video_receivers.lock().insert((peer, name.to_string()), receiver);
             }
             RoomEvent::DataTrackPublished(track) => {
                 let Some(conn) = shared.conn() else {
@@ -124,10 +114,8 @@ impl EventLoop {
             // that follows reclassifies the peer.
             RoomEvent::ParticipantConnected(participant) => {
                 let identity = participant.identity();
-                let peer = identity.as_str();
-                shared.step(Input::PeerJoined { peer });
                 let presence = Presence::from_attributes(&participant.attributes());
-                shared.step(Input::PresenceChanged { peer, presence });
+                shared.step(Input::PresenceChanged { peer: identity.as_str(), presence });
             }
             // Includes this peer's own updates, which the core ignores.
             RoomEvent::ParticipantAttributesChanged { participant, .. } => {
@@ -140,13 +128,7 @@ impl EventLoop {
                 if let Some(conn) = shared.conn() {
                     conn.io.peer_left(identity.as_str());
                 }
-                shared.video_receivers.lock().retain(|(peer, _), receiver| {
-                    let gone = peer == identity.as_str();
-                    if gone {
-                        receiver.abort();
-                    }
-                    !gone
-                });
+                shared.video_receivers.lock().retain(|(peer, _), _| peer != identity.as_str());
                 shared.step(Input::PeerLeft { peer: identity.as_str() });
             }
             RoomEvent::Reconnected => {

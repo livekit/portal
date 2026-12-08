@@ -95,10 +95,10 @@ pub enum PortalError {
     WrongRole(Role),
 
     #[error(
-        "field '{field}' is declared {expected:?} but was sent as {got}; use the matching \
+        "field '{field}' is declared {expected:?} but was sent as {got:?}; use the matching \
          TypedValue variant or change the dtype"
     )]
-    DtypeMismatch { field: String, expected: DType, got: &'static str },
+    DtypeMismatch { field: String, expected: DType, got: DType },
 
     #[error("rpc '{method}' is declared in the schema but has no handler registered")]
     RpcWithoutHandler { method: String },

@@ -23,7 +23,6 @@ from livekit.portal import PROTOCOL_VERSION, Keypoint, Operator, PortalError
 
 from .conftest import identities, wait_for, RawPeer
 
-pytestmark = pytest.mark.asyncio
 
 KEYPOINT_TOPIC = "portal_keypoint"
 SKEW_US = 5_000_000

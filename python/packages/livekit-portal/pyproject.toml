@@ -41,10 +41,8 @@ lerobot = [
 livekit-portal = "livekit.portal._cli:main"
 
 [tool.pytest.ini_options]
-# `asyncio_mode = "auto"` lets async test functions run without a
-# per-test `@pytest.mark.asyncio`. We still mark the integration module
-# (pytestmark) for clarity. `testpaths` keeps `pytest` from descending
-# into example directories at repo root.
+# `asyncio_mode = "auto"` runs async tests without a mark. `testpaths`
+# keeps `pytest` out of the example directories at the repo root.
 asyncio_mode = "auto"
 testpaths = ["tests"]
 # The dev server's `devkey`/`secret` pair is short on purpose.

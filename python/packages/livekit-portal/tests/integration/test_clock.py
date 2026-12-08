@@ -17,13 +17,11 @@ from __future__ import annotations
 import asyncio
 import time
 
-import pytest
 
 from livekit.portal import PROTOCOL_VERSION, Observer, Operator, TimeSyncSource
 
 from .conftest import RawPeer, pump, wait_for
 
-pytestmark = pytest.mark.asyncio
 
 SKEW_US = 5_000_000
 CLOCK_TOPIC = "portal_clock"

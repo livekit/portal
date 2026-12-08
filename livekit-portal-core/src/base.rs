@@ -15,7 +15,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use livekit_portal_wire::{Field, ParticipantSchema, TELEMETRY_TRACK, decode_group, schema_name};
+use livekit_portal_wire::{
+    Field, ParticipantSchema, SchemaError, TELEMETRY_TRACK, decode_group, schema_name,
+};
 use serde_json::{Map, Value};
 
 use crate::clock::{ClockOptions, ClockPacket, ClockSync, EstimatorEvent, Exchange, Sample};
@@ -47,9 +49,16 @@ pub(crate) struct OwnSchema {
 }
 
 impl OwnSchema {
-    pub fn parse(yaml: String) -> PortalResult<Self> {
-        let schema = Arc::new(ParticipantSchema::parse(&yaml)?);
-        Ok(Self { name: schema_name(&yaml), yaml: yaml.into(), schema })
+    pub fn parse(yaml: String, role: Role) -> PortalResult<Self> {
+        let schema = ParticipantSchema::parse(&yaml)?;
+        if schema.role != role {
+            let (theirs, ours) = (schema.role.name(), role.name());
+            return Err(SchemaError::Invalid(format!(
+                "it is an {theirs}'s schema (`role: {theirs}`), and this peer is an {ours}"
+            ))
+            .into());
+        }
+        Ok(Self { name: schema_name(&yaml), yaml: yaml.into(), schema: Arc::new(schema) })
     }
 }
 
@@ -69,8 +78,6 @@ pub(crate) struct Base<F> {
     pub clock: ClockSync,
     pub roster: Roster,
     pub local_peer: Option<PeerId>,
-    /// Everyone else in the room, Portal peer or not.
-    pub peers: HashSet<PeerId>,
     pub own_schema: Option<OwnSchema>,
     /// Per operator or observer: its role and the schema name it announces.
     announced: HashMap<PeerId, (Role, Option<String>)>,
@@ -101,11 +108,10 @@ impl<F> Base<F> {
         Self {
             role,
             options,
-            metrics: Arc::new(MetricsRegistry::new()),
+            metrics: Arc::default(),
             clock,
             roster: Roster::default(),
             local_peer: None,
-            peers: HashSet::new(),
             own_schema: None,
             announced: HashMap::new(),
             participants: HashMap::new(),
@@ -143,7 +149,6 @@ impl<F> Base<F> {
         self.local_peer = None;
         self.roster.active_operator = None;
         self.roster.clear_for_reconnect();
-        self.peers.clear();
         self.announced.clear();
         self.participants.clear();
         self.published.clear();
@@ -179,17 +184,10 @@ impl<F> Base<F> {
         self.local_peer.as_deref() == Some(peer)
     }
 
-    pub fn peer_joined(&mut self, peer: &str) {
-        if !self.is_self(peer) {
-            self.peers.insert(peer.to_string());
-        }
-    }
-
     pub fn presence_changed(&mut self, peer: &str, presence: &Presence) {
         if self.is_self(peer) {
             return;
         }
-        self.peers.insert(peer.to_string());
         let update = PresenceUpdate { self_role: self.role, peer, presence };
         if let Some(event) = self.roster.update(update) {
             self.roster_event(event);
@@ -212,7 +210,7 @@ impl<F> Base<F> {
             Some(name) => {
                 self.out.push(Output::FetchSchema { peer: peer.to_string(), name: name.clone() })
             }
-            None => self.set_participant(peer, role, None),
+            None => self.set_participant(ParticipantInfo::bare(peer, role)),
         }
     }
 
@@ -232,40 +230,34 @@ impl<F> Base<F> {
         let parsed = result.and_then(|yaml| {
             check_schema_name(name, yaml)?;
             let schema = ParticipantSchema::parse(yaml).map_err(|e| e.to_string())?;
-            Ok((name.to_string(), Arc::<str>::from(yaml), Arc::new(schema)))
+            if schema.role != role {
+                return Err(format!("its schema says it is an {}", schema.role.name()));
+            }
+            Ok((yaml, schema))
         });
-        match parsed {
-            Ok(schema) => self.set_participant(peer, role, Some(schema)),
+        let info = match parsed {
+            Ok((yaml, schema)) => ParticipantInfo {
+                schema_name: Some(name.to_string()),
+                yaml: Some(yaml.into()),
+                schema: Some(Arc::new(schema)),
+                ..ParticipantInfo::bare(peer, role)
+            },
             Err(e) => {
                 log::error!("[schema] cannot read the schema of '{peer}', listing it without: {e}");
-                self.set_participant(peer, role, None);
+                ParticipantInfo::bare(peer, role)
             }
-        }
+        };
+        self.set_participant(info);
         true
     }
 
-    fn set_participant(
-        &mut self,
-        peer: &str,
-        role: Role,
-        schema: Option<(String, Arc<str>, Arc<ParticipantSchema>)>,
-    ) {
-        let (schema_name, yaml, schema) = match schema {
-            Some((name, yaml, schema)) => (Some(name), Some(yaml), Some(schema)),
-            None => (None, None, None),
-        };
-        let info = Arc::new(ParticipantInfo {
-            identity: peer.to_string(),
-            role,
-            schema_name,
-            yaml,
-            schema,
-        });
-        if self.participants.get(peer) == Some(&info) {
+    fn set_participant(&mut self, info: ParticipantInfo) {
+        if self.participants.get(&info.identity).is_some_and(|known| **known == info) {
             return;
         }
-        self.participants.insert(peer.to_string(), info.clone());
-        self.emit(Event::ParticipantChanged { identity: peer.to_string(), info: Some(info) });
+        let (identity, info) = (info.identity.clone(), Arc::new(info));
+        self.participants.insert(identity.clone(), info.clone());
+        self.emit(Event::ParticipantChanged { identity, info: Some(info) });
     }
 
     fn forget_participant(&mut self, peer: &str) {
@@ -291,7 +283,6 @@ impl<F> Base<F> {
     }
 
     pub fn peer_left(&mut self, peer: &str) {
-        self.peers.remove(peer);
         self.forget_participant(peer);
         self.published.remove(peer);
         self.subscribed.retain(|(p, _)| p != peer);
@@ -526,12 +517,16 @@ impl<F> Base<F> {
             Some(to) => to,
             None => {
                 // Participants without a Portal role, such as agents, do not count.
-                let mut portal_peers = self.peers.iter().filter(|p| self.roster.is_known_peer(p));
-                match (portal_peers.next(), portal_peers.next()) {
-                    (None, _) => return Err(PortalError::NoPeer),
-                    (Some(peer), None) => peer.clone(),
-                    (Some(_), Some(_)) => return Err(PortalError::AmbiguousPeer),
+                let roster = &self.roster;
+                let mut known =
+                    roster.robot.iter().chain(&roster.operators).chain(&roster.observers);
+                let Some(peer) = known.next() else {
+                    return Err(PortalError::NoPeer);
+                };
+                if known.any(|other| other != peer) {
+                    return Err(PortalError::AmbiguousPeer);
                 }
+                peer.clone()
             }
         };
         let id = self.next_op();
@@ -578,10 +573,4 @@ pub struct SendKeypoint<'a> {
     pub payload: Map<String, Value>,
     pub timestamp_us: Option<u64>,
     pub now_us: u64,
-}
-
-pub(crate) fn sorted(set: &HashSet<String>) -> Vec<String> {
-    let mut v: Vec<String> = set.iter().cloned().collect();
-    v.sort();
-    v
 }

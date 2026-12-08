@@ -30,13 +30,13 @@ use livekit::webrtc::video_source::native::NativeVideoSource;
 use livekit::webrtc::video_stream::native::NativeVideoStream;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
-use tokio::task::JoinHandle;
 
 use livekit_portal_core::error::{PortalError, PortalResult};
 use livekit_portal_core::metrics::TrackMetrics;
 use livekit_portal_core::types::{Source, VideoFrameData};
 use livekit_portal_core::{Codec, Input, Video};
 
+use crate::AbortOnDrop;
 use crate::clock::anchored_now_us;
 use crate::peer::Shared;
 
@@ -47,51 +47,24 @@ const DEFAULT_HEIGHT: u32 = 480;
 
 pub(crate) struct VideoPublisher {
     source: NativeVideoSource,
-    track: LocalVideoTrack,
     metrics: Arc<TrackMetrics>,
-    rate: f64,
-    codec: Codec,
-    max_bitrate_kbps: Option<u32>,
-    simulcast: bool,
-    screencast: bool,
-}
-
-// Unset, the SDK picks `Balanced` for a source that isn't a camera or screen
-// share, which sheds frame rate as well as resolution.
-fn degradation_preference(screencast: bool) -> DegradationPreference {
-    if screencast {
-        DegradationPreference::MaintainResolution
-    } else {
-        DegradationPreference::MaintainFramerate
-    }
 }
 
 pub(crate) struct VideoPublisherOptions<'a> {
     pub video: &'a Video,
     pub metrics: Arc<TrackMetrics>,
+    pub local_participant: &'a LocalParticipant,
 }
 
 impl VideoPublisher {
-    pub fn new(options: VideoPublisherOptions<'_>) -> Self {
-        let VideoPublisherOptions { video, metrics } = options;
+    pub async fn publish(options: VideoPublisherOptions<'_>) -> PortalResult<Self> {
+        let VideoPublisherOptions { video, metrics, local_participant } = options;
         let (width, height) = video.resolution.unwrap_or((DEFAULT_WIDTH, DEFAULT_HEIGHT));
         let resolution = VideoResolution { width, height };
         let source = NativeVideoSource::new(resolution, video.screencast);
         let rtc_source = RtcVideoSource::Native(source.clone());
         let track = LocalVideoTrack::create_video_track(&video.name, rtc_source);
-        Self {
-            source,
-            track,
-            metrics,
-            rate: video.rate,
-            codec: video.codec,
-            max_bitrate_kbps: video.max_bitrate_kbps,
-            simulcast: video.simulcast,
-            screencast: video.screencast,
-        }
-    }
 
-    pub async fn publish(&self, local_participant: &LocalParticipant) -> PortalResult<()> {
         // The receive path aligns frames by `user_timestamp` and skips
         // frames without one.
         let mut features = FrameMetadataFeatures::default();
@@ -101,29 +74,35 @@ impl VideoPublisher {
         // drops frames to stay under its own rate target. Twice the capture
         // rate keeps adaptive framerate from throttling below our cadence;
         // the bitrate is a ceiling, not a target.
-        let max_bitrate_kbps = self.max_bitrate_kbps.unwrap_or(DEFAULT_MAX_BITRATE_KBPS);
+        let max_bitrate_kbps = video.max_bitrate_kbps.unwrap_or(DEFAULT_MAX_BITRATE_KBPS);
         let options = TrackPublishOptions {
-            video_codec: match self.codec {
+            video_codec: match video.codec {
                 Codec::H264 => VideoCodec::H264,
                 Codec::Vp8 => VideoCodec::VP8,
                 Codec::Vp9 => VideoCodec::VP9,
                 Codec::Av1 => VideoCodec::AV1,
                 Codec::H265 => VideoCodec::H265,
             },
-            simulcast: self.simulcast,
+            simulcast: video.simulcast,
             frame_metadata_features: features,
             video_encoding: Some(VideoEncoding {
-                max_framerate: self.rate * 2.0,
+                max_framerate: video.rate * 2.0,
                 max_bitrate: (max_bitrate_kbps as u64) * 1_000,
             }),
-            degradation_preference: Some(degradation_preference(self.screencast)),
+            // Unset, the SDK picks `Balanced` for a source that isn't a camera or screen
+            // share, which sheds frame rate as well as resolution.
+            degradation_preference: Some(if video.screencast {
+                DegradationPreference::MaintainResolution
+            } else {
+                DegradationPreference::MaintainFramerate
+            }),
             ..Default::default()
         };
         local_participant
-            .publish_track(LocalTrack::Video(self.track.clone()), options)
+            .publish_track(LocalTrack::Video(track), options)
             .await
             .map_err(|e| PortalError::Room(e.to_string()))?;
-        Ok(())
+        Ok(Self { source, metrics })
     }
 
     pub fn send_frame(
@@ -236,8 +215,8 @@ pub(crate) struct VideoReceiverOptions {
 }
 
 pub(crate) struct VideoReceiver {
-    drain_handle: JoinHandle<()>,
-    process_handle: JoinHandle<()>,
+    _drain: AbortOnDrop,
+    _process: AbortOnDrop,
 }
 
 impl VideoReceiver {
@@ -318,12 +297,7 @@ impl VideoReceiver {
             }
         });
 
-        Self { drain_handle, process_handle }
-    }
-
-    pub fn abort(&self) {
-        self.drain_handle.abort();
-        self.process_handle.abort();
+        Self { _drain: AbortOnDrop(drain_handle), _process: AbortOnDrop(process_handle) }
     }
 }
 

@@ -10,10 +10,11 @@ groups, cameras, views, telemetry fields and RPCs.
 
 ## Example
 
-Only `version` is required.
+Only `version` and `role` are required.
 
 ```yaml
 version: 2
+role: robot
 
 meta:                               # free-form, on the schema
   description: "Two-arm mobile manipulator"
@@ -86,6 +87,7 @@ either all groups or all bare fields.
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `version` | int | **required** | Version of the schema format. Currently `2`. Any other value is rejected. |
+| `role` | string | **required** | Whose schema it is: `robot`, `operator` or `observer`. A schema passed where another role's is needed is rejected at construction, for example a robot's passed as an operator's own `schema=`. |
 | `meta` | map | `{}` | Free-form, here and on a group, field, camera or RPC. Portal carries it and never reads it, except an RPC's `meta.description`. Use it for descriptions, units, limits and frames of reference. |
 | `state` | list | `[]` | State groups, sent by the robot. |
 | `action` | list | `[]` | Action groups, sent by operators. |
@@ -193,11 +195,13 @@ Declaring an RPC does not register it: the robot must call
 
 ## An operator's or observer's schema
 
-The same format with two sections, `meta` and `rpcs`. The other sections say
-what is on the wire, and only the robot does that.
+The same format with `role: operator` or `role: observer` and two sections,
+`meta` and `rpcs`. The other sections say what is on the wire, and only the
+robot does that.
 
 ```yaml
 version: 2
+role: operator
 meta: { description: "Pi0 policy, fine-tuned on tabletop pick and place." }
 rpcs:
   - name: run_task
@@ -228,7 +232,8 @@ the entry at fault:
 
 ```
 unsupported schema version 1; this build supports version 2
-yaml parse error: unknown field `tolerance`, expected one of version, meta, state, action, telemetry, videos, views, rpcs
+yaml parse error: unknown field `tolerance`, expected one of version, role, meta, state, action, telemetry, videos, views, rpcs
+invalid schema: it is an operator's schema (`role: operator`), and `role: robot` is needed here
 yaml parse error: error: line 3 column 24: unknown variant `float64`, expected one of f64, f32, i32, i16, i8, u32, u16, u8, bool
 yaml parse error: error: line 3 column 23: unknown variant `theora`, expected one of h264, vp8, vp9, av1, h265
 invalid schema: state: mixes groups with bare fields; use one form

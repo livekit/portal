@@ -29,6 +29,7 @@ const VIDEO_LATENCY_US: u64 = 40 * MS;
 
 const YAML: &str = r#"
 version: 2
+role: robot
 state:
   - group: arm
     rate: 30
@@ -83,7 +84,6 @@ impl FramePayload for Frame {
 type Core = PortalCore<Frame>;
 
 enum Delivery {
-    PeerJoined(String),
     Presence(String, Presence),
     PeerLeft(String),
     TrackPublished { peer: String, track: String, schema: Option<String> },
@@ -143,7 +143,6 @@ impl Room {
         let out = core.connect(connect).unwrap();
         let others: Vec<String> = self.peers.keys().cloned().collect();
         for other in &others {
-            self.send(other, Delivery::PeerJoined(id.into()));
             self.send(other, Delivery::Presence(id.into(), presence.clone()));
             let tracks: Vec<(String, String)> =
                 self.peers[other].open_tracks.iter().map(|(t, s)| (t.clone(), s.clone())).collect();
@@ -331,7 +330,6 @@ impl Room {
 
     fn deliver(&mut self, to: &str, delivery: Delivery) {
         match delivery {
-            Delivery::PeerJoined(peer) => self.step(to, Input::PeerJoined { peer: &peer }),
             Delivery::Presence(peer, presence) => {
                 self.step(to, Input::PresenceChanged { peer: &peer, presence })
             }
@@ -756,8 +754,7 @@ fn a_late_joiner_and_a_restarted_robot() {
     assert!(events.iter().any(|e| matches!(e, Event::RobotChanged(None))), "{events:?}");
     assert!(matches!(room.send_action("op", &action(1.0)), Err(PortalError::NoRobot)));
 
-    let other =
-        "version: 2\nstate:\n  - { group: leg, rate: 20, fields: [{ name: knee, dtype: f32 }] }\n";
+    let other = "version: 2\nrole: robot\nstate:\n  - { group: leg, rate: 20, fields: [{ name: knee, dtype: f32 }] }\n";
     room.robot("robot", other);
     room.run_for(100 * MS);
     let events = room.events("op");
@@ -778,6 +775,7 @@ fn a_late_joiner_and_a_restarted_robot() {
 
 const POLICY_YAML: &str = r#"
 version: 2
+role: operator
 meta: { description: "A pick and place policy." }
 rpcs:
   - name: run_task
@@ -850,7 +848,28 @@ fn a_robot_schema_is_not_an_operators_schema() {
         options: Options::default(),
     };
     let error = RemoteCore::<Frame>::new(init).err().unwrap().to_string();
-    assert!(error.contains("`state` section, which only a robot's schema may have"), "{error}");
+    assert!(error.contains("a robot's schema (`role: robot`)"), "{error}");
+    assert!(error.contains("pass the file as the robot schema instead"), "{error}");
+
+    let init = RemoteInit {
+        role: Role::Observer,
+        expected_yaml: None,
+        own_yaml: Some(POLICY_YAML.into()),
+        options: Options::default(),
+    };
+    let error = RemoteCore::<Frame>::new(init).err().unwrap().to_string();
+    assert!(
+        error.contains("an operator's schema (`role: operator`), and this peer is an observer")
+    );
+
+    let init = RemoteInit {
+        role: Role::Operator,
+        expected_yaml: Some(POLICY_YAML.into()),
+        own_yaml: None,
+        options: Options::default(),
+    };
+    let error = RemoteCore::<Frame>::new(init).err().unwrap().to_string();
+    assert!(error.contains("an operator's schema (`role: operator`), and `role: robot` is needed"));
 }
 
 #[test]
@@ -886,11 +905,82 @@ fn an_unexpected_schema_is_rejected() {
 }
 
 #[test]
+fn a_rejected_robot_is_not_fetched_again_until_it_announces_another_schema() {
+    let mut room = Room::new();
+    room.robot("robot", YAML);
+    let expected = YAML.replace("{ name: vx, dtype: f32 }", "{ name: vx, dtype: f64 }");
+    let init = RemoteInit {
+        role: Role::Operator,
+        expected_yaml: Some(expected),
+        own_yaml: None,
+        options: Options::default(),
+    };
+    room.join("op", Core::Remote(RemoteCore::new(init).unwrap()));
+    room.run_for(100 * MS);
+    let rejected = |events: &[Event<Frame>]| {
+        events.iter().filter(|e| matches!(e, Event::RobotRejected { .. })).count()
+    };
+    assert_eq!(rejected(&room.events("op")), 1);
+
+    // The robot's presence changes, its schema does not.
+    room.set_active_operator("robot", "op");
+    room.run_for(100 * MS);
+    assert_eq!(room.core("op").get_active_operator().as_deref(), Some("op"));
+    assert_eq!(rejected(&room.events("op")), 0);
+}
+
+#[test]
+fn a_robot_that_leaves_before_its_schema_arrives_was_never_reported() {
+    let mut room = Room::new();
+    room.robot("robot", YAML);
+    room.remote("op", Role::Operator, Options::default());
+    // The schema fetch is still in flight.
+    room.leave("robot");
+    room.step("op", Input::PeerLeft { peer: "robot" });
+    room.run_for(100 * MS);
+    let events = room.events("op");
+    assert!(!events.iter().any(|e| matches!(e, Event::RobotChanged(_))), "{events:?}");
+}
+
+#[test]
+fn a_pointer_write_pending_at_disconnect_is_answered() {
+    let mut room = pair(Options::default());
+    let now_us = room.now_us;
+    let robot = room.core("robot").robot().unwrap();
+    let (claim, _) = robot.set_active_operator(Some("op".into()), now_us).unwrap();
+    let (clear, _) = robot.set_active_operator(None, now_us).unwrap();
+    let results: Vec<_> = robot
+        .disconnect()
+        .into_iter()
+        .filter_map(|o| match o {
+            Output::Emit(Event::RpcResult { id, result: Err(e) }) => Some((id, e.code)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results, [(claim, 2001), (clear, 2001)]);
+}
+
+#[test]
+fn timestamps_at_the_end_of_time_do_not_overflow() {
+    let mut room = pair(Options::default());
+    let now_us = room.now_us;
+    let robot = room.core("robot").robot().unwrap();
+    let values = state(1.0);
+    for _ in 0..2 {
+        let input =
+            SendState { values: &values, group: None, timestamp_us: Some(u64::MAX), now_us };
+        robot.send_state(input).unwrap();
+        let input = SendVideoFrame { track: "front", timestamp_us: Some(u64::MAX), now_us };
+        robot.send_video_frame(input).unwrap();
+    }
+}
+
+#[test]
 fn a_blob_that_does_not_hash_to_its_name_is_rejected() {
     let mut room = Room::new();
     room.robot("robot", YAML);
     let key = ("robot".to_string(), schema_name(YAML));
-    room.blobs.insert(key, "version: 2\n".to_string());
+    room.blobs.insert(key, "version: 2\nrole: robot\n".to_string());
     room.remote("op", Role::Operator, Options::default());
     room.run_for(100 * MS);
     let events = room.events("op");

@@ -41,7 +41,7 @@ use livekit_portal_core::transport::{Delivery, Presence, Stream};
 use livekit_portal_core::types::*;
 use livekit_portal_core::{
     Connect, CoreInit, Event, Input, OpId, Output, PortalCore, RpcId, RpcRequest, SendAction,
-    SendKeypoint, SendState, SendTelemetry, SendVideoFrame, SetActiveOperator, Step,
+    SendKeypoint, SendState, SendTelemetry, SendValues, SendVideoFrame, SetActiveOperator, Step,
     VideoTransport,
 };
 use parking_lot::Mutex;
@@ -426,13 +426,22 @@ impl Portal {
     /// pipeline internally widens to `f64` for carry-forward and casts
     /// back to the declared dtype at the wire boundary. `timestamp_us`
     /// defaults to `now_us()`.
-    pub fn send_state(
+    ///
+    /// A `&HashMap<String, f64>` is accepted too, for bindings whose host
+    /// language has one number type. Each number is cast to the declared
+    /// dtype, and one that does not fit is clamped and logged once per
+    /// field.
+    pub fn send_state<'a>(
         &self,
-        values: &HashMap<String, TypedValue>,
+        values: impl Into<SendValues<'a>>,
         timestamp_us: Option<u64>,
     ) -> PortalResult<()> {
         let now_us = self.shared.now_us();
-        let out = self.shared.core.lock().send_state(SendState { values, timestamp_us, now_us })?;
+        let out = self.shared.core.lock().send_state(SendState {
+            values: values.into(),
+            timestamp_us,
+            now_us,
+        })?;
         self.shared.execute(out);
         Ok(())
     }
@@ -440,14 +449,14 @@ impl Portal {
     /// Publish a telemetry sample (any role). Lossy and never bundled into
     /// observations. Fields left out carry forward their last sent value.
     /// `timestamp_us` defaults to `now_us()`.
-    pub fn send_telemetry(
+    pub fn send_telemetry<'a>(
         &self,
-        values: &HashMap<String, TypedValue>,
+        values: impl Into<SendValues<'a>>,
         timestamp_us: Option<u64>,
     ) -> PortalResult<()> {
         let now_us = self.shared.now_us();
         let out = self.shared.core.lock().send_telemetry(SendTelemetry {
-            values,
+            values: values.into(),
             timestamp_us,
             now_us,
         })?;
@@ -462,15 +471,15 @@ impl Portal {
     /// receiver the data it needs to compute true end-to-end policy
     /// latency (`metrics.policy.e2e_us_*`). Pass `None` for unsolicited
     /// publishes (teleop, idle commands).
-    pub fn send_action(
+    pub fn send_action<'a>(
         &self,
-        values: &HashMap<String, TypedValue>,
+        values: impl Into<SendValues<'a>>,
         timestamp_us: Option<u64>,
         in_reply_to_ts_us: Option<u64>,
     ) -> PortalResult<()> {
         let now_us = self.shared.now_us();
         let out = self.shared.core.lock().send_action(SendAction {
-            values,
+            values: values.into(),
             timestamp_us,
             in_reply_to_ts_us,
             now_us,

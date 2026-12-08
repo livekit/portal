@@ -780,8 +780,9 @@ exactly like a field that never arrives.
 
 **Saturation is silent after one log line.** Sending `9999` into an `I8` clips
 to `127`. The publisher warns once per field, then stays quiet. The peer only
-ever sees the clipped value. `NaN` into an integer dtype becomes `0`, and into
-`Bool` becomes `false`. Boundary values like `127` into `I8` do not saturate.
+ever sees the clipped value. Boundary values like `127` into `I8` do not
+saturate. A `NaN` never gets that far in Python: it is a `float`, so sending it
+into an integer or `BOOL` field raises `PortalError.DtypeMismatch`.
 
 **Inactive operators stream into the void.** The robot drops actions from
 anyone who is not the active operator, with no error and no callback on the

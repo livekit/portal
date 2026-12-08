@@ -376,14 +376,16 @@ the usual cause, and a typo looks exactly like a field that never arrives.
 ### saturated
 
 ```
-[saturated] topic 'state': field 'angle' clamped to U8 range
+[saturated] stream 'state': field 'angle' clamped to U8 range
 ```
 
 A value did not fit its declared dtype and was clamped to that dtype's range. For
 example, 300 sent as a `U8` becomes 255. Logged once per field, then silent.
 
-The peer receives the clamped value and never learns the original. `NaN` becomes
-`0` for integer dtypes and `false` for `Bool`, and both count as saturation.
+The peer receives the clamped value and never learns the original. From
+JavaScript, `NaN` becomes `0` for integer dtypes and `false` for `Bool`, and both
+count as saturation. Python rejects a `NaN` in those fields with
+`PortalError.DtypeMismatch` instead, because it is a `float`.
 
 **Fix.** Widen the dtype, or scale the value before sending.
 

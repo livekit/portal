@@ -12,23 +12,29 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Data packets out. Each Portal topic gets its own bounded queue and send
-//! task, so the synchronous send path never blocks on the network and a
-//! backlog on one topic can't delay another (a clock pong stuck behind
-//! state packets would skew the round trip).
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 
+use futures_util::StreamExt;
+use livekit::data_track::{DataTrackFrameEncoding, DataTrackSchemaEncoding, DataTrackSchemaId};
 use livekit::prelude::*;
-use livekit_portal_core::transport::Stream;
+use livekit_portal_core::wire::{FRAME_ENCODING, SCHEMA_ENCODING};
+use livekit_portal_core::{Input, Packet};
+use parking_lot::Mutex;
+use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-/// Bound on the in-flight publish queue. Sized for ~10s at 100Hz so normal
-/// operation never hits it. The bound exists so a stalled publish loop
-/// (slow SFU, lossy link) cannot grow memory without limit; on overflow we
-/// drop and warn rather than block the synchronous send path.
-const PUBLISH_QUEUE_CAP: usize = 1024;
-/// Clock packets are periodic; a lost one only delays the estimate.
+use crate::peer::Shared;
+
+// Each packet topic has its own bounded queue, so a backlog on one cannot
+// delay the other.
+const KEYPOINT_QUEUE_CAP: usize = 1024;
 const CLOCK_QUEUE_CAP: usize = 64;
+
+pub(crate) fn schema_id(name: &str) -> DataTrackSchemaId {
+    DataTrackSchemaId::new(name, DataTrackSchemaEncoding::Custom(SCHEMA_ENCODING.into()))
+}
 
 struct Lane {
     tx: mpsc::Sender<DataPacket>,
@@ -55,67 +61,197 @@ impl Drop for Lane {
     }
 }
 
-/// Per-connection publish queues.
-pub(crate) struct Lanes {
-    state: Lane,
-    action: Lane,
-    telemetry: Lane,
-    clock: Lane,
-}
-
-pub(crate) struct Publish {
-    pub topic: &'static str,
+pub(crate) struct OutPacket {
+    pub kind: Packet,
     pub payload: Vec<u8>,
     pub reliable: bool,
-    pub destinations: Vec<String>,
+    pub to: Option<String>,
 }
 
-impl Lanes {
-    pub fn new(local_participant: &LocalParticipant) -> Self {
-        Self {
-            state: Lane::spawn(local_participant.clone(), PUBLISH_QUEUE_CAP),
-            action: Lane::spawn(local_participant.clone(), PUBLISH_QUEUE_CAP),
-            telemetry: Lane::spawn(local_participant.clone(), PUBLISH_QUEUE_CAP),
+impl From<OutPacket> for DataPacket {
+    fn from(packet: OutPacket) -> Self {
+        let OutPacket { kind, payload, reliable, to } = packet;
+        DataPacket {
+            payload,
+            topic: Some(kind.topic().to_string()),
+            reliable,
+            destination_identities: to.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+struct Remote {
+    track: RemoteDataTrack,
+    reader: Option<JoinHandle<()>>,
+}
+
+pub(crate) struct DataIo {
+    local_participant: LocalParticipant,
+    clock: Lane,
+    keypoint: Lane,
+    // `None` while the publish is in flight.
+    local: Mutex<HashMap<String, Option<LocalDataTrack>>>,
+    // By `(publisher, track name)`.
+    remote: Mutex<HashMap<(String, String), Remote>>,
+    sids: Mutex<HashMap<DataTrackSid, (String, String)>>,
+    shared: Weak<Shared>,
+    // Sends come from threads outside the runtime, so tasks are spawned
+    // on the one `connect` ran on.
+    runtime: Handle,
+}
+
+impl DataIo {
+    pub fn new(local_participant: &LocalParticipant, shared: Weak<Shared>) -> Arc<Self> {
+        Arc::new(Self {
+            local_participant: local_participant.clone(),
             clock: Lane::spawn(local_participant.clone(), CLOCK_QUEUE_CAP),
+            keypoint: Lane::spawn(local_participant.clone(), KEYPOINT_QUEUE_CAP),
+            local: Mutex::new(HashMap::new()),
+            remote: Mutex::new(HashMap::new()),
+            sids: Mutex::new(HashMap::new()),
+            shared,
+            runtime: Handle::current(),
+        })
+    }
+
+    pub fn send_packet(&self, packet: OutPacket) {
+        let lane = match packet.kind {
+            Packet::Clock => &self.clock,
+            Packet::Keypoint => &self.keypoint,
+        };
+        let kind = packet.kind;
+        // A full clock queue is dropped quietly: the next ping replaces it.
+        if let Err(mpsc::error::TrySendError::Full(_)) = lane.tx.try_send(packet.into())
+            && kind != Packet::Clock
+        {
+            log::warn!("[publish-full] the keypoint queue is full, dropping one");
         }
     }
 
-    /// Queue a packet without blocking. Streams without a lane (keypoints)
-    /// are published by their caller, which awaits the result.
-    pub fn send(&self, stream: Stream, publish: Publish) {
-        let lane = match stream {
-            Stream::State => &self.state,
-            Stream::Action => &self.action,
-            Stream::Telemetry => &self.telemetry,
-            Stream::Clock => &self.clock,
-            Stream::Keypoint | Stream::Control | Stream::Presence => {
-                log::warn!("[publish-failed] no queue for stream '{}'", stream.name());
-                return;
+    // Frames pushed before the track is up are dropped.
+    pub fn open(self: &Arc<Self>, track: String, schema: String) {
+        if self.local.lock().insert(track.clone(), None).is_some() {
+            return;
+        }
+        let io = self.clone();
+        self.runtime.spawn(async move {
+            let options = DataTrackOptions::new(track.clone())
+                .with_schema(schema_id(&schema))
+                .with_frame_encoding(DataTrackFrameEncoding::Custom(FRAME_ENCODING.into()));
+            match io.local_participant.publish_data_track(options).await {
+                Ok(published) => match io.local.lock().get_mut(&track) {
+                    Some(slot) => *slot = Some(published),
+                    // Closed while the publish was in flight.
+                    None => published.unpublish(),
+                },
+                Err(e) => {
+                    log::error!("[publish-failed] data track '{track}' was not published: {e}");
+                    io.local.lock().remove(&track);
+                }
             }
+        });
+    }
+
+    pub fn close(&self, track: &str) {
+        if let Some(Some(published)) = self.local.lock().remove(track) {
+            published.unpublish();
+        }
+    }
+
+    pub fn push(&self, track: &str, timestamp_us: u64, payload: Vec<u8>) {
+        let local = self.local.lock();
+        let Some(Some(published)) = local.get(track) else {
+            return;
         };
-        let topic = publish.topic;
-        let quiet = stream == Stream::Clock;
-        match lane.tx.try_send(packet(publish)) {
-            Ok(()) => {}
-            // Clock packets are dropped quietly: the next ping replaces them.
-            Err(mpsc::error::TrySendError::Full(_)) if !quiet => {
-                log::warn!(
-                    "[publish-full] topic '{topic}' queue full (cap={PUBLISH_QUEUE_CAP}), dropping packet"
-                );
+        let frame = DataTrackFrame::new(payload).with_user_timestamp(timestamp_us);
+        if let Err(e) = published.try_push(frame) {
+            log::debug!("[push-failed] frame on '{track}' was dropped: {e}");
+        }
+    }
+
+    pub fn published(&self, track: RemoteDataTrack) -> (String, String, Option<String>) {
+        let info = track.info();
+        let peer = track.publisher_identity().to_string();
+        let name = info.name().to_string();
+        let schema = info.schema().map(|id| id.name().to_string());
+        self.sids.lock().insert(info.sid(), (peer.clone(), name.clone()));
+        let key = (peer.clone(), name.clone());
+        if let Some(Remote { reader: Some(reader), .. }) =
+            self.remote.lock().insert(key, Remote { track, reader: None })
+        {
+            reader.abort();
+        }
+        (peer, name, schema)
+    }
+
+    pub fn unpublished(&self, sid: &DataTrackSid) -> Option<(String, String)> {
+        let key = self.sids.lock().remove(sid)?;
+        if let Some(Remote { reader: Some(reader), .. }) = self.remote.lock().remove(&key) {
+            reader.abort();
+        }
+        Some(key)
+    }
+
+    pub fn peer_left(&self, peer: &str) {
+        self.sids.lock().retain(|_, (publisher, _)| publisher != peer);
+        self.remote.lock().retain(|(publisher, _), entry| {
+            if publisher == peer
+                && let Some(reader) = &entry.reader
+            {
+                reader.abort();
             }
-            // Full clock lane, or the send task is gone (disconnect): the
-            // caller is already in teardown.
-            Err(_) => {}
+            publisher != peer
+        });
+    }
+
+    pub fn subscribe(&self, peer: String, track: String) {
+        let mut remote = self.remote.lock();
+        let Some(entry) = remote.get_mut(&(peer.clone(), track.clone())) else {
+            return;
+        };
+        if entry.reader.as_ref().is_some_and(|reader| !reader.is_finished()) {
+            return;
+        }
+        let (remote_track, shared) = (entry.track.clone(), self.shared.clone());
+        entry.reader = Some(self.runtime.spawn(async move {
+            let mut stream = match remote_track.subscribe().await {
+                Ok(stream) => stream,
+                Err(e) => {
+                    log::error!("[subscribe-failed] data track '{track}' of '{peer}': {e}");
+                    return;
+                }
+            };
+            while let Some(frame) = stream.next().await {
+                let Some(shared) = shared.upgrade() else {
+                    return;
+                };
+                shared.step(Input::Frame {
+                    peer: &peer,
+                    track: &track,
+                    timestamp_us: frame.user_timestamp(),
+                    payload: &frame.payload(),
+                });
+            }
+        }));
+    }
+
+    pub fn unsubscribe(&self, peer: &str, track: &str) {
+        let mut remote = self.remote.lock();
+        let reader = remote
+            .get_mut(&(peer.to_string(), track.to_string()))
+            .and_then(|entry| entry.reader.take());
+        if let Some(reader) = reader {
+            reader.abort();
         }
     }
 }
 
-pub(crate) fn packet(publish: Publish) -> DataPacket {
-    let Publish { topic, payload, reliable, destinations } = publish;
-    DataPacket {
-        payload,
-        topic: Some(topic.to_string()),
-        reliable,
-        destination_identities: destinations.into_iter().map(Into::into).collect(),
+impl Drop for DataIo {
+    fn drop(&mut self) {
+        for entry in self.remote.get_mut().values() {
+            if let Some(reader) = &entry.reader {
+                reader.abort();
+            }
+        }
     }
 }

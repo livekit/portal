@@ -1,0 +1,275 @@
+// Copyright 2026 LiveKit, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Skipped unless `PORTAL_LIVE_URL` points at a LiveKit server started with
+//! `enable_participant_data_blob: true`. Tokens are minted with the `lk` CLI.
+
+use std::collections::HashMap;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use livekit_portal::{
+    Observer, Operator, Options, PortalError, Robot, RpcHandler, Source, TypedValue, Values, View,
+};
+
+const SCHEMA: &str = r#"
+version: 2
+meta: { description: "Test arm" }
+
+state:
+  - group: arm
+    rate: 50
+    fields:
+      - { name: j1, dtype: f32 }   # shoulder
+      - { name: j2, dtype: f32 }
+  - group: base
+    rate: 10
+    fields: [{ name: vx, dtype: f64 }]
+
+action:
+  - group: arm
+    rate: 50
+    max_age_ms: 300
+    fields: [{ name: j1_cmd, dtype: f32 }, { name: j2_cmd, dtype: f32 }]
+
+telemetry:
+  - { name: battery, dtype: f32 }
+
+videos:
+  - { name: front, codec: vp8, rate: 30, width: 320, height: 240 }
+
+views:
+  - { name: fast, rate: 50, include: [arm] }
+  - { name: policy, rate: 10, include: [arm, base, front] }
+
+rpcs:
+  - name: home
+"#;
+
+const WAIT: Duration = Duration::from_secs(10);
+
+fn url() -> Option<String> {
+    std::env::var("PORTAL_LIVE_URL").ok()
+}
+
+fn token(room: &str, identity: &str) -> String {
+    let env = |name: &str, default: &str| std::env::var(name).unwrap_or(default.to_string());
+    let out = Command::new("lk")
+        .args(["token", "create", "--join", "--valid-for", "10m"])
+        .args(["--api-key", &env("LIVEKIT_API_KEY", "devkey")])
+        .args(["--api-secret", &env("LIVEKIT_API_SECRET", "secret")])
+        .args(["--room", room, "--identity", identity])
+        .args(["--grant", r#"{"canUpdateOwnMetadata":true}"#])
+        .output()
+        .expect("the lk CLI mints the test tokens");
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().find_map(|l| l.strip_prefix("Access token: "));
+    line.unwrap_or_else(|| panic!("no token in lk output: {text}")).trim().to_string()
+}
+
+fn room(name: &str) -> String {
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+    format!("portal-{name}-{}", nonce.as_millis())
+}
+
+fn values(pairs: &[(&str, TypedValue)]) -> Values {
+    pairs.iter().map(|(name, value)| (name.to_string(), *value)).collect()
+}
+
+fn robot() -> Robot {
+    let robot = Robot::new(SCHEMA, Options::default()).unwrap();
+    let home: RpcHandler =
+        Arc::new(|data| Box::pin(async move { Ok(format!("homed:{}", data.payload)) }));
+    robot.register_rpc_method("home", home);
+    robot
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < WAIT, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn run_robot(robot: &Robot, duration: Duration) {
+    let frame = vec![128u8; 320 * 240 * 3];
+    let start = Instant::now();
+    let mut tick = tokio::time::interval(Duration::from_millis(10));
+    let mut i = 0u32;
+    while start.elapsed() < duration {
+        tick.tick().await;
+        i += 1;
+        let state =
+            values(&[("j1", (i as f32).into()), ("j2", 0.5f32.into()), ("vx", (i as f64).into())]);
+        robot.send_state(&state, None, None).unwrap();
+        robot.send_video_frame("front", &frame, 320, 240, None).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_end_to_end() {
+    let Some(url) = url() else {
+        return;
+    };
+    let room = room("session");
+    let robot = robot();
+    robot.connect(&url, &token(&room, "robot")).await.unwrap();
+
+    let op = Operator::new(Options::default()).unwrap();
+    op.connect(&url, &token(&room, "op")).await.unwrap();
+    let found = op.find_robot_participant(WAIT).await.unwrap();
+    assert_eq!(found.identity(), "robot");
+    assert_eq!(found.get_raw_schema(), SCHEMA, "comments and all");
+    assert_eq!(found.get_schema(), robot.schema());
+    assert!(found.get_raw_schema().contains("# shoulder"));
+    assert!(op.time_synced());
+    let names: Vec<_> = op.views().into_iter().map(|v| v.name).collect();
+    assert_eq!(names, ["fast", "policy"]);
+
+    let observer = Observer::new(Options::default()).unwrap();
+    observer.connect(&url, &token(&room, "observer")).await.unwrap();
+    observer.find_robot_participant(WAIT).await.unwrap();
+    let base_states = Arc::new(AtomicU64::new(0));
+    let counter = base_states.clone();
+    observer.on_state(move |state| {
+        if state.group == "base" {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+
+    op.add_view(View { name: "mine".into(), rate: 5.0, include: vec!["base".into()], tick: None })
+        .unwrap();
+    assert!(matches!(
+        op.add_view(View {
+            name: "bad".into(),
+            rate: 5.0,
+            include: vec!["nope".into()],
+            tick: None
+        }),
+        Err(PortalError::InvalidView(_))
+    ));
+
+    let counts: Arc<parking_lot::Mutex<HashMap<String, u64>>> = Arc::default();
+    let seen = counts.clone();
+    op.on_observation(None, move |obs| {
+        *seen.lock().entry(obs.view.clone()).or_default() += 1;
+    });
+
+    op.set_active_operator(Some("op".into())).await.unwrap();
+    until("the robot to name the operator", || robot.active_operator().as_deref() == Some("op"))
+        .await;
+
+    let op = Arc::new(op);
+    let replier = op.clone();
+    op.on_observation(Some("policy"), move |obs| {
+        let action = values(&[("j1_cmd", 1.0f32.into()), ("j2_cmd", 2.0f32.into())]);
+        replier.send_action(&action, None, None, Some(obs.timestamp_us)).unwrap();
+    });
+
+    let seconds = 4;
+    run_robot(&robot, Duration::from_secs(seconds)).await;
+
+    let obs = op.get_observation(Some("policy")).expect("a policy observation");
+    assert_eq!(obs.groups.keys().collect::<std::collections::BTreeSet<_>>().len(), 2);
+    assert_eq!(obs.groups["arm"].source, Source::Live);
+    assert_eq!(obs.groups["arm"].values["j2"], TypedValue::F32(0.5));
+    assert!(obs.groups["arm"].timestamp_us <= obs.timestamp_us);
+    assert!(obs.groups["base"].timestamp_us <= obs.timestamp_us);
+    let frame = &obs.frames["front"];
+    assert!(frame.timestamp_us <= obs.timestamp_us);
+    assert_eq!((frame.width, frame.height), (320, 240));
+    assert!(op.get_observation(None).is_some(), "the first view is the default");
+
+    // Thinning lets a stream run up to a quarter above its rate, and the
+    // first second is startup.
+    let counts = counts.lock().clone();
+    let rate = |view: &str| counts.get(view).copied().unwrap_or(0) as f64 / seconds as f64;
+    println!("observations per second: {counts:?} over {seconds}s");
+    assert!((35.0..=63.0).contains(&rate("fast")), "fast at {}", rate("fast"));
+    assert!((6.0..=12.6).contains(&rate("policy")), "policy at {}", rate("policy"));
+    assert!((3.0..=6.3).contains(&rate("mine")), "mine at {}", rate("mine"));
+
+    let base_rate = base_states.load(Ordering::Relaxed) as f64 / seconds as f64;
+    assert!((6.0..=12.6).contains(&base_rate), "base at {base_rate}");
+
+    let action = robot.get_action();
+    let arm = action.get("arm").expect("an arm action");
+    assert_eq!(arm.values["j2_cmd"], TypedValue::F32(2.0));
+    assert_eq!(arm.sender, "op");
+    assert!(arm.in_reply_to_ts_us.is_some());
+    // The last observations wait up to two view periods for samples that
+    // never come, and are answered then: leave room for those answers.
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert!(robot.get_action().is_empty(), "older than max_age");
+
+    let reply = op.perform_rpc(None, "home", "now".into(), None).await.unwrap();
+    assert_eq!(reply, "homed:now");
+    robot.send_telemetry(&values(&[("battery", 0.9f32.into())]), None).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    robot.send_telemetry(&values(&[("battery", 0.8f32.into())]), None).unwrap();
+    until("telemetry", || observer.get_telemetry("robot").is_some()).await;
+
+    let metrics = op.metrics();
+    println!("operator metrics: {metrics:?}");
+
+    robot.disconnect().await.unwrap();
+    until("the robot to be gone", || op.robot().is_none()).await;
+    robot.connect(&url, &token(&room, "robot")).await.unwrap();
+    until("the robot to be back", || op.robot().is_some()).await;
+
+    op.disconnect().await.unwrap();
+    observer.disconnect().await.unwrap();
+    robot.disconnect().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_robot_with_another_schema_is_rejected() {
+    let Some(url) = url() else {
+        return;
+    };
+    let room = room("mismatch");
+    let robot = robot();
+    robot.connect(&url, &token(&room, "robot")).await.unwrap();
+
+    let expected = SCHEMA.replace("{ name: j1, dtype: f32 }", "{ name: j1, dtype: f64 }");
+    let op = Operator::with_schema(expected, Options::default()).unwrap();
+    op.connect(&url, &token(&room, "op")).await.unwrap();
+    let Err(PortalError::RobotRejected(reason)) = op.find_robot_participant(WAIT).await else {
+        panic!("the robot was not rejected");
+    };
+    println!("rejected: {reason}");
+    assert!(reason.contains("state group 'arm'"), "{reason}");
+
+    let expected = SCHEMA.replace("# shoulder", "# the shoulder joint");
+    let same = Operator::with_schema(expected, Options::default()).unwrap();
+    same.connect(&url, &token(&room, "op2")).await.unwrap();
+    same.find_robot_participant(WAIT).await.unwrap();
+
+    same.disconnect().await.unwrap();
+    op.disconnect().await.unwrap();
+    robot.disconnect().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_robot_must_handle_the_rpcs_it_declares() {
+    let Some(url) = url() else {
+        return;
+    };
+    let robot = Robot::new(SCHEMA, Options::default()).unwrap();
+    let result = robot.connect(&url, &token(&room("rpc"), "robot")).await;
+    assert!(matches!(result, Err(PortalError::RpcWithoutHandler { method }) if method == "home"));
+}

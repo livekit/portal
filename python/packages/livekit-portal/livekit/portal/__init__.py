@@ -354,7 +354,7 @@ class _Peer:
                         "loop, so keep all peers of a process on one loop"
                     )
                 _uniffi_bound_loop = loop
-                _ffi.uniffi_set_event_loop(loop)
+                _ffi.uniffi_set_default_event_loop(loop)
         await self._inner.connect(url, token)
 
     async def disconnect(self) -> None:

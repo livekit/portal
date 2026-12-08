@@ -12,30 +12,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""A value that does not fit its declared dtype is clamped and reported."""
 from __future__ import annotations
 
 import pytest
 
-from livekit.portal import DType
-
-from .conftest import wait_for
+from .conftest import group, pump, schema
 
 pytestmark = pytest.mark.asyncio
 
 
 async def test_out_of_range_action_is_clamped_with_one_warning(pair, capfd):
-    for cfg in (pair.robot_cfg, pair.operator_cfg):
-        cfg.add_action_typed([("mode", DType.I8), ("limit", DType.I8)])
+    pair.schema = schema(
+        [{"name": "j", "dtype": "f32"}],
+        [group("default", {"mode": "i8", "limit": "i8"}, rate=100)],
+    )
     received = []
     await pair.start()
     pair.robot.on_action(lambda a: received.append(a.values))
 
-    pair.operator.send_action({"mode": 9999, "limit": 127})
-    pair.operator.send_action({"mode": 9999, "limit": 127})
+    send = lambda: pair.operator.send_action({"mode": 9999, "limit": 127})  # noqa: E731
+    assert await pump(send, lambda: len(received) >= 2)
 
-    assert await wait_for(lambda: len(received) == 2)
     assert received[0] == {"mode": 127, "limit": 127}
     err = capfd.readouterr().err
-    assert err.count("[saturated] stream 'action': field 'mode' clamped to I8 range") == 1
-    assert "field 'limit'" not in err
+    assert err.count("[saturated] group 'default': values out of range") == 1
+    assert "clamped: mode\n" in err

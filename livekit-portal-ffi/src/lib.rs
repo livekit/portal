@@ -586,8 +586,12 @@ impl Dtypes {
 /// refuse by name.
 fn typed(values: &HashMap<String, f64>, dtypes: &HashMap<String, core::DType>) -> core::Values {
     let value = |(name, v): (&String, &f64)| {
-        let dtype = dtypes.get(name).copied().unwrap_or(core::DType::F64);
-        (name.clone(), core::TypedValue::from_f64(*v, dtype))
+        // Only bools are typed here: the core clamps a number to its field and says so.
+        let value = match dtypes.get(name) {
+            Some(core::DType::Bool) => core::TypedValue::Bool(*v != 0.0),
+            _ => core::TypedValue::F64(*v),
+        };
+        (name.clone(), value)
     };
     values.iter().map(value).collect()
 }
@@ -976,7 +980,7 @@ mod tests {
     }
 
     #[test]
-    fn values_are_typed_by_the_schema() {
+    fn only_bools_are_typed_by_the_schema() {
         let schema = core::RobotSchema::parse(
             "version: 2\nstate:\n  - { name: on, dtype: bool }\n  - { name: n, dtype: u8 }\n",
         )
@@ -985,7 +989,7 @@ mod tests {
         let values = HashMap::from([("on".into(), 1.0), ("n".into(), 7.0), ("x".into(), 2.5)]);
         let typed = typed(&values, &dtypes.state);
         assert_eq!(typed["on"], core::TypedValue::Bool(true));
-        assert_eq!(typed["n"], core::TypedValue::U8(7));
+        assert_eq!(typed["n"], core::TypedValue::F64(7.0));
         assert_eq!(typed["x"], core::TypedValue::F64(2.5));
     }
 }

@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 
 use livekit_portal_wire::encoding::payload_len;
-use livekit_portal_wire::{ActionSample, Field, Group, encode_action, encode_group};
+use livekit_portal_wire::{ActionSample, DType, Field, Group, encode_action, encode_group};
 
 use crate::error::{PortalError, PortalResult};
 use crate::sync::min_gap_us;
@@ -103,7 +103,10 @@ impl GroupSender {
                 return Err(unknown());
             }
             let field = &self.slots[s].fields[f];
-            if value.dtype() != field.dtype {
+            // An f64 goes into any numeric field: that is where a value too large for the
+            // field is clamped and reported, which a caller's own cast would hide.
+            let untyped = value.dtype() == DType::F64 && field.dtype != DType::Bool;
+            if value.dtype() != field.dtype && !untyped {
                 return Err(PortalError::DtypeMismatch {
                     field: name.clone(),
                     expected: field.dtype,
@@ -253,10 +256,17 @@ mod tests {
             pack(&mut sender, &partial, 1),
             Err(PortalError::MissingFields { group, fields }) if group == "arm" && fields == ["j2"]
         ));
-        let wrong = values(&[("vx", 0.0f64.into())]);
+        let wrong = values(&[("vx", 0.0f32.into())]);
         assert!(matches!(pack(&mut sender, &wrong, 1), Err(PortalError::DtypeMismatch { .. })));
         let ok = values(&[("vx", 1u8.into())]);
         assert_eq!(pack(&mut sender, &ok, 1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_f64_is_clamped_into_any_numeric_field() {
+        let (mut sender, _) = sender();
+        let untyped = values(&[("vx", 300.0f64.into())]);
+        assert_eq!(pack(&mut sender, &untyped, 1).unwrap()[0].payload, [255]);
     }
 
     #[test]

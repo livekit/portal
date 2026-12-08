@@ -571,7 +571,7 @@ _uniffi_bound_loop_lock = threading.Lock()
 def _set_uniffi_event_loop(loop: asyncio.AbstractEventLoop) -> None:
     """Point UniFFI's global async-trait dispatch at `loop`.
 
-    The underlying `uniffi_set_event_loop` is a process-global — multiple
+    The underlying `uniffi_set_default_event_loop` is a process-global — multiple
     Portals on different asyncio loops in the same process will collide.
     Warn on mismatch so the misuse is at least visible rather than a silent
     cross-loop dispatch. The normal single-loop case is a no-op on the
@@ -586,10 +586,10 @@ def _set_uniffi_event_loop(loop: asyncio.AbstractEventLoop) -> None:
                 "livekit-portal: multiple Portals bound to different asyncio "
                 "loops in the same process; RPC handler dispatch will run on "
                 "the most-recently-connected loop. This is a UniFFI "
-                "limitation (uniffi_set_event_loop is process-global)."
+                "limitation (uniffi_set_default_event_loop is process-global)."
             )
         _uniffi_bound_loop = loop
-        _ffi.uniffi_set_event_loop(loop)
+        _ffi.uniffi_set_default_event_loop(loop)
 
 
 def _safely_call(cb: Callable[..., Any], *args: Any) -> None:

@@ -17,7 +17,6 @@
 
 use std::collections::HashMap;
 
-use livekit_portal_core::config::FieldSpec;
 use livekit_portal_core::livekit;
 use livekit_portal_core::metrics::PortalMetrics;
 use livekit_portal_core::rpc::RpcError;
@@ -66,9 +65,9 @@ fn values(typed: HashMap<String, TypedValue>) -> Values {
     typed.into_iter().map(|(k, v)| (k, v.into())).collect()
 }
 
-/// Type JS values per the declared schema. A field the schema doesn't name
-/// goes through as `f64` for the core to reject with its own message.
-pub fn typed(input: Values, schema: &[FieldSpec]) -> HashMap<String, TypedValue> {
+/// JS values as the plain numbers the core casts to each declared dtype. A
+/// boolean goes through as `1` or `0`.
+pub fn raw(input: Values) -> HashMap<String, f64> {
     input
         .into_iter()
         .map(|(name, value)| {
@@ -76,11 +75,7 @@ pub fn typed(input: Values, schema: &[FieldSpec]) -> HashMap<String, TypedValue>
                 Value::Bool(b) => f64::from(u8::from(b)),
                 Value::Num(n) => n,
             };
-            let typed = match schema.iter().find(|f| f.name == name) {
-                Some(f) => TypedValue::from_f64(v, f.dtype),
-                None => TypedValue::F64(v),
-            };
-            (name, typed)
+            (name, v)
         })
         .collect()
 }
@@ -478,22 +473,17 @@ impl From<PortalMetrics> for Metrics {
 
 #[cfg(test)]
 mod tests {
-    use livekit_portal_core::dtype::DType;
-
     use super::*;
 
     #[test]
-    fn js_values_take_the_declared_dtype() {
-        let schema = [FieldSpec::new("g", DType::Bool), FieldSpec::new("m", DType::I8)];
+    fn js_values_become_plain_numbers() {
         let input = HashMap::from([
             ("g".to_string(), Value::Bool(true)),
             ("m".to_string(), Value::Num(3.0)),
-            ("x".to_string(), Value::Num(0.5)),
         ]);
-        let typed = typed(input, &schema);
-        assert_eq!(typed["g"], TypedValue::Bool(true));
-        assert_eq!(typed["m"], TypedValue::I8(3));
-        assert_eq!(typed["x"], TypedValue::F64(0.5));
+        let raw = raw(input);
+        assert_eq!(raw["g"], 1.0);
+        assert_eq!(raw["m"], 3.0);
     }
 
     #[test]

@@ -32,8 +32,8 @@ use crate::codec::Codec;
 use crate::config::{FieldSpec, PortalConfig};
 use crate::control::{ControlMessage, decode_presence, encode_presence};
 use crate::data::{
-    ActionOrigin, ActionRecord, DataPublisher, SendMap, TelemetryRecord, build_action, build_state,
-    build_telemetry,
+    ActionOrigin, ActionRecord, DataPublisher, SendMap, SendValues, TelemetryRecord, build_action,
+    build_state, build_telemetry,
 };
 use crate::error::{PortalError, PortalResult};
 use crate::frame::FramePayload;
@@ -221,19 +221,19 @@ pub enum Event<F> {
 }
 
 pub struct SendState<'a> {
-    pub values: &'a HashMap<String, TypedValue>,
+    pub values: SendValues<'a>,
     pub timestamp_us: Option<u64>,
     pub now_us: u64,
 }
 
 pub struct SendTelemetry<'a> {
-    pub values: &'a HashMap<String, TypedValue>,
+    pub values: SendValues<'a>,
     pub timestamp_us: Option<u64>,
     pub now_us: u64,
 }
 
 pub struct SendAction<'a> {
-    pub values: &'a HashMap<String, TypedValue>,
+    pub values: SendValues<'a>,
     pub timestamp_us: Option<u64>,
     pub in_reply_to_ts_us: Option<u64>,
     pub now_us: u64,
@@ -1596,13 +1596,14 @@ mod tests {
             let payload = match stream {
                 Stream::State => {
                     let values = HashMap::from([("j".to_string(), TypedValue::F64(0.0))]);
-                    let send = SendState { values: &values, timestamp_us: Some(ts), now_us: 0 };
+                    let send =
+                        SendState { values: (&values).into(), timestamp_us: Some(ts), now_us: 0 };
                     published(robot.send_state(send).expect("state"))
                 }
                 _ => {
                     let values = HashMap::from([("v".to_string(), TypedValue::F64(0.0))]);
                     let send = SendAction {
-                        values: &values,
+                        values: (&values).into(),
                         timestamp_us: Some(ts),
                         in_reply_to_ts_us: None,
                         now_us: 0,
@@ -1636,7 +1637,7 @@ mod tests {
         let mut robot = lossy_core(Role::Robot, false);
         let values = HashMap::from([("j".to_string(), TypedValue::F64(0.0))]);
         let mut state_at = |op: &mut PortalCore<VideoFrameData>, ts| {
-            let send = SendState { values: &values, timestamp_us: Some(ts), now_us: 0 };
+            let send = SendState { values: (&values).into(), timestamp_us: Some(ts), now_us: 0 };
             let payload = published(robot.send_state(send).expect("state"));
             let input =
                 Input::Data { stream: Stream::State, from: Some("robot"), payload: &payload };
@@ -1672,7 +1673,7 @@ mod tests {
 
     fn telemetry_payload(sender: &mut PortalCore<VideoFrameData>, ts: u64, volts: f32) -> Vec<u8> {
         let values = HashMap::from([("power/battery_v".to_string(), TypedValue::F32(volts))]);
-        let send = SendTelemetry { values: &values, timestamp_us: Some(ts), now_us: 0 };
+        let send = SendTelemetry { values: (&values).into(), timestamp_us: Some(ts), now_us: 0 };
         published(sender.send_telemetry(send).expect("telemetry"))
     }
 
@@ -1746,8 +1747,8 @@ mod tests {
     #[test]
     fn sending_telemetry_needs_a_schema() {
         let mut robot = connected_robot(true);
-        let values = HashMap::new();
-        let send = SendTelemetry { values: &values, timestamp_us: None, now_us: 0 };
+        let values = HashMap::<String, TypedValue>::new();
+        let send = SendTelemetry { values: (&values).into(), timestamp_us: None, now_us: 0 };
         assert!(matches!(robot.send_telemetry(send), Err(PortalError::NoTelemetrySchema)));
     }
 
@@ -1780,7 +1781,7 @@ mod tests {
         let values = HashMap::from([("v".to_string(), TypedValue::F64(0.0))]);
         let mut arrive = |stamp_us, at_us| {
             let send = SendAction {
-                values: &values,
+                values: (&values).into(),
                 timestamp_us: Some(stamp_us),
                 in_reply_to_ts_us: None,
                 now_us: 0,

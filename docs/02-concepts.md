@@ -203,7 +203,9 @@ subsampling requires it. Odd dimensions raise
 `PortalError.InvalidFrameDimensions`. [Frame-video](07-frame-video.md) tracks
 have no such constraint.
 
-The default WebRTC path converts RGB to I420 before encoding. If your policy
+The default WebRTC path converts RGB to I420 before encoding. `send_video_frame`
+takes RGB only, so a camera that already produces I420 or NV12 frames has to be
+converted to RGB first, and Portal converts it back. If your policy
 or dataset requires exact RGB pixels, select PNG or RAW instead. See
 [Frame video](07-frame-video.md) for codec choices and their bandwidth costs.
 

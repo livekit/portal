@@ -1237,11 +1237,7 @@ impl Portal {
         values: HashMap<String, f64>,
         timestamp_us: Option<u64>,
     ) -> PortalResult<()> {
-        // Schema comes from the core Portal on every send so we don't
-        // carry a duplicate snapshot. Lookup is a linear scan over a
-        // small list — cheaper than cloning the Vec at construction.
-        let typed = f64_to_typed(&values, self.inner.state_schema());
-        self.inner.send_state(&typed, timestamp_us).map_err(Into::into)
+        self.inner.send_state(&values, timestamp_us).map_err(Into::into)
     }
 
     pub fn send_action(
@@ -1250,8 +1246,7 @@ impl Portal {
         timestamp_us: Option<u64>,
         in_reply_to_ts_us: Option<u64>,
     ) -> PortalResult<()> {
-        let typed = f64_to_typed(&values, self.inner.action_schema());
-        self.inner.send_action(&typed, timestamp_us, in_reply_to_ts_us).map_err(Into::into)
+        self.inner.send_action(&values, timestamp_us, in_reply_to_ts_us).map_err(Into::into)
     }
 
     pub fn get_observation(&self) -> PortalResult<Option<Observation>> {
@@ -1263,8 +1258,7 @@ impl Portal {
         values: HashMap<String, f64>,
         timestamp_us: Option<u64>,
     ) -> PortalResult<()> {
-        let typed = f64_to_typed(&values, self.inner.telemetry_schema());
-        self.inner.send_telemetry(&typed, timestamp_us).map_err(Into::into)
+        self.inner.send_telemetry(&values, timestamp_us).map_err(Into::into)
     }
 
     /// Latest telemetry received from `sender`, or `None`.
@@ -1991,27 +1985,6 @@ fn observation_from_core(o: &core::Observation) -> Observation {
         state: o.raw_state.clone(),
         frames: o.frames.iter().map(|(k, v)| (k.clone(), frame_from_core(v))).collect(),
     }
-}
-
-/// Convert the foreign `HashMap<String, f64>` (what UniFFI accepts for
-/// Python dicts) into the core's `HashMap<String, TypedValue>` using the
-/// declared schema. Keys absent from the schema are passed through as
-/// `F64` so the core's unknown-key warn path still fires.
-fn f64_to_typed(
-    values: &HashMap<String, f64>,
-    schema: &[core::FieldSpec],
-) -> HashMap<String, core::TypedValue> {
-    values
-        .iter()
-        .map(|(name, &v)| {
-            let dtype = schema
-                .iter()
-                .find(|f| &f.name == name)
-                .map(|f| f.dtype)
-                .unwrap_or(core::DType::F64);
-            (name.clone(), core::TypedValue::from_f64(v, dtype))
-        })
-        .collect()
 }
 
 /// Adapt a foreign `RpcHandler` trait object to the core handler type.

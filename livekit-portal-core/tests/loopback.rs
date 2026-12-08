@@ -26,8 +26,8 @@ use livekit_portal_core::{
     ActionSubscription, Codec, DType, Event, FrameSource, Input, Output, PRESENCE_TIMEOUT_US,
     PerformRpc, PortalConfig, PortalError, RPC_CALLER_ROSTER_WAIT_US, RPC_NOT_AUTHORIZED, Role,
     RpcError, RpcId, RpcRequest, SET_ACTIVE_OPERATOR_RPC, SendAction, SendKeypoint, SendState,
-    SetActiveOperator, StallBehavior, Stream, TransportCaps, TypedValue, VideoFrameData,
-    VideoOptions,
+    SendValues, SetActiveOperator, StallBehavior, Stream, TransportCaps, TypedValue,
+    VideoFrameData, VideoOptions,
 };
 use livekit_portal_core::{Connect, CoreInit, PortalCore};
 
@@ -67,7 +67,8 @@ fn send_state(lb: &mut Loopback, id: &str, value: f64) -> u64 {
     let values = HashMap::from([("j".to_string(), TypedValue::F64(value))]);
     lb.with_core(id, |c, now_us| {
         let ts = c.now_us(now_us);
-        let out = c.send_state(SendState { values: &values, timestamp_us: Some(ts), now_us })?;
+        let out =
+            c.send_state(SendState { values: (&values).into(), timestamp_us: Some(ts), now_us })?;
         Ok((ts, out))
     })
     .expect("send_state")
@@ -76,8 +77,12 @@ fn send_state(lb: &mut Loopback, id: &str, value: f64) -> u64 {
 fn send_action(lb: &mut Loopback, id: &str, value: f64) -> Result<(), PortalError> {
     let values = HashMap::from([("v".to_string(), TypedValue::F64(value))]);
     lb.with_core(id, |c, now_us| {
-        let send =
-            SendAction { values: &values, timestamp_us: None, in_reply_to_ts_us: None, now_us };
+        let send = SendAction {
+            values: (&values).into(),
+            timestamp_us: None,
+            in_reply_to_ts_us: None,
+            now_us,
+        };
         Ok(((), c.send_action(send)?))
     })
 }
@@ -745,13 +750,18 @@ fn sends_check_role_and_connection() {
         PortalCore::new(CoreInit { config, caps: pubsub_caps() })
     };
     let mut op = new(operator_config(ActionSubscription::All));
-    let values = HashMap::new();
-    let err =
-        op.send_state(SendState { values: &values, timestamp_us: None, now_us: 1 }).unwrap_err();
+    let values = HashMap::<String, TypedValue>::new();
+    let err = op
+        .send_state(SendState { values: (&values).into(), timestamp_us: None, now_us: 1 })
+        .unwrap_err();
     assert!(matches!(err, PortalError::WrongRole(Role::Operator)));
     let one = HashMap::from([("v".to_string(), TypedValue::F64(1.0))]);
-    let send =
-        |values| SendAction { values, timestamp_us: None, in_reply_to_ts_us: None, now_us: 1 };
+    let send = |values| SendAction {
+        values: SendValues::Typed(values),
+        timestamp_us: None,
+        in_reply_to_ts_us: None,
+        now_us: 1,
+    };
     assert!(
         matches!(op.send_action(send(&one)), Err(PortalError::WrongRole(_))),
         "not connected yet"

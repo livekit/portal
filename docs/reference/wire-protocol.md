@@ -174,7 +174,8 @@ fingerprint agreement.
 
 Values are carried as `f64` in the API and converted at the wire boundary. On
 encode, out-of-range integers saturate to the dtype's min or max, and `NaN`
-becomes `0`, or `false` for `Bool`.
+becomes `0`, or `false` for `Bool`. The Python binding rejects a `NaN` in an
+integer or `Bool` field before encoding.
 
 There is no in-band signal that a value saturated. The publisher logs it locally
 and the peer only ever sees the clipped value.

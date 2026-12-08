@@ -63,6 +63,7 @@ pub use config::{
     VideoOptions, VideoTrackSpec,
 };
 pub use config_file::ConfigFileError;
+pub use data::SendValues;
 pub use dtype::DType;
 pub use error::{PortalError, PortalResult};
 pub use frame::FramePayload;

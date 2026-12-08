@@ -321,11 +321,11 @@ impl Core {
     #[wasm_bindgen(js_name = sendState)]
     pub fn send_state(&mut self, input: JsValue) -> Result<JsValue, JsError> {
         let SendValuesInput { values, timestamp_us, now_us, .. } = js::from_value(input)?;
-        let values = js::typed(values, self.inner.state_schema());
+        let values = js::raw(values);
         let out = self
             .inner
             .send_state(SendState {
-                values: &values,
+                values: (&values).into(),
                 timestamp_us: timestamp_us.map(us),
                 now_us: us(now_us),
             })
@@ -336,11 +336,11 @@ impl Core {
     #[wasm_bindgen(js_name = sendTelemetry)]
     pub fn send_telemetry(&mut self, input: JsValue) -> Result<JsValue, JsError> {
         let SendValuesInput { values, timestamp_us, now_us, .. } = js::from_value(input)?;
-        let values = js::typed(values, self.inner.telemetry_schema());
+        let values = js::raw(values);
         let out = self
             .inner
             .send_telemetry(SendTelemetry {
-                values: &values,
+                values: (&values).into(),
                 timestamp_us: timestamp_us.map(us),
                 now_us: us(now_us),
             })
@@ -352,11 +352,11 @@ impl Core {
     pub fn send_action(&mut self, input: JsValue) -> Result<JsValue, JsError> {
         let SendValuesInput { values, timestamp_us, in_reply_to_ts_us, now_us } =
             js::from_value(input)?;
-        let values = js::typed(values, self.inner.action_schema());
+        let values = js::raw(values);
         let out = self
             .inner
             .send_action(SendAction {
-                values: &values,
+                values: (&values).into(),
                 timestamp_us: timestamp_us.map(us),
                 in_reply_to_ts_us: in_reply_to_ts_us.map(us),
                 now_us: us(now_us),

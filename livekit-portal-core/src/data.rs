@@ -48,8 +48,49 @@ pub struct DataPublisher {
     warned_unknown_keys: HashSet<String>,
 }
 
+/// The values of one send, as the caller holds them.
+///
+/// Rust callers build `Typed` maps, where each variant is checked against
+/// the declared dtype and is in range by construction. Bindings for
+/// languages with a single number type (Python, JS) pass `Raw` numbers
+/// straight through, so the encoder sees the original value and can report
+/// one that had to be clamped.
+#[derive(Debug, Clone, Copy)]
+pub enum SendValues<'a> {
+    Typed(&'a HashMap<String, TypedValue>),
+    Raw(&'a HashMap<String, f64>),
+}
+
+impl<'a> From<&'a HashMap<String, TypedValue>> for SendValues<'a> {
+    fn from(values: &'a HashMap<String, TypedValue>) -> Self {
+        SendValues::Typed(values)
+    }
+}
+
+impl<'a> From<&'a HashMap<String, f64>> for SendValues<'a> {
+    fn from(values: &'a HashMap<String, f64>) -> Self {
+        SendValues::Raw(values)
+    }
+}
+
+impl SendValues<'_> {
+    fn keys(&self) -> Box<dyn Iterator<Item = &String> + '_> {
+        match self {
+            SendValues::Typed(m) => Box::new(m.keys()),
+            SendValues::Raw(m) => Box::new(m.keys()),
+        }
+    }
+
+    fn get(&self, name: &str) -> Option<f64> {
+        match self {
+            SendValues::Typed(m) => m.get(name).map(|v| v.as_f64()),
+            SendValues::Raw(m) => m.get(name).copied(),
+        }
+    }
+}
+
 pub struct SendMap<'a> {
-    pub values: &'a HashMap<String, TypedValue>,
+    pub values: SendValues<'a>,
     pub timestamp_us: u64,
     pub in_reply_to_ts_us: Option<u64>,
 }
@@ -82,18 +123,21 @@ impl DataPublisher {
         }
     }
 
-    /// Encode from a map of typed values, reordering to declared field
-    /// order. Missing fields inherit their last sent value (0.0 if never
-    /// sent). Keys absent from the schema are logged once per key, then
-    /// ignored.
+    /// Encode from a map of values, reordering to declared field order.
+    /// Missing fields inherit their last sent value (0.0 if never sent).
+    /// Keys absent from the schema are logged once per key, then ignored.
     ///
-    /// Each value's `TypedValue` variant must match the declared dtype for
-    /// its field; a mismatch returns `PortalError::DtypeMismatch` and
-    /// nothing is encoded, so a caller bug fails loud instead of silently
-    /// round-tripping through an unintended cast.
+    /// In a `Typed` map each `TypedValue` variant must match the declared
+    /// dtype for its field; a mismatch returns `PortalError::DtypeMismatch`
+    /// and nothing is encoded, so a caller bug fails loud instead of
+    /// silently round-tripping through an unintended cast. A `Raw` map has
+    /// no variants to check: each number is cast to the declared dtype, and
+    /// one that does not fit is clamped and logged once per field.
     pub fn send_map(&mut self, input: SendMap<'_>) -> PortalResult<Encoded> {
         let SendMap { values, timestamp_us, in_reply_to_ts_us } = input;
-        self.check_dtypes(values)?;
+        if let SendValues::Typed(typed) = values {
+            self.check_dtypes(typed)?;
+        }
         self.warn_unknown_keys(values);
         apply_carry_forward(&self.schema, &mut self.last_values, values);
         let out = match self.stream {
@@ -139,9 +183,9 @@ impl DataPublisher {
         Ok(())
     }
 
-    fn warn_unknown_keys(&mut self, map: &HashMap<String, TypedValue>) {
+    fn warn_unknown_keys(&mut self, values: SendValues<'_>) {
         // Small schemas make a linear scan faster than a HashSet lookup.
-        for key in map.keys() {
+        for key in values.keys() {
             if self.schema.iter().any(|f| &f.name == key) {
                 continue;
             }
@@ -172,11 +216,12 @@ impl DataPublisher {
 
 /// Update `last` in place with values from `map` for each declared field,
 /// leaving other slots untouched (carry-forward). Typed values are
-/// lossless-widened to `f64` on the way in.
-fn apply_carry_forward(schema: &[FieldSpec], last: &mut [f64], map: &HashMap<String, TypedValue>) {
+/// lossless-widened to `f64` on the way in. Raw values are stored as sent,
+/// so the encoder is what clamps them.
+fn apply_carry_forward(schema: &[FieldSpec], last: &mut [f64], values: SendValues<'_>) {
     for (i, field) in schema.iter().enumerate() {
-        if let Some(v) = map.get(&field.name) {
-            last[i] = v.as_f64();
+        if let Some(v) = values.get(&field.name) {
+            last[i] = v;
         }
     }
 }
@@ -238,19 +283,19 @@ mod tests {
 
         let m: HashMap<String, TypedValue> =
             [("j1".to_string(), TypedValue::F64(1.0))].into_iter().collect();
-        apply_carry_forward(&schema, &mut last, &m);
+        apply_carry_forward(&schema, &mut last, (&m).into());
         assert_eq!(last, vec![1.0, 0.0, 0.0], "unsent fields start at seed (0.0)");
 
         let m: HashMap<String, TypedValue> =
             [("j2".to_string(), TypedValue::F64(2.5))].into_iter().collect();
-        apply_carry_forward(&schema, &mut last, &m);
+        apply_carry_forward(&schema, &mut last, (&m).into());
         assert_eq!(last, vec![1.0, 2.5, 0.0], "j1 carries forward; j2 updates; j3 still at seed");
 
         let m: HashMap<String, TypedValue> =
             [("j1".to_string(), TypedValue::F64(-1.0)), ("j3".to_string(), TypedValue::F64(7.0))]
                 .into_iter()
                 .collect();
-        apply_carry_forward(&schema, &mut last, &m);
+        apply_carry_forward(&schema, &mut last, (&m).into());
         assert_eq!(last, vec![-1.0, 2.5, 7.0], "j2 carries forward when omitted; others update");
     }
 
@@ -293,7 +338,7 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        apply_carry_forward(&schema, &mut last, &m);
+        apply_carry_forward(&schema, &mut last, (&m).into());
         assert_eq!(last, vec![0.5, 1.0, 3.0]);
     }
 
@@ -303,7 +348,7 @@ mod tests {
         let mut publisher = DataPublisher::new(&schema, DataStream::State);
         let good = HashMap::from([("a".to_string(), TypedValue::F64(1.0))]);
         publisher
-            .send_map(SendMap { values: &good, timestamp_us: 1, in_reply_to_ts_us: None })
+            .send_map(SendMap { values: (&good).into(), timestamp_us: 1, in_reply_to_ts_us: None })
             .unwrap();
         let bad = HashMap::from([
             ("a".to_string(), TypedValue::F64(9.0)),
@@ -311,7 +356,11 @@ mod tests {
         ]);
         assert!(
             publisher
-                .send_map(SendMap { values: &bad, timestamp_us: 2, in_reply_to_ts_us: None })
+                .send_map(SendMap {
+                    values: (&bad).into(),
+                    timestamp_us: 2,
+                    in_reply_to_ts_us: None
+                })
                 .is_err()
         );
         assert_eq!(publisher.last_values, vec![1.0, 0.0]);
@@ -324,7 +373,11 @@ mod tests {
         let mut publisher = DataPublisher::new(&schema, DataStream::Action);
         let values = HashMap::from([("u8".to_string(), TypedValue::U8(200))]);
         let first = publisher
-            .send_map(SendMap { values: &values, timestamp_us: 10, in_reply_to_ts_us: Some(7) })
+            .send_map(SendMap {
+                values: (&values).into(),
+                timestamp_us: 10,
+                in_reply_to_ts_us: Some(7),
+            })
             .unwrap();
         let (ts, reply, decoded) = deserialize_action(&first.payload, fp, &schema).ok().unwrap();
         assert_eq!((ts, reply), (10, Some(7)));
@@ -332,11 +385,61 @@ mod tests {
 
         let mut state = DataPublisher::new(&schema, DataStream::State);
         let out = state
-            .send_map(SendMap { values: &values, timestamp_us: 3, in_reply_to_ts_us: None })
+            .send_map(SendMap {
+                values: (&values).into(),
+                timestamp_us: 3,
+                in_reply_to_ts_us: None,
+            })
             .unwrap();
         let (ts, decoded) =
             deserialize_values(&out.payload, schema_fingerprint(&schema), &schema).ok().unwrap();
         assert_eq!(ts, 3);
         assert_eq!(decoded, out.wire_values);
+    }
+
+    #[test]
+    fn raw_values_out_of_range_are_clamped_and_reported() {
+        let schema = vec![
+            FieldSpec::new("mode", DType::I8),
+            FieldSpec::new("level", DType::U8),
+            FieldSpec::new("on", DType::Bool),
+            FieldSpec::new("limit", DType::I8),
+        ];
+        let mut publisher = DataPublisher::new(&schema, DataStream::State);
+        let values = HashMap::from([
+            ("mode".to_string(), 9999.0),
+            ("level".to_string(), -1.0),
+            ("on".to_string(), f64::NAN),
+            ("limit".to_string(), 127.0),
+        ]);
+        let out = publisher
+            .send_map(SendMap {
+                values: (&values).into(),
+                timestamp_us: 1,
+                in_reply_to_ts_us: None,
+            })
+            .unwrap();
+        assert_eq!(out.wire_values, vec![127.0, 0.0, 0.0, 127.0]);
+        let (_, decoded) =
+            deserialize_values(&out.payload, schema_fingerprint(&schema), &schema).ok().unwrap();
+        assert_eq!(decoded, out.wire_values);
+        // The boundary value fits, so only the first three fields are reported.
+        assert_eq!(publisher.warned_saturated, HashSet::from([0, 1, 2]));
+    }
+
+    #[test]
+    fn raw_values_skip_the_variant_check() {
+        let schema = vec![FieldSpec::new("on", DType::Bool), FieldSpec::new("mode", DType::I8)];
+        let mut publisher = DataPublisher::new(&schema, DataStream::State);
+        let values = HashMap::from([("on".to_string(), 1.0), ("mode".to_string(), 3.0)]);
+        let out = publisher
+            .send_map(SendMap {
+                values: (&values).into(),
+                timestamp_us: 1,
+                in_reply_to_ts_us: None,
+            })
+            .unwrap();
+        assert_eq!(out.wire_values, vec![1.0, 3.0]);
+        assert!(publisher.warned_saturated.is_empty());
     }
 }

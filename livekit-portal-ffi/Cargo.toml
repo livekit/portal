@@ -15,7 +15,7 @@ path = "uniffi-bindgen.rs"
 
 [dependencies]
 livekit-portal = { path = "../livekit-portal" }
-uniffi = { version = "0.32.2", features = ["cli", "tokio"] }
+uniffi = { version = "0.33.0", features = ["cli", "tokio"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "macros"] }
 thiserror = { workspace = true }
 parking_lot = { workspace = true }

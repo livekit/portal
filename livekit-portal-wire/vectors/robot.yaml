@@ -1,0 +1,41 @@
+version: 2
+meta: { description: "Golden vector robot" }
+
+state:
+  - group: arm.left
+    rate: 30
+    fields:
+      - { name: j1, dtype: f32, meta: { unit: rad } }
+      - { name: j2, dtype: f32 }
+  - group: base
+    rate: 10
+    max_age_ms: 300
+    stall_behavior: hold
+    fields: [{ name: vx, dtype: f64 }, { name: wz, dtype: f64 }]
+  - group: io
+    rate: 1
+    fields:
+      - { name: estop, dtype: bool }
+      - { name: led, dtype: u8 }
+      - { name: trim, dtype: i8 }
+      - { name: ticks, dtype: u16 }
+      - { name: offset, dtype: i32 }
+      - { name: counter, dtype: u32 }
+      - { name: temp, dtype: i16 }
+      - { name: volts, dtype: f32 }
+
+action:
+  - group: arm.left
+    rate: 30
+    max_age_ms: 100
+    fields: [{ name: j1_cmd, dtype: f32 }, { name: j2_cmd, dtype: f32 }]
+
+videos:
+  - { name: front, codec: h264, rate: 30 }
+
+views:
+  - { name: policy, rate: 10, include: [arm.left, front] }
+
+rpcs:
+  - name: move_to
+    params: { type: object, properties: { x: { type: number } } }

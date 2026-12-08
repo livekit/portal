@@ -33,7 +33,7 @@ echo "updated $REPO_ROOT/js/package.json"
 
 # Every crate (livekit-portal-core, livekit-portal, livekit-portal-ffi, js/wasm) inherits the
 # workspace version; fail loudly if one stops doing so and would be skipped.
-for crate in livekit-portal-core livekit-portal livekit-portal-ffi js/wasm; do
+for crate in livekit-portal-wire livekit-portal-core livekit-portal livekit-portal-ffi; do
     if ! grep -q '^version = { workspace = true }' "$REPO_ROOT/$crate/Cargo.toml"; then
         echo "error: $crate/Cargo.toml does not inherit the workspace version" >&2
         exit 1

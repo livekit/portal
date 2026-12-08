@@ -1,0 +1,13 @@
+[package]
+name = "livekit-portal-wire"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+description = "LiveKit Portal's wire format: the robot yaml, the packed group encoding and the track names"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde-saphyr = "2"
+serde_json = "1"
+sha2 = "0.10"
+thiserror = { workspace = true }

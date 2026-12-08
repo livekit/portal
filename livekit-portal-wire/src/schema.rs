@@ -1,0 +1,965 @@
+// Copyright 2026 LiveKit, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::HashSet;
+
+use serde::Deserialize;
+
+use crate::dtype::DType;
+use crate::encoding::payload_len;
+use crate::names::GroupKind;
+
+pub const SCHEMA_VERSION: u32 = 2;
+/// Largest yaml a data blob holds.
+pub const MAX_YAML_BYTES: usize = 50_000;
+pub const DEFAULT_VIEW: &str = "default";
+const DEFAULT_GROUP: &str = "default";
+const DEFAULT_RATE: f64 = 30.0;
+const MAX_TRACK_NAME_LEN: usize = 256;
+const RESERVED_RPC_PREFIX: &str = "portal.";
+
+/// Free-form data Portal carries and never reads.
+pub type Meta = serde_json::Map<String, serde_json::Value>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum SchemaError {
+    #[error("yaml parse error: {0}")]
+    Parse(String),
+    #[error("unsupported schema version {got}; this build supports version {supported}")]
+    UnsupportedVersion { got: u32, supported: u32 },
+    #[error("the yaml is {bytes} bytes, over the {max} byte limit of a data blob")]
+    TooLarge { bytes: usize, max: usize },
+    #[error("invalid schema: {0}")]
+    Invalid(String),
+}
+
+fn invalid<T>(message: String) -> Result<T, SchemaError> {
+    Err(SchemaError::Invalid(message))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Codec {
+    H264,
+    Vp8,
+    Vp9,
+    Av1,
+    H265,
+}
+
+impl Codec {
+    pub fn name(self) -> &'static str {
+        match self {
+            Codec::H264 => "h264",
+            Codec::Vp8 => "vp8",
+            Codec::Vp9 => "vp9",
+            Codec::Av1 => "av1",
+            Codec::H265 => "h265",
+        }
+    }
+}
+
+/// What a view does with a stream whose newest sample is past its `max_age`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StallBehavior {
+    /// Skip the observation.
+    #[default]
+    Drop,
+    /// Deliver the old sample, marked as held.
+    Hold,
+    /// Deliver the observation without it, marked as omitted.
+    Omit,
+}
+
+impl StallBehavior {
+    pub fn name(self) -> &'static str {
+        match self {
+            StallBehavior::Drop => "drop",
+            StallBehavior::Hold => "hold",
+            StallBehavior::Omit => "omit",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Field {
+    pub name: String,
+    pub dtype: DType,
+    pub meta: Meta,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Group {
+    pub name: String,
+    pub rate: f64,
+    /// `None` means two periods.
+    pub max_age_ms: Option<u32>,
+    pub stall_behavior: StallBehavior,
+    pub fields: Vec<Field>,
+    pub meta: Meta,
+}
+
+impl Group {
+    pub fn period_us(&self) -> u64 {
+        period_us(self.rate)
+    }
+
+    pub fn max_age_us(&self) -> u64 {
+        max_age_us(self.max_age_ms, self.rate)
+    }
+
+    /// Bytes of one state sample. An action sample is 8 more.
+    pub fn payload_len(&self) -> usize {
+        payload_len(&self.fields)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Video {
+    pub name: String,
+    pub codec: Codec,
+    pub rate: f64,
+    pub max_age_ms: Option<u32>,
+    pub stall_behavior: StallBehavior,
+    pub max_bitrate_kbps: Option<u32>,
+    pub simulcast: bool,
+    pub screencast: bool,
+    /// `(width, height)`
+    pub resolution: Option<(u32, u32)>,
+    pub meta: Meta,
+}
+
+impl Video {
+    pub fn period_us(&self) -> u64 {
+        period_us(self.rate)
+    }
+
+    pub fn max_age_us(&self) -> u64 {
+        max_age_us(self.max_age_ms, self.rate)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct View {
+    pub name: String,
+    pub rate: f64,
+    pub include: Vec<String>,
+    /// `None` is the first state group, or the first camera in a view of
+    /// cameras.
+    pub tick: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rpc {
+    pub name: String,
+    /// JSON Schema of the payload.
+    pub params: Option<serde_json::Value>,
+    pub meta: Meta,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RobotSchema {
+    pub meta: Meta,
+    pub state: Vec<Group>,
+    pub action: Vec<Group>,
+    /// Never part of a view.
+    pub telemetry: Vec<Field>,
+    pub videos: Vec<Video>,
+    pub views: Vec<View>,
+    pub rpcs: Vec<Rpc>,
+}
+
+impl RobotSchema {
+    pub fn parse(yaml: &str) -> Result<Self, SchemaError> {
+        if yaml.len() > MAX_YAML_BYTES {
+            return Err(SchemaError::TooLarge { bytes: yaml.len(), max: MAX_YAML_BYTES });
+        }
+        let parse_error = |e: serde_saphyr::Error| SchemaError::Parse(e.to_string());
+        let RawVersion { version } = serde_saphyr::from_str(yaml).map_err(parse_error)?;
+        if version != SCHEMA_VERSION {
+            return Err(SchemaError::UnsupportedVersion {
+                got: version,
+                supported: SCHEMA_VERSION,
+            });
+        }
+        let raw: RawConfig = serde_saphyr::from_str(yaml).map_err(parse_error)?;
+        Self::try_from(raw)
+    }
+
+    pub fn state_group(&self, name: &str) -> Option<&Group> {
+        self.state.iter().find(|g| g.name == name)
+    }
+
+    pub fn action_group(&self, name: &str) -> Option<&Group> {
+        self.action.iter().find(|g| g.name == name)
+    }
+
+    pub fn video(&self, name: &str) -> Option<&Video> {
+        self.videos.iter().find(|v| v.name == name)
+    }
+
+    pub fn view(&self, name: &str) -> Option<&View> {
+        self.views.iter().find(|v| v.name == name)
+    }
+
+    pub fn validate_view(&self, view: &View) -> Result<(), SchemaError> {
+        let context = format!("view '{}'", view.name);
+        check_name(&view.name, &context)?;
+        check_rate(view.rate, &context)?;
+        if view.include.is_empty() {
+            return invalid(format!("{context}: `include` is empty"));
+        }
+        let mut seen = HashSet::new();
+        for entry in &view.include {
+            if self.state_group(entry).is_none() && self.video(entry).is_none() {
+                return invalid(format!(
+                    "{context}: '{entry}' is neither a state group nor a camera"
+                ));
+            }
+            if !seen.insert(entry) {
+                return invalid(format!("{context}: '{entry}' is included twice"));
+            }
+        }
+        if let Some(tick) = view.tick.as_ref().filter(|tick| !view.include.contains(tick)) {
+            return invalid(format!("{context}: `tick` is '{tick}', which is not in `include`"));
+        }
+        Ok(())
+    }
+
+    /// Rates, staleness, views, RPCs and `meta` are not compared.
+    pub fn wire_differences(&self, other: &RobotSchema) -> Vec<String> {
+        let mut out = Vec::new();
+        diff_groups("state", &self.state, &other.state, &mut out);
+        diff_groups("action", &self.action, &other.action, &mut out);
+        if signature(&self.telemetry) != signature(&other.telemetry) {
+            out.push("telemetry: fields differ".to_string());
+        }
+        out
+    }
+}
+
+impl RobotSchema {
+    /// Defaults filled in; a binding builds its schema types from this.
+    pub fn to_json(&self) -> serde_json::Value {
+        use serde_json::json;
+        let field = |f: &Field| json!({ "name": f.name, "dtype": f.dtype.name(), "meta": f.meta });
+        let group = |g: &Group| {
+            json!({
+                "name": g.name,
+                "rate": g.rate,
+                "max_age_ms": g.max_age_us() as f64 / 1000.0,
+                "stall_behavior": g.stall_behavior.name(),
+                "fields": g.fields.iter().map(field).collect::<Vec<_>>(),
+                "meta": g.meta,
+            })
+        };
+        let video = |v: &Video| {
+            json!({
+                "name": v.name,
+                "codec": v.codec.name(),
+                "rate": v.rate,
+                "max_age_ms": v.max_age_us() as f64 / 1000.0,
+                "stall_behavior": v.stall_behavior.name(),
+                "max_bitrate_kbps": v.max_bitrate_kbps,
+                "simulcast": v.simulcast,
+                "screencast": v.screencast,
+                "width": v.resolution.map(|r| r.0),
+                "height": v.resolution.map(|r| r.1),
+                "meta": v.meta,
+            })
+        };
+        let view = |v: &View| json!({ "name": v.name, "rate": v.rate, "include": v.include, "tick": v.tick });
+        let rpc = |r: &Rpc| {
+            json!({
+                "name": r.name,
+                "params": r.params,
+                "meta": r.meta,
+            })
+        };
+        json!({
+            "version": SCHEMA_VERSION,
+            "meta": self.meta,
+            "state": self.state.iter().map(group).collect::<Vec<_>>(),
+            "action": self.action.iter().map(group).collect::<Vec<_>>(),
+            "telemetry": self.telemetry.iter().map(field).collect::<Vec<_>>(),
+            "videos": self.videos.iter().map(video).collect::<Vec<_>>(),
+            "views": self.views.iter().map(view).collect::<Vec<_>>(),
+            "rpcs": self.rpcs.iter().map(rpc).collect::<Vec<_>>(),
+        })
+    }
+
+    pub fn rpc_tools(&self) -> serde_json::Value {
+        let tools = self.rpcs.iter().map(|rpc| {
+            let description = rpc.meta.get("description").and_then(|d| d.as_str()).unwrap_or("");
+            let empty = serde_json::json!({ "type": "object", "properties": {} });
+            serde_json::json!({
+                "name": rpc.name,
+                "description": description,
+                "parameters": rpc.params.clone().unwrap_or(empty),
+            })
+        });
+        serde_json::Value::Array(tools.collect())
+    }
+}
+
+fn signature(fields: &[Field]) -> Vec<(&str, DType)> {
+    fields.iter().map(|f| (f.name.as_str(), f.dtype)).collect()
+}
+
+fn diff_groups(kind: &str, ours: &[Group], theirs: &[Group], out: &mut Vec<String>) {
+    for group in ours {
+        match theirs.iter().find(|g| g.name == group.name) {
+            None => out.push(format!("{kind} group '{}': missing on the other side", group.name)),
+            Some(other) if signature(&group.fields) != signature(&other.fields) => {
+                out.push(format!("{kind} group '{}': fields differ", group.name));
+            }
+            Some(_) => {}
+        }
+    }
+    for group in theirs {
+        if !ours.iter().any(|g| g.name == group.name) {
+            out.push(format!("{kind} group '{}': only on the other side", group.name));
+        }
+    }
+}
+
+fn period_us(rate: f64) -> u64 {
+    (1e6 / rate).round() as u64
+}
+
+fn max_age_us(max_age_ms: Option<u32>, rate: f64) -> u64 {
+    max_age_ms.map_or(2 * period_us(rate), |ms| u64::from(ms) * 1000)
+}
+
+#[derive(Deserialize)]
+struct RawVersion {
+    version: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfig {
+    #[expect(dead_code, reason = "the key must be accepted here; `RawVersion` reads it")]
+    version: u32,
+    #[serde(default)]
+    meta: Meta,
+    #[serde(default)]
+    state: Vec<RawEntry>,
+    #[serde(default)]
+    action: Vec<RawEntry>,
+    #[serde(default)]
+    telemetry: Vec<RawField>,
+    #[serde(default)]
+    videos: Vec<RawVideo>,
+    /// Absent means one view of everything; `[]` means none.
+    #[serde(default)]
+    views: Option<Vec<RawView>>,
+    #[serde(default)]
+    rpcs: Vec<RawRpc>,
+}
+
+/// A group, or a bare field of the flat form.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEntry {
+    group: Option<String>,
+    rate: Option<f64>,
+    max_age_ms: Option<u32>,
+    stall_behavior: Option<StallBehavior>,
+    fields: Option<Vec<RawField>>,
+    #[serde(default)]
+    meta: Meta,
+    name: Option<String>,
+    dtype: Option<DType>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawField {
+    name: String,
+    dtype: DType,
+    #[serde(default)]
+    meta: Meta,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawVideo {
+    name: String,
+    codec: Codec,
+    rate: Option<f64>,
+    max_age_ms: Option<u32>,
+    stall_behavior: Option<StallBehavior>,
+    max_bitrate_kbps: Option<u32>,
+    #[serde(default)]
+    simulcast: bool,
+    #[serde(default)]
+    screencast: bool,
+    width: Option<u32>,
+    height: Option<u32>,
+    #[serde(default)]
+    meta: Meta,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawView {
+    name: String,
+    rate: f64,
+    include: Vec<String>,
+    tick: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRpc {
+    name: String,
+    params: Option<serde_json::Value>,
+    #[serde(default)]
+    meta: Meta,
+}
+
+impl TryFrom<RawConfig> for RobotSchema {
+    type Error = SchemaError;
+
+    fn try_from(raw: RawConfig) -> Result<Self, SchemaError> {
+        let mut config = RobotSchema {
+            meta: raw.meta,
+            state: groups(GroupKind::State, raw.state)?,
+            action: groups(GroupKind::Action, raw.action)?,
+            telemetry: fields("telemetry", raw.telemetry)?,
+            videos: raw.videos.into_iter().map(Video::try_from).collect::<Result<_, _>>()?,
+            views: Vec::new(),
+            rpcs: raw.rpcs.into_iter().map(Rpc::try_from).collect::<Result<_, _>>()?,
+        };
+        check_unique(config.videos.iter().map(|v| &v.name), "videos")?;
+        check_unique(config.rpcs.iter().map(|r| &r.name), "rpcs")?;
+        if let Some(video) = config.videos.iter().find(|v| config.state_group(&v.name).is_some()) {
+            return invalid(format!(
+                "'{}' names both a camera and a state group; a view could not tell them apart",
+                video.name
+            ));
+        }
+        let Some(views) = raw.views else {
+            let first_rate =
+                config.state.first().map(|g| g.rate).or(config.videos.first().map(|v| v.rate));
+            if let Some(rate) = first_rate {
+                let include = config
+                    .state
+                    .iter()
+                    .map(|g| g.name.clone())
+                    .chain(config.videos.iter().map(|v| v.name.clone()))
+                    .collect();
+                config.views =
+                    vec![View { name: DEFAULT_VIEW.to_string(), rate, include, tick: None }];
+            }
+            return Ok(config);
+        };
+        let views: Vec<View> = views
+            .into_iter()
+            .map(|v| View { name: v.name, rate: v.rate, include: v.include, tick: v.tick })
+            .collect();
+        check_unique(views.iter().map(|v| &v.name), "views")?;
+        for view in &views {
+            config.validate_view(view)?;
+        }
+        config.views = views;
+        Ok(config)
+    }
+}
+
+fn groups(group_kind: GroupKind, entries: Vec<RawEntry>) -> Result<Vec<Group>, SchemaError> {
+    let kind = match group_kind {
+        GroupKind::State => "state",
+        GroupKind::Action => "action",
+    };
+    let flat = entries.iter().filter(|e| e.group.is_none()).count();
+    if flat != 0 && flat != entries.len() {
+        return invalid(format!("{kind}: mixes groups with bare fields; use one form"));
+    }
+    let groups = if flat == 0 {
+        entries
+            .into_iter()
+            .map(|entry| {
+                let name = entry.group.unwrap_or_default();
+                let context = format!("{kind} group '{name}'");
+                // The name ends a track name, so it is kept to characters
+                // that are safe there. Dots are namespaces (`arm.left`).
+                let segment_ok = |s: &str| {
+                    !s.is_empty()
+                        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                };
+                if !name.split('.').all(segment_ok) {
+                    return invalid(format!(
+                        "{context}: a group name is letters, digits, `_` and `-`, in segments \
+                         separated by dots"
+                    ));
+                }
+                if "portal.action.".len() + name.len() > MAX_TRACK_NAME_LEN {
+                    return invalid(format!("{context}: the name is too long for a track name"));
+                }
+                if entry.name.is_some() || entry.dtype.is_some() {
+                    return invalid(format!("{context}: `name` and `dtype` belong under `fields`"));
+                }
+                let rate = entry.rate.unwrap_or(DEFAULT_RATE);
+                check_rate(rate, &context)?;
+                let fields = fields(&context, entry.fields.unwrap_or_default())?;
+                if fields.is_empty() {
+                    return invalid(format!("{context}: has no fields"));
+                }
+                if group_kind == GroupKind::Action && entry.stall_behavior.is_some() {
+                    return invalid(format!(
+                        "{context}: `stall_behavior` is for state groups and cameras; \
+                         an action past `max_age_ms` is never run"
+                    ));
+                }
+                Ok(Group {
+                    name,
+                    rate,
+                    max_age_ms: check_max_age(entry.max_age_ms, &context)?,
+                    stall_behavior: entry.stall_behavior.unwrap_or_default(),
+                    fields,
+                    meta: entry.meta,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        let mut raw_fields = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let extra = entry.rate.is_some()
+                || entry.max_age_ms.is_some()
+                || entry.stall_behavior.is_some()
+                || entry.fields.is_some();
+            let (Some(name), Some(dtype), false) = (entry.name, entry.dtype, extra) else {
+                return invalid(format!(
+                    "{kind}: a bare field takes `name`, `dtype` and `meta`; anything else needs \
+                     a `group`"
+                ));
+            };
+            raw_fields.push(RawField { name, dtype, meta: entry.meta });
+        }
+        vec![Group {
+            name: DEFAULT_GROUP.to_string(),
+            rate: DEFAULT_RATE,
+            max_age_ms: None,
+            stall_behavior: StallBehavior::default(),
+            fields: fields(kind, raw_fields)?,
+            meta: Meta::new(),
+        }]
+    };
+    check_unique(groups.iter().map(|g| &g.name), kind)?;
+    // `send_state` and `send_action` take one flat map, so a field name
+    // must identify its group.
+    check_unique(
+        groups.iter().flat_map(|g| &g.fields).map(|f| &f.name),
+        &format!("{kind} fields"),
+    )?;
+    Ok(groups)
+}
+
+fn fields(context: &str, raw: Vec<RawField>) -> Result<Vec<Field>, SchemaError> {
+    let fields = raw
+        .into_iter()
+        .map(|f| {
+            check_name(&f.name, &format!("{context}: field"))?;
+            Ok(Field { name: f.name, dtype: f.dtype, meta: f.meta })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    check_unique(fields.iter().map(|f| &f.name), context)?;
+    Ok(fields)
+}
+
+impl TryFrom<RawVideo> for Video {
+    type Error = SchemaError;
+
+    fn try_from(raw: RawVideo) -> Result<Self, SchemaError> {
+        let context = format!("video '{}'", raw.name);
+        check_name(&raw.name, "video")?;
+        let rate = raw.rate.unwrap_or(DEFAULT_RATE);
+        check_rate(rate, &context)?;
+        let resolution = match (raw.width, raw.height) {
+            (Some(width), Some(height))
+                if width > 0 && height > 0 && width % 2 == 0 && height % 2 == 0 =>
+            {
+                Some((width, height))
+            }
+            (None, None) => None,
+            _ => {
+                return invalid(format!(
+                    "{context}: give `width` and `height` together, both even and above 0"
+                ));
+            }
+        };
+        if raw.max_bitrate_kbps == Some(0) {
+            return invalid(format!("{context}: `max_bitrate_kbps` must be above 0"));
+        }
+        Ok(Video {
+            name: raw.name,
+            codec: raw.codec,
+            rate,
+            max_age_ms: check_max_age(raw.max_age_ms, &context)?,
+            stall_behavior: raw.stall_behavior.unwrap_or_default(),
+            max_bitrate_kbps: raw.max_bitrate_kbps,
+            simulcast: raw.simulcast,
+            screencast: raw.screencast,
+            resolution,
+            meta: raw.meta,
+        })
+    }
+}
+
+impl TryFrom<RawRpc> for Rpc {
+    type Error = SchemaError;
+
+    fn try_from(raw: RawRpc) -> Result<Self, SchemaError> {
+        check_name(&raw.name, "rpc")?;
+        if raw.name.starts_with(RESERVED_RPC_PREFIX) {
+            return invalid(format!(
+                "rpc '{}': names starting with `portal.` are reserved",
+                raw.name
+            ));
+        }
+        if raw.params.as_ref().is_some_and(|p| !p.is_object()) {
+            return invalid(format!("rpc '{}': `params` must be a JSON Schema object", raw.name));
+        }
+        Ok(Rpc { name: raw.name, params: raw.params, meta: raw.meta })
+    }
+}
+
+fn check_name(name: &str, context: &str) -> Result<(), SchemaError> {
+    if name.is_empty() {
+        return invalid(format!("{context}: a name is empty"));
+    }
+    Ok(())
+}
+
+fn check_rate(rate: f64, context: &str) -> Result<(), SchemaError> {
+    if !(rate.is_finite() && rate > 0.0) {
+        return invalid(format!("{context}: `rate` must be above 0"));
+    }
+    Ok(())
+}
+
+fn check_max_age(max_age_ms: Option<u32>, context: &str) -> Result<Option<u32>, SchemaError> {
+    if max_age_ms == Some(0) {
+        return invalid(format!("{context}: `max_age_ms` must be above 0"));
+    }
+    Ok(max_age_ms)
+}
+
+fn check_unique<'a>(
+    names: impl Iterator<Item = &'a String>,
+    context: &str,
+) -> Result<(), SchemaError> {
+    let mut seen = HashSet::new();
+    for name in names {
+        if !seen.insert(name) {
+            return invalid(format!("{context}: '{name}' is declared twice"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FULL: &str = r#"
+version: 2
+meta: { description: "SO-101 arm on a wheeled base" }
+
+state:
+  - group: arm.left
+    rate: 30
+    fields:
+      - { name: j1, dtype: f32, meta: { unit: rad, min: -3.14, max: 3.14 } }
+      - { name: j2, dtype: f32 }
+  - group: base
+    rate: 10
+    max_age_ms: 300
+    stall_behavior: hold
+    fields: [{ name: vx, dtype: f32 }, { name: wz, dtype: f32 }]
+
+action:
+  - group: arm.left
+    rate: 30
+    max_age_ms: 100
+    fields: [{ name: j1, dtype: f32 }, { name: j2, dtype: f32 }]
+
+videos:
+  - { name: front, codec: h264, rate: 30 }
+  - { name: wrist, codec: h264, rate: 15 }
+
+views:
+  - { name: policy, rate: 10, include: [arm.left, front, wrist] }
+  - { name: nav, rate: 5, include: [base, front] }
+
+rpcs:
+  - name: move_to
+    params: { type: object, properties: { x: { type: number }, y: { type: number } } }
+    meta: { description: "Move the end effector to (x, y), metres." }
+  - name: set_joint_limits
+"#;
+
+    fn err(yaml: &str) -> String {
+        RobotSchema::parse(yaml).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn parses_the_full_example() {
+        let config = RobotSchema::parse(FULL).unwrap();
+        assert_eq!(config.meta["description"], "SO-101 arm on a wheeled base");
+
+        let arm = config.state_group("arm.left").unwrap();
+        assert_eq!((arm.rate, arm.payload_len()), (30.0, 8));
+        assert_eq!(arm.max_age_us(), 66_666);
+        assert_eq!(arm.stall_behavior, StallBehavior::Drop);
+        assert_eq!(arm.fields[0].meta["unit"], "rad");
+
+        let base = config.state_group("base").unwrap();
+        assert_eq!((base.max_age_us(), base.stall_behavior), (300_000, StallBehavior::Hold));
+        assert_eq!(config.action_group("arm.left").unwrap().max_age_us(), 100_000);
+        assert_eq!(config.video("wrist").unwrap().rate, 15.0);
+        assert_eq!(config.view("nav").unwrap().include, ["base", "front"]);
+
+        let move_to = &config.rpcs[0];
+        assert_eq!(move_to.params.as_ref().unwrap()["type"], "object");
+        assert!(config.rpcs[1].params.is_none());
+    }
+
+    #[test]
+    fn no_views_means_one_view_of_everything() {
+        let config = RobotSchema::parse(
+            "version: 2\n\
+             state:\n  - { group: base, rate: 10, fields: [{ name: vx, dtype: f32 }] }\n\
+             videos:\n  - { name: front, codec: vp8 }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.views,
+            [View {
+                name: DEFAULT_VIEW.into(),
+                rate: 10.0,
+                include: vec!["base".into(), "front".into()],
+                tick: None,
+            }]
+        );
+        assert!(RobotSchema::parse("version: 2\n").unwrap().views.is_empty());
+        let none = "version: 2\nstate:\n  - { name: j1, dtype: f32 }\nviews: []\n";
+        assert!(RobotSchema::parse(none).unwrap().views.is_empty());
+    }
+
+    #[test]
+    fn a_flat_field_list_is_one_default_group() {
+        let config = RobotSchema::parse(
+            "version: 2\nstate:\n  - { name: j1, dtype: f32 }\n  - { name: grip, dtype: bool }\n",
+        )
+        .unwrap();
+        let group = &config.state[0];
+        assert_eq!((group.name.as_str(), group.rate, group.payload_len()), ("default", 30.0, 5));
+        assert!(
+            err("version: 2\nstate:\n  - { name: j1, dtype: f32 }\n  - { group: g, fields: [{ name: a, dtype: u8 }] }\n")
+                .contains("mixes groups with bare fields")
+        );
+    }
+
+    #[test]
+    fn other_versions_are_refused_before_their_keys_are_read() {
+        assert!(err("version: 1\nfps: 30\n").contains("unsupported schema version 1"));
+        assert!(err("fps: 30\n").contains("yaml parse error"));
+    }
+
+    #[test]
+    fn invalid_configs_say_why() {
+        let group = |body: &str| format!("version: 2\nstate:\n  - {body}\n");
+        for (yaml, want) in [
+            (group("{ group: 'a b', fields: [{ name: a, dtype: u8 }] }"), "group name is"),
+            (group("{ group: a..b, fields: [{ name: a, dtype: u8 }] }"), "group name is"),
+            (group("{ group: g, rate: 0, fields: [{ name: a, dtype: u8 }] }"), "`rate` must be above 0"),
+            (group("{ group: g, fields: [] }"), "has no fields"),
+            (group("{ group: g, fields: [{ name: a, dtype: f16 }] }"), "unknown variant `f16`, expected one of f64, f32"),
+            (group("{ group: g, stall_behavior: freeze, fields: [{ name: a, dtype: u8 }] }"), "unknown variant `freeze`, expected one of drop, hold, omit"),
+            (group("{ group: g, fields: [{ name: a, dtype: u8 }, { name: a, dtype: u8 }] }"), "'a' is declared twice"),
+            (
+                "version: 2\nstate:\n  - { group: g, fields: [{ name: a, dtype: u8 }] }\n  - { group: h, fields: [{ name: a, dtype: u8 }] }\n".to_string(),
+                "state fields: 'a' is declared twice",
+            ),
+            ("version: 2\nvideos:\n  - { name: cam, codec: mjpeg }\n".to_string(), "unknown variant `mjpeg`, expected one of h264, vp8"),
+            ("version: 2\nvideos:\n  - { name: cam, codec: h264, width: 640 }\n".to_string(), "`width` and `height` together"),
+            ("version: 2\nrpcs:\n  - { name: portal.x }\n".to_string(), "reserved"),
+            ("version: 2\nrpcs:\n  - { name: go, params: 3 }\n".to_string(), "JSON Schema object"),
+            (group("{ group: g, max_age_m: 5, fields: [{ name: a, dtype: u8 }] }"), "max_age_m"),
+            ("version: 2\nobservation_sync: true\n".to_string(), "observation_sync"),
+            (
+                "version: 2\naction:\n  - { group: g, stall_behavior: hold, fields: [{ name: a, dtype: u8 }] }\n".to_string(),
+                "`stall_behavior` is for state groups and cameras",
+            ),
+            (format!("version: 2\n# {}\n", "x".repeat(MAX_YAML_BYTES)), "over the 50000 byte limit"),
+            (group("{ name: a, dtype: u8, rate: 5 }"), "needs a `group`"),
+            (group("{ group: g }"), "has no fields"),
+            (
+                "version: 2\nstate:\n  - { group: g, fields: [{ name: a, dtype: u8 }] }\n  - { group: g, fields: [{ name: b, dtype: u8 }] }\n".to_string(),
+                "'g' is declared twice",
+            ),
+            (group("{ group: a/b, fields: [{ name: a, dtype: u8 }] }"), "a group name is letters"),
+            (group("{ group: g, max_age_ms: 0, fields: [{ name: a, dtype: u8 }] }"), "`max_age_ms` must be above 0"),
+            (
+                "version: 2\nvideos:\n  - { name: cam, codec: vp8, max_bitrate_kbps: 0 }\n".to_string(),
+                "`max_bitrate_kbps` must be above 0",
+            ),
+            (
+                "version: 2\nvideos:\n  - { name: cam, codec: vp8 }\n  - { name: cam, codec: vp8 }\n".to_string(),
+                "videos: 'cam' is declared twice",
+            ),
+            (
+                "version: 2\nstate:\n  - { name: a, dtype: u8 }\nviews:\n  - { name: v, include: [default] }\n".to_string(),
+                "rate",
+            ),
+            (
+                "version: 2\nstate:\n  - { name: a, dtype: u8 }\nviews:\n  - { name: v, rate: 5, include: [default] }\n  - { name: v, rate: 5, include: [default] }\n".to_string(),
+                "views: 'v' is declared twice",
+            ),
+            ("version: 2\nrpcs:\n  - { name: home }\n  - { name: home }\n".to_string(), "rpcs: 'home' is declared twice"),
+            (
+                "version: 2\ntelemetry:\n  - { name: a, dtype: u8 }\n  - { name: a, dtype: u8 }\n".to_string(),
+                "'a' is declared twice",
+            ),
+        ] {
+            let got = err(&yaml);
+            assert!(got.contains(want), "expected '{want}' in '{got}'");
+        }
+    }
+
+    #[test]
+    fn views_must_point_at_something() {
+        let yaml = |view: &str| {
+            format!(
+                "version: 2\n\
+                 state:\n  - {{ group: base, fields: [{{ name: vx, dtype: f32 }}] }}\n\
+                 videos:\n  - {{ name: front, codec: h264 }}\n\
+                 views:\n  - {view}\n"
+            )
+        };
+        assert!(RobotSchema::parse(&yaml("{ name: v, rate: 5, include: [base, front] }")).is_ok());
+        assert!(err(&yaml("{ name: v, rate: 5, include: [arm] }")).contains("'arm' is neither"));
+        assert!(err(&yaml("{ name: v, rate: 5, include: [] }")).contains("`include` is empty"));
+        assert!(
+            err(&yaml("{ name: v, rate: 5, include: [base, base] }")).contains("included twice")
+        );
+        let ticked = yaml("{ name: v, rate: 5, include: [base, front], tick: front }");
+        let ticked = RobotSchema::parse(&ticked).unwrap();
+        assert_eq!(ticked.view("v").unwrap().tick.as_deref(), Some("front"));
+        assert!(
+            err(&yaml("{ name: v, rate: 5, include: [base], tick: front }"))
+                .contains("not in `include`")
+        );
+        let clash = "version: 2\n\
+             state:\n  - { group: front, fields: [{ name: vx, dtype: f32 }] }\n\
+             videos:\n  - { name: front, codec: h264 }\n";
+        assert!(err(clash).contains("names both a camera and a state group"));
+    }
+
+    #[test]
+    fn json_form_fills_in_defaults() {
+        let schema = RobotSchema::parse(
+            "version: 2\nstate:\n  - { name: j1, dtype: f32, meta: { unit: rad } }\n\
+             rpcs:\n  - { name: home, meta: { description: Go home } }\n  \
+             - { name: stop }\n",
+        )
+        .unwrap();
+        let json = schema.to_json();
+        assert_eq!(json["state"][0]["name"], "default");
+        assert_eq!(json["state"][0]["rate"], 30.0);
+        assert_eq!(json["state"][0]["stall_behavior"], "drop");
+        assert_eq!(json["state"][0]["fields"][0]["dtype"], "f32");
+        assert_eq!(json["state"][0]["fields"][0]["meta"]["unit"], "rad");
+        assert_eq!(json["views"][0]["name"], "default");
+        let tools = schema.rpc_tools();
+        assert_eq!(tools.as_array().unwrap().len(), 2);
+        assert_eq!(tools[0]["name"], "home");
+        assert_eq!(tools[0]["description"], "Go home");
+        assert_eq!(tools[0]["parameters"]["type"], "object");
+    }
+
+    #[test]
+    fn wire_differences_are_names_and_dtypes_only() {
+        const BASE: &str = "version: 2
+state:
+  - group: arm
+    rate: 50
+    max_age_ms: 100
+    stall_behavior: hold
+    fields: [{ name: j1, dtype: f32, meta: { unit: rad } }, { name: grip, dtype: bool }]
+  - { group: base, fields: [{ name: vx, dtype: f32 }] }
+action:
+  - { group: arm, fields: [{ name: j1_cmd, dtype: f32 }] }
+telemetry:
+  - { name: battery, dtype: f32 }
+videos:
+  - { name: front, codec: h264 }
+views:
+  - { name: policy, rate: 10, include: [arm, base] }
+rpcs:
+  - name: calibrate
+";
+        let ours = RobotSchema::parse(BASE).unwrap();
+        let differences = |old: &str, new: &str| {
+            assert!(BASE.contains(old), "{old}");
+            ours.wire_differences(&RobotSchema::parse(&BASE.replace(old, new)).unwrap())
+        };
+
+        for (old, new) in [
+            ("unit: rad", "unit: deg"),
+            ("rate: 50", "rate: 25"),
+            ("max_age_ms: 100", "max_age_ms: 400"),
+            ("stall_behavior: hold", "stall_behavior: omit"),
+            (
+                "{ name: policy, rate: 10, include: [arm, base] }",
+                "{ name: mine, rate: 1, include: [arm] }",
+            ),
+            ("  - name: calibrate\n", "  - name: home\n"),
+            ("codec: h264", "codec: vp8"),
+        ] {
+            assert!(differences(old, new).is_empty(), "{old} -> {new}");
+        }
+
+        for (old, new, want) in [
+            (
+                "{ name: grip, dtype: bool }",
+                "{ name: grip, dtype: u8 }",
+                "state group 'arm': fields differ",
+            ),
+            ("name: j1,", "name: joint1,", "state group 'arm': fields differ"),
+            ("base", "wheels", "state group 'base': missing on the other side"),
+            (
+                "{ name: j1_cmd, dtype: f32 }",
+                "{ name: j1_cmd, dtype: f64 }",
+                "action group 'arm': fields differ",
+            ),
+            (
+                "{ name: battery, dtype: f32 }",
+                "{ name: volts, dtype: f32 }",
+                "telemetry: fields differ",
+            ),
+        ] {
+            let got = differences(old, new);
+            assert!(got.iter().any(|d| d == want), "{old} -> {new}: {got:?}");
+        }
+
+        let empty = RobotSchema::default();
+        assert_eq!(ours.wire_differences(&empty).len(), 4);
+        assert_eq!(empty.wire_differences(&ours)[0], "state group 'arm': only on the other side");
+    }
+}

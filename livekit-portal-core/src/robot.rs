@@ -1,0 +1,415 @@
+// Copyright 2026 LiveKit, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use livekit_portal_wire::{
+    GroupKind, RobotSchema, decode_action, parse_track_name, schema_name, track_name,
+};
+
+use crate::base::{Base, SendKeypoint, SendTelemetry};
+use crate::error::{PortalError, PortalResult};
+use crate::groups::{GroupSender, Pack};
+use crate::io::{
+    Connect, Event, Input, OpId, Output, RPC_CALLER_ROSTER_WAIT_US, RPC_NOT_AUTHORIZED,
+    RPC_PRESENCE_FAILED, RPC_UNSUPPORTED_METHOD, RpcId, RpcRequest, SET_ACTIVE_OPERATOR_RPC, Step,
+};
+use crate::metrics::DataStream;
+use crate::rpc::RpcError;
+use crate::session::{PeerId, Presence, RosterEvent};
+use crate::sync::min_gap_us;
+use crate::types::{Action, Options, Role, Values, to_values};
+
+pub struct RobotInit {
+    /// Stored for other peers as written.
+    pub yaml: String,
+    pub options: Options,
+}
+
+pub struct SendState<'a> {
+    pub values: &'a Values,
+    pub group: Option<&'a str>,
+    pub timestamp_us: Option<u64>,
+    pub now_us: u64,
+}
+
+pub struct SendVideoFrame<'a> {
+    pub track: &'a str,
+    pub timestamp_us: Option<u64>,
+    pub now_us: u64,
+}
+
+/// Waiting for the attribute write to land.
+struct SetActive {
+    identity: Option<PeerId>,
+    prev: Option<PeerId>,
+    caller: Option<RpcId>,
+}
+
+/// From a caller not yet in the rosters.
+struct WaitingRpc {
+    id: RpcId,
+    from: PeerId,
+    payload: String,
+    deadline_us: u64,
+}
+
+pub struct RobotCore<F> {
+    base: Base<F>,
+    yaml: Arc<str>,
+    schema: Arc<RobotSchema>,
+    schema_name: String,
+    state: GroupSender,
+    /// Per camera, to thin to its rate.
+    video_sent_us: HashMap<String, u64>,
+    /// Per group, from the active operator.
+    latest_actions: HashMap<String, Action>,
+    /// Warned once about tagging another schema.
+    schema_warned: Vec<PeerId>,
+    setting_active: HashMap<OpId, SetActive>,
+    waiting_rpcs: Vec<WaitingRpc>,
+}
+
+impl<F> RobotCore<F> {
+    pub fn new(init: RobotInit) -> PortalResult<Self> {
+        let RobotInit { yaml, options } = init;
+        let schema = RobotSchema::parse(&yaml)?;
+        for group in schema.state.iter().chain(&schema.action) {
+            if group.payload_len() > 1200 {
+                log::warn!(
+                    "group '{}' is {} bytes per sample; above 1200 it is split across packets, \
+                     and losing one loses the sample",
+                    group.name,
+                    group.payload_len()
+                );
+            }
+        }
+        Ok(Self {
+            base: Base::new(Role::Robot, options),
+            schema_name: schema_name(&yaml),
+            state: GroupSender::new(&schema.state),
+            yaml: yaml.into(),
+            schema: Arc::new(schema),
+            video_sent_us: HashMap::new(),
+            latest_actions: HashMap::new(),
+            schema_warned: Vec::new(),
+            setting_active: HashMap::new(),
+            waiting_rpcs: Vec::new(),
+        })
+    }
+
+    pub(crate) fn base(&self) -> &Base<F> {
+        &self.base
+    }
+
+    pub(crate) fn base_mut(&mut self) -> &mut Base<F> {
+        &mut self.base
+    }
+
+    pub fn schema(&self) -> &Arc<RobotSchema> {
+        &self.schema
+    }
+
+    pub fn yaml(&self) -> &Arc<str> {
+        &self.yaml
+    }
+
+    pub fn schema_name(&self) -> &str {
+        &self.schema_name
+    }
+
+    pub fn local_presence(&self) -> Presence {
+        Presence {
+            active_operator: self.base.roster.active_operator.clone(),
+            schema: Some(self.schema_name.clone()),
+            ..Presence::local(Role::Robot)
+        }
+    }
+
+    pub fn connect(&mut self, input: Connect) -> PortalResult<Vec<Output<F>>> {
+        self.base.connect(input)?;
+        self.announce_schema();
+        for group in &self.schema.state {
+            self.base.out.push(Output::OpenTrack {
+                track: track_name(GroupKind::State, &group.name),
+                schema: self.schema_name.clone(),
+            });
+        }
+        self.base.set_telemetry(Some((&self.schema.telemetry, &self.schema_name)));
+        Ok(self.finish())
+    }
+
+    pub fn disconnect(&mut self) -> Vec<Output<F>> {
+        self.base.disconnect();
+        self.latest_actions.clear();
+        self.setting_active.clear();
+        for waiting in std::mem::take(&mut self.waiting_rpcs) {
+            let error = RpcError::new(crate::io::RPC_NOT_CONNECTED, "robot not connected", None);
+            self.base.out.push(Output::RpcReply { id: waiting.id, result: Err(error) });
+        }
+        self.finish()
+    }
+
+    pub fn handle(&mut self, step: Step<'_, F>) -> Vec<Output<F>> {
+        let Step { input, now_us } = step;
+        self.base.now_us = now_us;
+        match input {
+            Input::PeerJoined { peer } => self.base.peer_joined(peer),
+            Input::PresenceChanged { peer, presence } => {
+                self.base.presence_changed(peer, &presence)
+            }
+            Input::PeerLeft { peer } => self.base.peer_left(peer),
+            Input::TrackPublished { peer, track, schema } => {
+                self.warn_other_schema(peer, track, schema);
+                self.base.track_published(peer, track, schema);
+            }
+            Input::TrackUnpublished { peer, track } => self.base.track_unpublished(peer, track),
+            Input::Frame { peer, track, timestamp_us, payload } => {
+                self.on_frame(peer, track, timestamp_us, payload)
+            }
+            Input::Packet { kind, from, payload } => self.base.on_packet(kind, from, payload),
+            Input::RpcRequest(request) => self.on_rpc_request(request),
+            Input::RpcResponse { id, result } => self.base.rpc_response(id, result),
+            Input::PresenceSet { id, result } => self.on_presence_set(id, result),
+            Input::LinkRestored => {
+                self.base.link_restored();
+                // A blob does not outlive its participant, so store it again.
+                self.announce_schema();
+            }
+            Input::Wake => self.base.on_wake(),
+            // The robot fetches no schema and receives no video.
+            Input::Schema { .. } | Input::VideoFrame { .. } => {}
+        }
+        self.finish()
+    }
+
+    pub fn send_state(&mut self, input: SendState<'_>) -> PortalResult<Vec<Output<F>>> {
+        let SendState { values, group, timestamp_us, now_us } = input;
+        if self.base.local_peer.is_none() {
+            return Err(PortalError::NotConnected);
+        }
+        let timestamp_us = self.base.stamp(timestamp_us, now_us);
+        let pack = Pack { values, only: group, timestamp_us, in_reply_to_us: None };
+        for packed in self.state.pack(pack)? {
+            self.base.metrics.bump_sent(DataStream::State);
+            self.base.out.push(Output::PushFrame {
+                track: track_name(GroupKind::State, &packed.group),
+                timestamp_us,
+                payload: packed.payload,
+            });
+        }
+        Ok(std::mem::take(&mut self.base.out))
+    }
+
+    /// `None`: skip this frame, the camera's rate does not call for one yet.
+    pub fn send_video_frame(&mut self, input: SendVideoFrame<'_>) -> PortalResult<Option<u64>> {
+        let SendVideoFrame { track, timestamp_us, now_us } = input;
+        let unknown = || PortalError::UnknownVideoTrack { name: track.to_string() };
+        let video = self.schema.video(track).ok_or_else(unknown)?;
+        let timestamp_us = self.base.stamp(timestamp_us, now_us);
+        let last = self.video_sent_us.get(track).copied();
+        if last.is_some_and(|last| timestamp_us < last + min_gap_us(video.period_us())) {
+            return Ok(None);
+        }
+        self.video_sent_us.insert(track.to_string(), timestamp_us);
+        Ok(Some(timestamp_us))
+    }
+
+    /// Leaves out groups older than their `max_age`: the per-group deadman.
+    pub fn get_action(&mut self, now_us: u64) -> HashMap<String, Action> {
+        let now_us = self.base.clock.now(now_us);
+        let schema = &self.schema;
+        self.latest_actions
+            .iter()
+            .filter(|(group, action)| {
+                let max_age_us = schema.action_group(group).map_or(0, |g| g.max_age_us());
+                now_us.saturating_sub(action.timestamp_us) <= max_age_us
+            })
+            .map(|(group, action)| (group.clone(), action.clone()))
+            .collect()
+    }
+
+    /// The pointer changes once the room has it; the outcome arrives as `Event::RpcResult`.
+    pub fn set_active_operator(
+        &mut self,
+        identity: Option<PeerId>,
+        now_us: u64,
+    ) -> PortalResult<(OpId, Vec<Output<F>>)> {
+        self.base.now_us = now_us;
+        if self.base.local_peer.is_none() {
+            return Err(PortalError::NotConnected);
+        }
+        let id = self.change_active_operator(identity, None);
+        Ok((id, self.finish()))
+    }
+
+    pub fn send_telemetry(&mut self, input: SendTelemetry<'_>) -> PortalResult<Vec<Output<F>>> {
+        self.base.send_telemetry(input)?;
+        Ok(std::mem::take(&mut self.base.out))
+    }
+
+    pub fn send_keypoint(&mut self, input: SendKeypoint<'_>) -> PortalResult<Vec<Output<F>>> {
+        self.base.send_keypoint(input)?;
+        Ok(std::mem::take(&mut self.base.out))
+    }
+
+    fn announce_schema(&mut self) {
+        self.base
+            .out
+            .push(Output::DefineSchema { name: self.schema_name.clone(), yaml: self.yaml.clone() });
+    }
+
+    fn finish(&mut self) -> Vec<Output<F>> {
+        // A caller's role attribute may land after its RPC, so a call waits briefly for it.
+        for waiting in std::mem::take(&mut self.waiting_rpcs) {
+            let roster = &self.base.roster;
+            if roster.operators.contains(&waiting.from) || roster.observers.contains(&waiting.from)
+            {
+                let identity = (!waiting.payload.is_empty()).then_some(waiting.payload);
+                self.change_active_operator(identity, Some(waiting.id));
+            } else if self.base.now_us >= waiting.deadline_us {
+                let error = RpcError::new(
+                    RPC_NOT_AUTHORIZED,
+                    "only operators and observers may set the active operator",
+                    None,
+                );
+                self.base.out.push(Output::RpcReply { id: waiting.id, result: Err(error) });
+            } else {
+                self.waiting_rpcs.push(waiting);
+            }
+        }
+        if self.base.roster_events.iter().any(|e| matches!(e, RosterEvent::OperatorLeft(_))) {
+            let roster = &self.base.roster;
+            self.latest_actions.retain(|_, action| roster.operators.contains(&action.sender));
+        }
+        let (schema, name) = (&self.schema, self.schema_name.as_str());
+        self.base.reconcile(|roster, wanted| {
+            let Some((GroupKind::Action, group)) = parse_track_name(wanted.track) else {
+                return false;
+            };
+            wanted.schema == Some(name)
+                && schema.action_group(group).is_some()
+                && roster.operators.contains(wanted.peer)
+        });
+        let rpc_deadline_us = self.waiting_rpcs.iter().map(|w| w.deadline_us).min();
+        self.base.finish(rpc_deadline_us)
+    }
+
+    fn warn_other_schema(&mut self, peer: &str, track: &str, schema: Option<&str>) {
+        let is_action = matches!(parse_track_name(track), Some((GroupKind::Action, _)));
+        if !is_action || schema == Some(self.schema_name.as_str()) {
+            return;
+        }
+        if self.schema_warned.iter().any(|p| p == peer) {
+            return;
+        }
+        self.schema_warned.push(peer.to_string());
+        log::warn!(
+            "[schema-mismatch] ignoring actions from '{peer}': its track '{track}' is tagged \
+             with schema {schema:?}, this robot's is '{}'",
+            self.schema_name
+        );
+    }
+
+    fn on_frame(&mut self, peer: &str, track: &str, timestamp_us: Option<u64>, payload: &[u8]) {
+        let Some((GroupKind::Action, group)) = parse_track_name(track) else {
+            self.base.on_telemetry_frame(peer, timestamp_us, payload);
+            return;
+        };
+        if self.base.roster.active_operator.as_deref() != Some(peer) {
+            return;
+        }
+        let (Some(group), Some(timestamp_us)) = (self.schema.action_group(group), timestamp_us)
+        else {
+            return;
+        };
+        let Ok((in_reply_to_ts_us, values)) = decode_action(&group.fields, payload) else {
+            log::warn!(
+                "[bad-payload] action '{}' from '{peer}' does not fit the schema",
+                group.name
+            );
+            return;
+        };
+        let received_at_us = self.base.clock.now(self.base.now_us);
+        if received_at_us.saturating_sub(timestamp_us) > group.max_age_us() {
+            self.base.metrics.record_stale_action();
+            return;
+        }
+        self.base.metrics.record_received(DataStream::Action, timestamp_us, self.base.now_us);
+        self.base.metrics.record_e2e(in_reply_to_ts_us, received_at_us);
+        let action = Action {
+            group: group.name.clone(),
+            values: to_values(&group.fields, &values),
+            timestamp_us,
+            in_reply_to_ts_us,
+            sender: peer.to_string(),
+            active: true,
+        };
+        self.latest_actions.insert(group.name.clone(), action.clone());
+        self.base.emit(Event::Action(action));
+    }
+
+    fn on_rpc_request(&mut self, request: RpcRequest<'_>) {
+        let RpcRequest { id, method, from, payload } = request;
+        if method != SET_ACTIVE_OPERATOR_RPC {
+            let error =
+                RpcError::new(RPC_UNSUPPORTED_METHOD, "Method not supported at destination", None);
+            self.base.out.push(Output::RpcReply { id, result: Err(error) });
+            return;
+        }
+        self.waiting_rpcs.push(WaitingRpc {
+            id,
+            from: from.to_string(),
+            payload: payload.to_string(),
+            deadline_us: self.base.now_us.saturating_add(RPC_CALLER_ROSTER_WAIT_US),
+        });
+    }
+
+    /// The pointer moves once the attribute write lands, so every peer sees the value the robot
+    /// acts on.
+    fn change_active_operator(&mut self, identity: Option<PeerId>, caller: Option<RpcId>) -> OpId {
+        let prev = self.base.roster.active_operator.clone();
+        let presence = Presence { active_operator: identity.clone(), ..self.local_presence() };
+        let id = self.base.next_op();
+        self.setting_active.insert(id, SetActive { identity, prev, caller });
+        self.base.out.push(Output::SetPresence { id: Some(id), presence });
+        id
+    }
+
+    fn on_presence_set(&mut self, id: OpId, result: Result<(), String>) {
+        let Some(SetActive { identity, prev, caller }) = self.setting_active.remove(&id) else {
+            return;
+        };
+        let reply = match result {
+            Ok(()) => {
+                self.base.roster.active_operator = identity.clone();
+                if prev != identity {
+                    self.latest_actions.clear();
+                    self.base.emit(Event::ActiveOperatorChanged(identity));
+                }
+                Ok(String::new())
+            }
+            Err(e) => {
+                let message = format!("presence update failed: {e}");
+                Err(RpcError::new(RPC_PRESENCE_FAILED, message, None))
+            }
+        };
+        match caller {
+            Some(caller) => self.base.out.push(Output::RpcReply { id: caller, result: reply }),
+            // The robot's own call.
+            None => self.base.emit(Event::RpcResult { id, result: reply }),
+        }
+    }
+}

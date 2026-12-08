@@ -12,13 +12,96 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Who is in the session: role discovery from each peer's presence, the
-//! protocol-version check, and the active-operator pointer.
+use std::collections::{HashMap, HashSet};
 
-use std::collections::HashSet;
+use livekit_portal_wire::PROTOCOL_VERSION;
 
-use crate::transport::{PROTOCOL_VERSION, PeerId, Presence};
 use crate::types::Role;
+
+/// As LiveKit authenticated it from the token: the active-operator gate rests on that.
+pub type PeerId = String;
+
+pub const ROLE_ATTR_KEY: &str = "lk.portal.role";
+pub const PROTOCOL_VERSION_ATTR_KEY: &str = "lk.portal.version";
+pub const ACTIVE_OPERATOR_ATTR_KEY: &str = "lk.portal.active_operator";
+/// Robot only: the name half of its schema ID, so a peer can fetch the schema before any track
+/// appears.
+pub const SCHEMA_ATTR_KEY: &str = "lk.portal.schema";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Presence {
+    /// `None` until seen, or for a value this build does not recognise.
+    pub role: Option<Role>,
+    pub protocol_version: Option<String>,
+    /// Robot only.
+    pub active_operator: Option<PeerId>,
+    /// Robot only.
+    pub schema: Option<String>,
+}
+
+impl Presence {
+    pub fn local(role: Role) -> Self {
+        Self {
+            role: Some(role),
+            protocol_version: Some(PROTOCOL_VERSION.to_string()),
+            active_operator: None,
+            schema: None,
+        }
+    }
+
+    pub fn compatible_role(&self) -> Option<Role> {
+        self.role.filter(|_| self.is_compatible())
+    }
+
+    pub fn is_compatible(&self) -> bool {
+        self.protocol_version.as_deref() == Some(PROTOCOL_VERSION)
+    }
+
+    pub fn from_attributes(attributes: &HashMap<String, String>) -> Self {
+        let non_empty = |key: &str| attributes.get(key).filter(|v| !v.is_empty()).cloned();
+        Self {
+            role: attributes.get(ROLE_ATTR_KEY).and_then(|r| parse_role(r)),
+            protocol_version: attributes.get(PROTOCOL_VERSION_ATTR_KEY).cloned(),
+            active_operator: non_empty(ACTIVE_OPERATOR_ATTR_KEY),
+            schema: non_empty(SCHEMA_ATTR_KEY),
+        }
+    }
+
+    /// Leaves out the active-operator pointer: the token may have seeded it.
+    pub fn connect_attributes(&self) -> HashMap<String, String> {
+        let mut attributes = HashMap::new();
+        if let Some(role) = self.role {
+            let name = match role {
+                Role::Robot => "robot",
+                Role::Operator => "operator",
+                Role::Observer => "observer",
+            };
+            attributes.insert(ROLE_ATTR_KEY.to_string(), name.to_string());
+        }
+        if let Some(version) = &self.protocol_version {
+            attributes.insert(PROTOCOL_VERSION_ATTR_KEY.to_string(), version.clone());
+        }
+        if let Some(schema) = &self.schema {
+            attributes.insert(SCHEMA_ATTR_KEY.to_string(), schema.clone());
+        }
+        attributes
+    }
+
+    /// Empty clears the pointer.
+    pub fn active_operator_attributes(&self) -> HashMap<String, String> {
+        let value = self.active_operator.clone().unwrap_or_default();
+        HashMap::from([(ACTIVE_OPERATOR_ATTR_KEY.to_string(), value)])
+    }
+}
+
+pub fn parse_role(name: &str) -> Option<Role> {
+    match name {
+        "robot" => Some(Role::Robot),
+        "operator" => Some(Role::Operator),
+        "observer" => Some(Role::Observer),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RosterEvent {
@@ -28,20 +111,16 @@ pub enum RosterEvent {
     RobotLeft,
 }
 
-/// Rosters and the active-operator pointer.
 #[derive(Debug, Default)]
 pub struct Roster {
-    /// On the robot: the source of truth, announced in its own presence.
-    /// Elsewhere: a mirror of the robot's.
+    /// On the robot: the source of truth. Elsewhere: a mirror of the robot's.
     pub active_operator: Option<PeerId>,
-    /// Connected operators (excluding self).
+    /// Excluding self.
     pub operators: HashSet<PeerId>,
-    /// Connected observers (excluding self). Kept apart from `operators`
-    /// so that list only holds peers that can drive.
+    /// Excluding self. Apart from `operators`, which holds only peers that can drive.
     pub observers: HashSet<PeerId>,
     pub robot: Option<PeerId>,
-    /// Peers already warned about for a protocol version mismatch, so each
-    /// one is logged once rather than on every presence update.
+    /// So each mismatch is logged once.
     version_mismatch_warned: HashSet<PeerId>,
 }
 
@@ -52,41 +131,22 @@ pub struct PresenceUpdate<'a> {
 }
 
 impl Roster {
-    /// Whether `id` is a recognised Portal peer of any role.
     pub fn is_known_peer(&self, id: &str) -> bool {
         self.robot.as_deref() == Some(id)
             || self.operators.contains(id)
             || self.observers.contains(id)
     }
 
-    /// Whether `id` may steer the active operator.
-    pub fn may_steer(&self, id: &str) -> bool {
-        self.operators.contains(id) || self.observers.contains(id)
-    }
-
-    pub fn clear(&mut self) {
-        self.active_operator = None;
-        self.clear_for_reconnect();
-    }
-
-    /// Partial clear when the link is restored. Drops the rosters so the
-    /// presence that follows rebuilds them, but keeps `active_operator`
-    /// pinned:
-    ///
-    /// * **Robot side.** The pointer is the source of truth, and no
-    ///   transport reports a peer's own presence back to it, so clearing it
-    ///   would halt control across a transient outage.
-    /// * **Elsewhere.** The mirror is reseeded by the robot's next
-    ///   presence, and `update` only reports a change on a different value,
-    ///   so keeping it avoids a spurious callback.
+    /// Keeps `active_operator`. On the robot it is the source of truth and nothing reports its own
+    /// presence back, so clearing would halt control across an outage. Elsewhere the robot's next
+    /// presence reseeds it, and keeping it avoids a spurious change event.
     pub fn clear_for_reconnect(&mut self) {
         self.operators.clear();
         self.observers.clear();
         self.robot = None;
     }
 
-    /// Classify a peer by its presence and reconcile the rosters.
-    /// Idempotent: re-observing the same presence reports nothing new.
+    /// Idempotent: the same presence twice reports nothing new.
     pub fn update(&mut self, update: PresenceUpdate<'_>) -> Option<RosterEvent> {
         let PresenceUpdate { self_role, peer, presence } = update;
         match presence.compatible_role() {
@@ -110,9 +170,7 @@ impl Roster {
                 None
             }
             None => {
-                // Either the role isn't visible yet (a follow-up presence
-                // brings it) or the peer speaks another protocol version and
-                // stays out of the rosters.
+                // Role not visible yet, or another protocol version: stays out of the rosters.
                 if presence.role.is_some()
                     && !presence.is_compatible()
                     && self.version_mismatch_warned.insert(peer.to_string())
@@ -128,9 +186,7 @@ impl Roster {
         }
     }
 
-    /// A peer left. The pointer stays pinned by design: the same identity
-    /// rejoining resumes control, a different operator claims explicitly
-    /// via `set_active_operator`.
+    /// The pointer stays: the same identity rejoining resumes control.
     pub fn remove(&mut self, peer: &str) -> Vec<RosterEvent> {
         let mut events = Vec::new();
         if self.operators.remove(peer) {
@@ -150,23 +206,11 @@ mod tests {
     use super::*;
 
     fn presence(role: Role, version: Option<&str>) -> Presence {
-        Presence {
-            role: Some(role),
-            protocol_version: version.map(String::from),
-            active_operator: None,
-        }
+        Presence { protocol_version: version.map(String::from), ..Presence::local(role) }
     }
 
     fn update<'a>(self_role: Role, peer: &'a str, presence: &'a Presence) -> PresenceUpdate<'a> {
         PresenceUpdate { self_role, peer, presence }
-    }
-
-    #[test]
-    fn matching_version_is_classified() {
-        let robot = presence(Role::Robot, Some(PROTOCOL_VERSION));
-        assert_eq!(robot.compatible_role(), Some(Role::Robot));
-        let operator = presence(Role::Operator, Some(PROTOCOL_VERSION));
-        assert_eq!(operator.compatible_role(), Some(Role::Operator));
     }
 
     #[test]
@@ -237,5 +281,25 @@ mod tests {
         assert!(roster.update(update(Role::Robot, "teleop", &op)).is_none());
         assert_eq!(roster.remove("teleop"), vec![RosterEvent::OperatorLeft("teleop".into())]);
         assert!(roster.remove("teleop").is_empty());
+    }
+
+    #[test]
+    fn attributes_round_trip() {
+        let robot = Presence {
+            schema: Some("portal/0011223344556677".into()),
+            ..Presence::local(Role::Robot)
+        };
+        let mut attributes = robot.connect_attributes();
+        assert_eq!(attributes[ROLE_ATTR_KEY], "robot");
+        assert_eq!(attributes[PROTOCOL_VERSION_ATTR_KEY], PROTOCOL_VERSION);
+        assert!(!attributes.contains_key(ACTIVE_OPERATOR_ATTR_KEY));
+        assert_eq!(Presence::from_attributes(&attributes), robot);
+
+        let active = Presence { active_operator: Some("teleop".into()), ..robot.clone() };
+        attributes.extend(active.active_operator_attributes());
+        assert_eq!(Presence::from_attributes(&attributes), active);
+        attributes.extend(robot.active_operator_attributes());
+        assert_eq!(Presence::from_attributes(&attributes).active_operator, None);
+        assert_eq!(parse_role("pilot"), None);
     }
 }

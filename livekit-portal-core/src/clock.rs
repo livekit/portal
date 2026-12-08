@@ -12,16 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Clock-sync math, free of IO: the `portal_clock` wire codec, the offset
-//! estimator and the monotonic clock. Every peer other than the robot
-//! estimates the robot's clock from an NTP-style ping/pong, and reads it
-//! through a clock that never repeats and, after the first sync, never goes
-//! backwards.
-//!
-//!   * `ClockPacket` — wire codec
-//!   * `OffsetEstimator` — samples in, offset out
-//!   * `MonotonicClock` — raw time + offset in, timestamps out
-
 use std::collections::VecDeque;
 
 use crate::metrics::TimeSyncMetrics;
@@ -33,8 +23,7 @@ const PING_LEN: usize = 1 + 4 + 8;
 const PONG_LEN: usize = 1 + 4 + 8 + 8 + 8;
 
 const WINDOW_US: u64 = 10_000_000;
-/// Samples needed before the first estimate is trusted: enough for the
-/// min-rtt pick to skip an unlucky first sample.
+/// Enough for the min-rtt pick to skip an unlucky first sample.
 pub const MIN_SAMPLES_TO_SYNC: usize = 4;
 const JUMP_THRESHOLD_US: u64 = 1_000_000;
 const RESYNC_RUN: usize = 30;
@@ -47,8 +36,6 @@ const SLEW_DIVISOR: u64 = 20;
 /// at half speed instead, so a 10 s step back takes ~22 s to absorb, not ~200 s.
 const FAST_SLEW_ABOVE_US: u64 = 100_000;
 const FAST_SLEW_DIVISOR: u64 = 2;
-
-// --- Wire ---
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClockPacket {
@@ -103,19 +90,17 @@ fn read_u64(buf: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(buf[at..at + 8].try_into().expect("length checked by decode"))
 }
 
-// --- Estimator ---
-
-/// One completed exchange. `offset_us` is robot clock minus local clock.
+/// `offset_us` is robot clock minus local clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sample {
     pub offset_us: i64,
     pub rtt_us: u64,
-    /// Local receive time (`t4`), used to age samples out of the window.
+    /// Local receive time (`t4`), to age samples out of the window.
     pub at_us: u64,
 }
 
-/// Timestamps of one ping/pong exchange: `t1` ping sent (local), `t2` ping
-/// received (robot), `t3` pong sent (robot), `t4` pong received (local).
+/// `t1` ping sent (local), `t2` ping received (robot), `t3` pong sent (robot), `t4` pong received
+/// (local).
 #[derive(Debug, Clone, Copy)]
 pub struct Exchange {
     pub t1: u64,
@@ -127,8 +112,7 @@ pub struct Exchange {
 impl TryFrom<Exchange> for Sample {
     type Error = ();
 
-    /// Fails when the timestamps are inconsistent (the robot claims to have
-    /// spent longer answering than the whole round trip took).
+    /// Fails when the robot claims to have held the ping longer than the round trip took.
     fn try_from(e: Exchange) -> Result<Self, ()> {
         let round_trip = e.t4.checked_sub(e.t1).ok_or(())?;
         let robot_hold = e.t3.checked_sub(e.t2).ok_or(())?;
@@ -141,13 +125,10 @@ impl TryFrom<Exchange> for Sample {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EstimatorEvent {
-    /// Not enough samples yet.
     Pending,
-    /// First trusted estimate.
     Synced,
-    /// Estimate refined within the current timeline.
     Updated,
-    /// Sample implied an implausible jump and was ignored.
+    /// Implied an implausible jump and was ignored.
     Rejected,
     /// Enough consecutive samples agreed on a jump that the timeline moved.
     Resynced,
@@ -164,11 +145,6 @@ pub struct OffsetEstimator {
 }
 
 impl OffsetEstimator {
-    /// An estimator for the reference clock, synced from the start.
-    pub fn reference() -> Self {
-        Self { synced: true, ..Default::default() }
-    }
-
     pub fn push(&mut self, sample: Sample) -> EstimatorEvent {
         let Some(best) = self.best() else {
             self.admit(sample);
@@ -199,13 +175,11 @@ impl OffsetEstimator {
         EstimatorEvent::Resynced
     }
 
-    /// Current estimate, once synced.
     pub fn offset_us(&self) -> Option<i64> {
         self.synced.then(|| self.best()).flatten().map(|s| s.offset_us)
     }
 
-    /// Worst-case error of `offset_us`: the true offset lies within half the
-    /// round trip of the sample it came from.
+    /// The true offset lies within half the round trip of the sample it came from.
     pub fn uncertainty_us(&self) -> Option<u64> {
         self.synced.then(|| self.best()).flatten().map(|s| s.rtt_us.div_ceil(2))
     }
@@ -220,11 +194,6 @@ impl OffsetEstimator {
 
     pub fn samples_rejected(&self) -> u64 {
         self.samples_rejected
-    }
-
-    pub fn reset_counters(&mut self) {
-        self.resyncs = 0;
-        self.samples_rejected = 0;
     }
 
     fn admit(&mut self, sample: Sample) {
@@ -251,28 +220,20 @@ impl OffsetEstimator {
     }
 }
 
-// --- Monotonic clock ---
-
-/// Turns a raw local time plus the current offset estimate into timestamps
-/// that strictly increase once synced. Forward corrections apply at once;
-/// backward ones are absorbed gradually so time never runs backwards or
-/// stands still.
+/// Forward corrections apply at once; backward ones are absorbed gradually, so time never runs
+/// backwards or stands still.
 #[derive(Debug, Default)]
 pub struct MonotonicClock {
     applied_offset_us: i64,
     target_offset_us: i64,
     last_raw_us: Option<u64>,
-    /// Last value `now` handed out, `None` until the first one.
     last_out_us: Option<u64>,
-    /// Whether a target has been set, i.e. the first sync has happened.
     synced: bool,
 }
 
 impl MonotonicClock {
-    /// Applies a forward correction at once and slews a backward one. The
-    /// first target applies at once either way: until then the clock is local
-    /// time, a different timeline, so it switches over in one step rather
-    /// than stamping ahead of the robot while it slews.
+    /// The first target applies at once either way: until then the clock is local time, another
+    /// timeline, so it switches in one step rather than stamping ahead of the robot while it slews.
     pub fn set_target(&mut self, offset_us: i64) {
         self.target_offset_us = offset_us;
         if !self.synced {
@@ -284,8 +245,7 @@ impl MonotonicClock {
         }
     }
 
-    /// A timestamp to hand out: never repeats, and never goes backwards
-    /// except once, at the first sync.
+    /// Never repeats, and never goes backwards except once, at the first sync.
     pub fn now(&mut self, raw_us: u64) -> u64 {
         let candidate = self.estimate(raw_us);
         let out = self.last_out_us.map_or(candidate, |last| candidate.max(last + 1));
@@ -293,8 +253,7 @@ impl MonotonicClock {
         out
     }
 
-    /// Current best reading of the robot's clock, for local measurements
-    /// such as receive times. Unlike `now`, it isn't bumped to stay unique.
+    /// For local measurements such as receive times. Unlike `now`, not bumped to stay unique.
     pub fn estimate(&mut self, raw_us: u64) -> u64 {
         let elapsed = self.last_raw_us.map_or(0, |last| raw_us.saturating_sub(last));
         self.last_raw_us = Some(raw_us);
@@ -311,50 +270,43 @@ impl MonotonicClock {
         raw_us.saturating_add_signed(self.applied_offset_us)
     }
 
-    /// Offset currently in effect, which lags the target while slewing back.
+    /// Lags the target while slewing back.
     pub fn applied_offset_us(&self) -> i64 {
         self.applied_offset_us
     }
 }
-// --- Synced clock ---
 
 /// Fast until synced, since `connect` waits for the first sync.
 const UNSYNCED_PING_INTERVAL_US: u64 = 50_000;
-/// Pings remembered for matching pongs: 2 s at the unsynced rate. A pong
-/// for an older ping is dropped; its round trip would be useless anyway.
+/// 2 s at the unsynced rate. A pong for an older ping is dropped; its round trip would be useless.
 const OUTSTANDING_PINGS: usize = 40;
 const SYNCED_PING_INTERVAL_US: u64 = 1_000_000;
 
 pub struct ClockOptions {
-    /// True on the robot: its own clock is the timeline, so it is synced
-    /// from the start.
+    /// True on the robot: its clock is the timeline, so it is synced from the start.
     pub is_reference: bool,
     pub source: TimeSyncSource,
 }
 
-/// The clock a peer reads, plus the ping schedule that feeds it. Raw local
-/// time comes in from the driver; nothing here reads a clock. Outlives
-/// connections so `now` stays continuous across a reconnect.
+/// Nothing here reads a clock: raw local time comes from the driver. Outlives connections so `now`
+/// stays continuous across a reconnect.
 pub struct ClockSync {
     options: ClockOptions,
     clock: MonotonicClock,
     estimator: OffsetEstimator,
-    /// Robot the estimator's samples came from. A different robot means a
-    /// different timeline, so the estimator starts over.
+    /// A different robot means a different timeline, so the estimator starts over.
     robot_identity: Option<String>,
-    /// Next ping, while connected as a non-robot peer.
     next_ping_us: Option<u64>,
     seq: u32,
-    /// `(seq, t1)` of recent pings. On a broadcast transport every peer
-    /// hears the robot's pongs, so a pong counts only if it answers one of
-    /// these; the wire carries no addressee.
+    /// `(seq, t1)` of recent pings. Every peer may hear the robot's pongs and the wire carries no
+    /// addressee, so a pong counts only if it answers one of these.
     outstanding: VecDeque<(u32, u64)>,
 }
 
 impl ClockSync {
     pub fn new(options: ClockOptions) -> Self {
         let estimator = match options.is_reference {
-            true => OffsetEstimator::reference(),
+            true => OffsetEstimator { synced: true, ..Default::default() },
             false => OffsetEstimator::default(),
         };
         Self {
@@ -372,19 +324,12 @@ impl ClockSync {
         self.clock.now(raw_us)
     }
 
-    /// See `MonotonicClock::estimate`.
-    pub fn estimate(&mut self, raw_us: u64) -> u64 {
-        self.clock.estimate(raw_us)
-    }
-
-    /// Whether the exchange has produced an estimate yet, applied or not.
-    /// Drives the ping rate.
+    /// Applied or not. Drives the ping rate.
     pub fn has_estimate(&self) -> bool {
         self.estimator.is_synced()
     }
 
-    /// Whether `now` is on the robot's clock: always on the robot and with
-    /// `TimeSyncSource::System`, otherwise once the first estimate lands.
+    /// Always on the robot and with `TimeSyncSource::System`, else once the first estimate lands.
     pub fn is_synced(&self) -> bool {
         self.options.is_reference
             || self.options.source == TimeSyncSource::System
@@ -412,19 +357,17 @@ impl ClockSync {
     }
 
     pub fn reset_counters(&mut self) {
-        self.estimator.reset_counters();
+        self.estimator.resyncs = 0;
+        self.estimator.samples_rejected = 0;
     }
 
-    /// Drops the estimate but keeps the applied offset, so `now` stays
-    /// continuous until a new estimate arrives. Called when the robot
-    /// leaves: whoever answers next may be a restarted robot with a new
-    /// clock, so the estimate starts over instead of rejecting the jump.
+    /// Keeps the applied offset, so `now` stays continuous. Starting over lets a restarted robot's
+    /// new clock in instead of rejecting the jump.
     pub fn restart(&mut self) {
         self.estimator = OffsetEstimator::default();
         self.robot_identity = None;
     }
 
-    /// Start pinging at `now_us` (non-robot peers, on connect).
     pub fn start_pinging(&mut self, now_us: u64) {
         if self.options.is_reference {
             return;
@@ -443,9 +386,7 @@ impl ClockSync {
         self.next_ping_us
     }
 
-    /// The ping due at `now_us`, if any. Advances the schedule whether or
-    /// not a robot is known to receive it; `None` for the packet means
-    /// there was no one to ping.
+    /// Advances the schedule whether or not there is a robot to ping.
     pub fn poll_ping(&mut self, now_us: u64, robot: Option<&str>) -> Option<(ClockPacket, String)> {
         let next = self.next_ping_us.filter(|next| now_us >= *next)?;
         let seq = self.seq;
@@ -463,8 +404,7 @@ impl ClockSync {
         Some((ClockPacket::Ping { seq, t1: now_us }, robot.to_string()))
     }
 
-    /// Whether a pong answers one of this peer's own pings. Each ping is
-    /// claimed once, so a duplicated pong doesn't count twice.
+    /// Each ping is claimed once, so a duplicated pong doesn't count twice.
     pub fn claim_pong(&mut self, seq: u32, t1: u64) -> bool {
         let Some(i) = self.outstanding.iter().position(|p| *p == (seq, t1)) else {
             return false;
@@ -488,8 +428,7 @@ impl ClockSync {
         event
     }
 
-    /// Whether a sync is surfaced to the user. In system mode the host
-    /// clock is already trusted, so there is nothing to announce.
+    /// In system mode the host clock is already trusted, so there is nothing to announce.
     pub fn announces_sync(&self) -> bool {
         self.options.source != TimeSyncSource::System
     }
@@ -502,8 +441,6 @@ mod tests {
     const MS: u64 = 1_000;
     const S: u64 = 1_000_000;
 
-    /// An exchange with a robot `offset` ahead, `up`/`down` one-way delays,
-    /// and `hold` spent on the robot, starting at local time `t1`.
     fn exchange(t1: u64, offset: i64, up: u64, down: u64, hold: u64) -> Sample {
         let t2 = (t1 + up).saturating_add_signed(offset);
         let t3 = t2 + hold;
@@ -537,7 +474,6 @@ mod tests {
         assert_eq!(ClockPacket::decode(&[PONG_KIND; PING_LEN]), None);
         assert_eq!(ClockPacket::decode(&[9; PING_LEN]), None);
 
-        // Fixed-seed xorshift over random lengths and bytes: decode must never panic.
         let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
         for _ in 0..10_000 {
             x ^= x << 13;
@@ -572,7 +508,6 @@ mod tests {
 
     #[test]
     fn inconsistent_exchange_is_rejected() {
-        // Robot claims it held the ping longer than the round trip lasted.
         let e = Exchange { t1: 100, t2: 1_000, t3: 5_000, t4: 200 };
         assert!(Sample::try_from(e).is_err());
         let e = Exchange { t1: 200, t2: 0, t3: 0, t4: 100 };
@@ -608,7 +543,6 @@ mod tests {
         for i in 1..=4 {
             est.push(exchange(i * 3 * S, 9_000, 10 * MS, 10 * MS, 0));
         }
-        // The best sample (t=0) is now more than 10 s older than the newest.
         assert_eq!(est.offset_us(), Some(9_000));
     }
 
@@ -677,18 +611,15 @@ mod tests {
 
     #[test]
     fn first_backward_correction_applies_immediately() {
-        let mut clock = MonotonicClock::default();
-        clock.set_target(-5 * S as i64);
-        assert_eq!(clock.now(10 * S), 5 * S);
-    }
+        let mut fresh = MonotonicClock::default();
+        fresh.set_target(-5 * S as i64);
+        assert_eq!(fresh.now(10 * S), 5 * S);
 
-    #[test]
-    fn first_correction_applies_immediately_after_timestamps_were_handed_out() {
-        let mut clock = MonotonicClock::default();
-        clock.estimate(10 * S);
-        clock.now(10 * S);
-        clock.set_target(-5 * S as i64);
-        assert_eq!(clock.now(10 * S + 1), 5 * S + 1);
+        let mut already_read = MonotonicClock::default();
+        already_read.estimate(10 * S);
+        already_read.now(10 * S);
+        already_read.set_target(-5 * S as i64);
+        assert_eq!(already_read.now(10 * S + 1), 5 * S + 1);
     }
 
     #[test]
@@ -701,8 +632,6 @@ mod tests {
         assert_eq!(clock.applied_offset_us(), 0);
     }
 
-    /// Slews from `behind` to zero in 10 ms steps, checking the clock never
-    /// runs slower than `min_speed_pct`. Returns the time it took.
     fn absorb(behind: u64, min_speed_pct: u64) -> u64 {
         let mut clock = MonotonicClock::default();
         clock.set_target(behind as i64);

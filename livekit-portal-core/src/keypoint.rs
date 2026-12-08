@@ -12,21 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Keypoints: free-form `{type, payload}` annotations on the robot's clock.
-//! Portal delivers and records them but never interprets either field.
-
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-/// An annotation. `kind` is the keypoint's `type`, renamed because `type`
-/// is a Rust keyword.
+/// `kind` is the wire's `type`, a Rust keyword.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Keypoint {
     pub kind: String,
     pub payload: Map<String, Value>,
-    /// Where the mark belongs, on the robot's clock.
+    /// On the robot's clock.
     pub timestamp_us: u64,
-    /// Identity of the participant that sent it.
     pub sender: String,
 }
 

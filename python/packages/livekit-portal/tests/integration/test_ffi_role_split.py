@@ -112,7 +112,7 @@ async def ffi_pair():
     operator = ffi.Operator(operator_cfg, operator_cb)
 
     # Foreign async-trait dispatch (the RPC handler) needs a bound loop.
-    ffi.uniffi_set_event_loop(asyncio.get_running_loop())
+    ffi.uniffi_set_default_event_loop(asyncio.get_running_loop())
 
     await robot.connect(URL, _make_token("robot", room))
     await asyncio.sleep(0.2)
@@ -227,7 +227,7 @@ async def test_rpc_roundtrip():
 
     robot = ffi.Robot(robot_cfg, _Recorder())
     operator = ffi.Operator(operator_cfg, _Recorder())
-    ffi.uniffi_set_event_loop(asyncio.get_running_loop())
+    ffi.uniffi_set_default_event_loop(asyncio.get_running_loop())
 
     class _Echo(ffi.RpcHandler):
         async def handle(self, data) -> str:

@@ -29,7 +29,6 @@ text, or a dict of the same shape."""
 
 TypedScalar = Union[bool, int, float]
 
-_INT_DTYPES = frozenset({"i32", "i16", "i8", "u32", "u16", "u8"})
 
 
 @dataclass(frozen=True)
@@ -167,49 +166,3 @@ def schema_text(schema: SchemaSource) -> str:
         return schema
     with open(schema, encoding="utf-8") as f:
         return f.read()
-
-
-class Casts:
-    """Values cross the FFI as floats; this types them by each field's dtype."""
-
-    def __init__(self, schema: Optional[RobotSchema] = None) -> None:
-        fields = (
-            ({}, {}, {})
-            if schema is None
-            else (schema.state_fields(), schema.action_fields(), schema.telemetry)
-        )
-        self.state, self.action, self.telemetry = (
-            {
-                name: bool if f.dtype == "bool" else int if f.dtype in _INT_DTYPES else float
-                for name, f in kind.items()
-            }
-            for kind in fields
-        )
-
-
-def cast(values: Dict[str, float], casters: Dict[str, Callable[[float], TypedScalar]]) -> Dict[str, TypedScalar]:
-    # In schema order: the map crosses the FFI in no particular one.
-    out = {name: caster(values[name]) for name, caster in casters.items() if name in values}
-    out.update((name, float(v)) for name, v in values.items() if name not in out)
-    return out
-
-
-def check(values: Mapping[str, Any], casters: Dict[str, Callable[[float], TypedScalar]]) -> Dict[str, float]:
-    """A bool sent to a numeric field, or the reverse, is a caller bug that a
-    float would hide."""
-    out: Dict[str, float] = {}
-    for name, v in values.items():
-        caster = casters.get(name)
-        is_bool = type(v).__name__ in ("bool", "bool_")
-        if caster is not None and is_bool != (caster is bool):
-            raise _ffi.PortalError.DtypeMismatch(
-                f"field '{name}' is declared {'bool' if caster is bool else 'numeric'} "
-                f"but was sent as {type(v).__name__}"
-            )
-        as_float = float(v)
-        if caster is int and not as_float.is_integer():
-            raise _ffi.PortalError.DtypeMismatch(
-                f"field '{name}' is declared an integer but was sent {v!r}"
-            )
-        out[name] = as_float
-    return out

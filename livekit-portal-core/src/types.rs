@@ -85,7 +85,8 @@ impl TypedValue {
     }
 }
 
-pub type Values = HashMap<String, TypedValue>;
+/// In schema order when the core builds it.
+pub type Values = indexmap::IndexMap<String, TypedValue>;
 
 pub fn to_values(fields: &[Field], values: &[f64]) -> Values {
     fields

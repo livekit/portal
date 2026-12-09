@@ -147,10 +147,14 @@ async def test_bad_state_sends_raise_and_send_nothing(pair):
         send({"j1": 0.5, "j2": 0.5}, group="leg")
     with pytest.raises(PortalError.UnknownField, match="unknown field: closed"):
         send({"j1": 0.5, "j2": 0.5, "closed": True}, group="arm")
-    with pytest.raises(PortalError.DtypeMismatch, match="'closed' is declared bool"):
+    with pytest.raises(PortalError.DtypeMismatch, match="'closed' is declared bool but was sent 1"):
         send({"closed": 1, "force": 7})
-    with pytest.raises(PortalError.DtypeMismatch, match="'force' is declared numeric"):
+    with pytest.raises(PortalError.DtypeMismatch, match="'force' is declared u8 but was sent true"):
         send({"closed": True, "force": True})
+    with pytest.raises(PortalError.DtypeMismatch, match="'force' is declared u8 but was sent 2.5"):
+        send({"closed": True, "force": 2.5})
+    with pytest.raises(PortalError.DtypeMismatch, match="'force' is declared u8 but was sent NaN"):
+        send({"closed": True, "force": float("nan")})
     assert pair.robot.get_metrics().transport.states_sent == 0
 
 
@@ -166,7 +170,7 @@ async def test_bad_action_sends_raise_on_the_operator(pair):
         send({"close": True}, group="leg")
     with pytest.raises(PortalError.DtypeMismatch, match="'close' is declared bool"):
         send({"close": 1.0})
-    with pytest.raises(PortalError.DtypeMismatch, match="'j1_cmd' is declared numeric"):
+    with pytest.raises(PortalError.DtypeMismatch, match="'j1_cmd' is declared f32 but was sent true"):
         send({"j1_cmd": True, "j2_cmd": 0.0})
     assert pair.operator.get_metrics().transport.actions_sent == 0
 

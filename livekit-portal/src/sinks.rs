@@ -261,7 +261,7 @@ mod tests {
     use super::*;
 
     fn state(group: &str, timestamp_us: u64) -> State {
-        State { group: group.into(), values: HashMap::new(), timestamp_us }
+        State { group: group.into(), values: Default::default(), timestamp_us }
     }
 
     #[test]

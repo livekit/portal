@@ -32,66 +32,76 @@ from livekit.portal import (
     Source,
 )
 from livekit.portal import livekit_portal_ffi as ffi
-from livekit.portal._schema import Casts, cast, check
+from livekit.portal import _from_ffi, _to_ffi
 
-DTYPES = {
-    "f64": float, "f32": float,
-    "i32": int, "i16": int, "i8": int, "u32": int, "u16": int, "u8": int,
-    "bool": bool,
-}
-FIELDS = [{"name": f"s_{d}", "dtype": d} for d in DTYPES]
 SCHEMA = {
     "version": 2,
     "role": "robot",
-    "state": FIELDS,
-    "action": [{"name": f"a_{d}", "dtype": d} for d in DTYPES],
+    "state": [{"name": "s_f32", "dtype": "f32"}, {"name": "s_u8", "dtype": "u8"}, {"name": "s_bool", "dtype": "bool"}],
+    "action": [{"name": "a_f32", "dtype": "f32"}, {"name": "a_bool", "dtype": "bool"}],
     "telemetry": [{"name": "battery", "dtype": "f32"}, {"name": "charging", "dtype": "bool"}],
 }
-CASTS = Casts(RobotSchema.parse(SCHEMA))
 
 
-def _raw(prefix: str) -> dict:
-    return {f"{prefix}_{d}": 1.0 for d in DTYPES}
+def _fields(**values) -> list:
+    """As Rust hands them over: typed, in schema order."""
+    def value(v):
+        if isinstance(v, bool):
+            return ffi.Value.BOOL(v)
+        return ffi.Value.INT(v) if isinstance(v, int) else ffi.Value.FLOAT(v)
+    return [ffi.FieldValue(name=n, value=value(v)) for n, v in values.items()]
 
 
-def test_received_values_get_the_python_type_of_their_dtype():
-    values = cast(_raw("s"), CASTS.state)
-    assert {n: type(v) for n, v in values.items()} == {f"s_{d}": t for d, t in DTYPES.items()}
-    assert values["s_bool"] is True and values["s_u8"] == 1
+def test_python_and_numpy_scalars_keep_their_kind():
+    sent = _to_ffi(
+        {"f": 1.5, "i": 3, "b": True, "nb": np.bool_(False), "ni": np.uint8(7), "nf": np.float32(0.5), "big": 2**70}
+    )
+    assert sent == {
+        "f": ffi.Value.FLOAT(1.5),
+        "i": ffi.Value.INT(3),
+        "b": ffi.Value.BOOL(True),
+        "nb": ffi.Value.BOOL(False),
+        "ni": ffi.Value.INT(7),
+        "nf": ffi.Value.FLOAT(0.5),
+        "big": ffi.Value.FLOAT(float(2**70)),
+    }
 
 
-def test_every_record_is_typed():
+def test_received_values_keep_their_type_and_schema_order():
+    values = _from_ffi(_fields(z=0.5, a=3, m=True))
+    assert list(values) == ["z", "a", "m"]
+    assert [type(v) for v in values.values()] == [float, int, bool]
+
+
+def test_every_record_is_unwrapped():
     d = Robot(SCHEMA)._dispatcher
-    state = d.wrap_state(ffi.State(group="default", values=_raw("s"), timestamp_us=5))
-    assert (state.group, state.timestamp_us) == ("default", 5)
-    assert type(state.values["s_i16"]) is int and state.values["s_bool"] is True
+    state = d.wrap_state(ffi.State(group="default", values=_fields(s_f32=0.5, s_u8=1, s_bool=True), timestamp_us=5))
+    assert (state.group, state.timestamp_us, state.values) == ("default", 5, {"s_f32": 0.5, "s_u8": 1, "s_bool": True})
 
     action = d.wrap_action(
         ffi.Action(
-            group="default", values=_raw("a"), timestamp_us=7, in_reply_to_ts_us=5,
+            group="default", values=_fields(a_f32=1.0, a_bool=False), timestamp_us=7, in_reply_to_ts_us=5,
             sender="op", active=False,
         )
     )
-    assert type(action.values["a_u32"]) is int and type(action.values["a_f32"]) is float
+    assert action.values == {"a_f32": 1.0, "a_bool": False}
     assert (action.timestamp_us, action.in_reply_to_ts_us, action.sender, action.active) == (7, 5, "op", False)
 
     telemetry = d.wrap_telemetry(
-        ffi.Telemetry(values={"battery": 0.5, "charging": 0.0}, timestamp_us=9, sender="robot")
+        ffi.Telemetry(values=_fields(battery=0.5, charging=False), timestamp_us=9, sender="robot")
     )
     assert telemetry.values == {"battery": 0.5, "charging": False}
-    assert telemetry.values["charging"] is False
 
 
-def test_observations_are_typed_and_flatten_to_one_state():
+def test_observations_flatten_to_one_state():
     d = Robot(SCHEMA)._dispatcher
-    sample = ffi.GroupSample(values=_raw("s"), timestamp_us=4, source=Source.HELD)
+    sample = ffi.GroupSample(values=_fields(s_bool=True, s_u8=4), timestamp_us=4, source=Source.HELD)
     obs = d.wrap_observation(
         ffi.Observation(view="policy", timestamp_us=5, groups={"default": sample}, frames={})
     )
     group = obs.groups["default"]
     assert (obs.view, obs.timestamp_us, group.timestamp_us, group.source) == ("policy", 5, 4, Source.HELD)
-    assert group.values["s_bool"] is True and type(group.values["s_i8"]) is int
-    assert obs.state == group.values
+    assert obs.state == group.values == {"s_bool": True, "s_u8": 4}
 
 
 def test_state_merges_every_group():
@@ -105,55 +115,6 @@ def test_state_merges_every_group():
         frames={},
     )
     assert obs.state == {"j1": 0.5, "vx": 1.0, "wz": 2.0}
-
-
-def test_a_peer_without_a_schema_passes_values_through_as_floats():
-    assert cast({"x": 1.0}, Casts().state) == {"x": 1.0}
-
-
-def test_python_and_numpy_scalars_are_accepted():
-    sent = check(
-        {"s_f32": 1, "s_i16": np.int16(-3), "s_u8": np.uint8(7), "s_f64": np.float32(0.5),
-         "s_bool": np.bool_(True)},
-        CASTS.state,
-    )
-    assert sent == {"s_f32": 1.0, "s_i16": -3.0, "s_u8": 7.0, "s_f64": 0.5, "s_bool": 1.0}
-    assert all(type(v) is float for v in sent.values())
-
-
-@pytest.mark.parametrize(
-    "values, declared",
-    [
-        ({"s_f32": True}, "numeric"),
-        ({"s_u8": False}, "numeric"),
-        ({"s_i32": np.bool_(True)}, "numeric"),
-        ({"s_bool": 1}, "bool"),
-        ({"s_bool": 0.0}, "bool"),
-    ],
-    ids=str,
-)
-def test_a_bool_and_a_number_are_never_mixed_up(values, declared):
-    (name,) = values
-    with pytest.raises(PortalError.DtypeMismatch, match=f"'{name}' is declared {declared}"):
-        check(values, CASTS.state)
-
-
-def test_a_fraction_is_not_sent_to_an_integer_field():
-    assert check({"s_u8": 2.0, "s_i16": np.float32(-3.0)}, CASTS.state) == {"s_u8": 2.0, "s_i16": -3.0}
-    with pytest.raises(PortalError.DtypeMismatch, match="'s_u8' is declared an integer"):
-        check({"s_u8": 2.5}, CASTS.state)
-    with pytest.raises(PortalError.DtypeMismatch, match="'s_i16' is declared an integer"):
-        check({"s_i16": float("nan")}, CASTS.state)
-
-
-def test_each_send_checks_against_its_own_section():
-    robot = Robot(SCHEMA)
-    with pytest.raises(PortalError.DtypeMismatch, match="s_f32"):
-        robot.send_state({"s_f32": True})
-    with pytest.raises(PortalError.DtypeMismatch, match="charging"):
-        robot.send_telemetry({"charging": 1.0})
-    with pytest.raises(PortalError.NotConnected):
-        robot.send_state({f"s_{d}": t(1) for d, t in DTYPES.items()})
 
 
 def test_frames_are_checked_before_they_are_sent():
@@ -182,9 +143,9 @@ def test_each_role_has_only_its_own_methods():
 
 def test_the_core_refuses_what_the_wrapper_hides():
     with pytest.raises(PortalError.WrongRole):
-        Observer()._inner.send_action({"a": 1.0}, None, None, None)
+        Observer()._inner.send_action({"a": ffi.Value.FLOAT(1.0)}, None, None, None)
     with pytest.raises(PortalError.WrongRole):
-        Operator()._inner.send_state({"j": 1.0}, None, None)
+        Operator()._inner.send_state({"j": ffi.Value.FLOAT(1.0)}, None, None)
     with pytest.raises(PortalError.WrongRole):
         Robot(SCHEMA)._inner.add_view(ffi.View(name="v", rate=1.0, include=["default"], tick=None))
 

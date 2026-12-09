@@ -157,14 +157,62 @@ unsafe impl uniffi::FfiConverter<crate::UniFfiTag> for FrameBytes {
 
 uniffi::derive_ffi_traits!(local FrameBytes);
 
-fn raw(values: &core::Values) -> HashMap<String, f64> {
-    values.iter().map(|(name, value)| (name.clone(), value.as_f64())).collect()
+/// A field's value: a bool for a bool field, a number for any other. An integer field takes a
+/// whole number, and the core clamps one out of range and says so.
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Enum)]
+pub enum Value {
+    Bool { v: bool },
+    Int { v: i64 },
+    Float { v: f64 },
+}
+
+impl From<core::TypedValue> for Value {
+    fn from(value: core::TypedValue) -> Self {
+        use core::TypedValue as T;
+        match value {
+            T::Bool(v) => Value::Bool { v },
+            T::F64(v) => Value::Float { v },
+            T::F32(v) => Value::Float { v: v.into() },
+            // Integer fields are at most 32 bits wide.
+            _ => Value::Int { v: value.as_f64() as i64 },
+        }
+    }
+}
+
+impl From<Value> for core::TypedValue {
+    fn from(value: Value) -> Self {
+        match value {
+            Value::Bool { v } => core::TypedValue::Bool(v),
+            // Exact: an integer field is at most 32 bits wide, and a wider one is clamped anyway.
+            Value::Int { v } => core::TypedValue::F64(v as f64),
+            Value::Float { v } => core::TypedValue::F64(v),
+        }
+    }
+}
+
+/// One field and its value. A list of them is in schema order.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FieldValue {
+    pub name: String,
+    pub value: Value,
+}
+
+fn field_values(values: &core::Values) -> Vec<FieldValue> {
+    let field = |(name, value): (&String, &core::TypedValue)| FieldValue {
+        name: name.clone(),
+        value: (*value).into(),
+    };
+    values.iter().map(field).collect()
+}
+
+fn core_values(values: HashMap<String, Value>) -> core::Values {
+    values.into_iter().map(|(name, v)| (name, v.into())).collect()
 }
 
 /// A state group inside an observation.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct GroupSample {
-    pub values: HashMap<String, f64>,
+    pub values: Vec<FieldValue>,
     /// The sample's own timestamp. 0 if the group was never heard from.
     pub timestamp_us: u64,
     pub source: Source,
@@ -184,7 +232,7 @@ impl From<&core::Observation> for Observation {
     fn from(o: &core::Observation) -> Self {
         let group = |(name, g): (&String, &core::GroupSample)| {
             let sample = GroupSample {
-                values: raw(&g.values),
+                values: field_values(&g.values),
                 timestamp_us: g.timestamp_us,
                 source: g.source.into(),
             };
@@ -202,7 +250,7 @@ impl From<&core::Observation> for Observation {
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct Action {
     pub group: String,
-    pub values: HashMap<String, f64>,
+    pub values: Vec<FieldValue>,
     pub timestamp_us: u64,
     /// Timestamp of the observation this action answers, if any.
     pub in_reply_to_ts_us: Option<u64>,
@@ -216,7 +264,7 @@ impl From<&core::Action> for Action {
     fn from(a: &core::Action) -> Self {
         Self {
             group: a.group.clone(),
-            values: raw(&a.values),
+            values: field_values(&a.values),
             timestamp_us: a.timestamp_us,
             in_reply_to_ts_us: a.in_reply_to_ts_us,
             sender: a.sender.clone(),
@@ -228,27 +276,35 @@ impl From<&core::Action> for Action {
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct State {
     pub group: String,
-    pub values: HashMap<String, f64>,
+    pub values: Vec<FieldValue>,
     pub timestamp_us: u64,
 }
 
 impl From<&core::State> for State {
     fn from(s: &core::State) -> Self {
-        Self { group: s.group.clone(), values: raw(&s.values), timestamp_us: s.timestamp_us }
+        Self {
+            group: s.group.clone(),
+            values: field_values(&s.values),
+            timestamp_us: s.timestamp_us,
+        }
     }
 }
 
 /// A telemetry sample from any peer. Never part of an `Observation`.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct Telemetry {
-    pub values: HashMap<String, f64>,
+    pub values: Vec<FieldValue>,
     pub timestamp_us: u64,
     pub sender: String,
 }
 
 impl From<&core::Telemetry> for Telemetry {
     fn from(t: &core::Telemetry) -> Self {
-        Self { values: raw(&t.values), timestamp_us: t.timestamp_us, sender: t.sender.clone() }
+        Self {
+            values: field_values(&t.values),
+            timestamp_us: t.timestamp_us,
+            sender: t.sender.clone(),
+        }
     }
 }
 
@@ -603,11 +659,6 @@ pub fn schema_name(yaml: String) -> String {
     core::wire::schema_name(&yaml)
 }
 
-/// Bools come as 0 or 1; the core types them against the schema.
-fn untyped(values: HashMap<String, f64>) -> core::Values {
-    values.into_iter().map(|(name, v)| (name, core::TypedValue::F64(v))).collect()
-}
-
 enum Inner {
     Robot(core::Robot),
     Operator(core::Operator),
@@ -735,11 +786,11 @@ impl Portal {
 
     pub fn send_state(
         &self,
-        values: HashMap<String, f64>,
+        values: HashMap<String, Value>,
         group: Option<String>,
         timestamp_us: Option<u64>,
     ) -> PortalResult<()> {
-        let values = untyped(values);
+        let values = core_values(values);
         Ok(self.inner.robot()?.send_state(&values, group.as_deref(), timestamp_us)?)
     }
 
@@ -768,12 +819,12 @@ impl Portal {
 
     pub fn send_action(
         &self,
-        values: HashMap<String, f64>,
+        values: HashMap<String, Value>,
         group: Option<String>,
         timestamp_us: Option<u64>,
         in_reply_to_ts_us: Option<u64>,
     ) -> PortalResult<()> {
-        let values = untyped(values);
+        let values = core_values(values);
         let Inner::Operator(operator) = &self.inner else {
             return Err(wrong_role(self.inner.peer().role()));
         };
@@ -856,10 +907,10 @@ impl Portal {
 
     pub fn send_telemetry(
         &self,
-        values: HashMap<String, f64>,
+        values: HashMap<String, Value>,
         timestamp_us: Option<u64>,
     ) -> PortalResult<()> {
-        let values = untyped(values);
+        let values = core_values(values);
         Ok(self.inner.peer().send_telemetry(&values, timestamp_us)?)
     }
 

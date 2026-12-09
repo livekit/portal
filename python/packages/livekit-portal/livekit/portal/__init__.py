@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import numbers
 import weakref
 import traceback
 from dataclasses import dataclass
@@ -40,7 +41,6 @@ from ._recording import (
     _Converters,
 )
 from ._schema import (
-    Casts,
     Field,
     Group,
     ParticipantSchema,
@@ -50,8 +50,6 @@ from ._schema import (
     TypedScalar,
     Video,
     View,
-    cast,
-    check,
     schema_text,
 )
 
@@ -163,12 +161,30 @@ def _to_enum(enum: Any, value: Any) -> Any:
         raise ValueError(f"{value!r} is not one of {names}") from None
 
 
+def _to_ffi(values: Mapping[str, Any]) -> Dict[str, _ffi.Value]:
+    """Each value as it is, so the core can refuse a bool for a number field
+    or a fraction for an integer one."""
+    out: Dict[str, _ffi.Value] = {}
+    for name, v in values.items():
+        if type(v).__name__ in ("bool", "bool_"):
+            out[name] = _ffi.Value.BOOL(bool(v))
+        elif isinstance(v, numbers.Integral) and -(2**63) <= v < 2**63:
+            out[name] = _ffi.Value.INT(int(v))
+        else:
+            out[name] = _ffi.Value.FLOAT(float(v))
+    return out
+
+
+def _from_ffi(values: List[_ffi.FieldValue]) -> Dict[str, TypedScalar]:
+    """In schema order."""
+    return {f.name: f.value.v for f in values}
+
+
 class _Dispatcher(_ffi.PortalCallbacks):
     """Rust calls these on its own threads. User code never runs there: it
     would stall the receive path, and calling back in could deadlock."""
 
-    def __init__(self, casts: Casts) -> None:
-        self.casts = casts
+    def __init__(self) -> None:
         self.loop: Optional[asyncio.AbstractEventLoop] = None
         self.callbacks: Dict[str, Callable[..., Any]] = {}
         self.view_callbacks: Dict[str, Callable[[Observation], Any]] = {}
@@ -198,7 +214,7 @@ class _Dispatcher(_ffi.PortalCallbacks):
     def wrap_action(self, a: _ffi.Action) -> Action:
         return Action(
             group=a.group,
-            values=cast(a.values, self.casts.action),
+            values=_from_ffi(a.values),
             timestamp_us=a.timestamp_us,
             in_reply_to_ts_us=a.in_reply_to_ts_us,
             sender=a.sender,
@@ -206,15 +222,14 @@ class _Dispatcher(_ffi.PortalCallbacks):
         )
 
     def wrap_state(self, s: _ffi.State) -> State:
-        return State(s.group, cast(s.values, self.casts.state), s.timestamp_us)
+        return State(s.group, _from_ffi(s.values), s.timestamp_us)
 
     def wrap_telemetry(self, t: _ffi.Telemetry) -> Telemetry:
-        return Telemetry(cast(t.values, self.casts.telemetry), t.timestamp_us, t.sender)
+        return Telemetry(_from_ffi(t.values), t.timestamp_us, t.sender)
 
     def wrap_observation(self, o: _ffi.Observation) -> Observation:
-        casters = self.casts.state
         groups = {
-            name: GroupSample(cast(g.values, casters), g.timestamp_us, g.source)
+            name: GroupSample(_from_ffi(g.values), g.timestamp_us, g.source)
             for name, g in o.groups.items()
         }
         return Observation(o.view, o.timestamp_us, groups, o.frames)
@@ -327,7 +342,7 @@ class _Peer:
             action_subscription=_to_enum(ActionSubscription, action_subscription),
             clock_skew_us=_clock_skew_us,
         )
-        self._dispatcher = _Dispatcher(Casts())
+        self._dispatcher = _Dispatcher()
         self._inner = _ffi.Portal(
             self._role, own, expected, options, self._dispatcher
         )
@@ -370,7 +385,7 @@ class _Peer:
     def send_telemetry(self, values: Mapping[str, Any], timestamp_us: Optional[int] = None) -> None:
         """Send the schema's `telemetry:` fields. A field left out carries
         forward its last sent value."""
-        self._inner.send_telemetry(check(values, self._dispatcher.casts.telemetry), timestamp_us)
+        self._inner.send_telemetry(_to_ffi(values), timestamp_us)
 
     def get_telemetry(self, sender: str) -> Optional[Telemetry]:
         raw = self._inner.get_telemetry(sender)
@@ -492,7 +507,6 @@ class Robot(_Peer):
             _clock_skew_us=_clock_skew_us,
         )
         self._schema = RobotSchema._from_json(self._own_schema.schema_json)
-        self._dispatcher.casts = Casts(self._schema)
 
     def get_schema(self) -> RobotSchema:
         return self._schema
@@ -511,7 +525,7 @@ class Robot(_Peer):
         """Send state. `values` may span several groups: each group whose
         fields are all there is sent, at most at its declared rate, so one
         call per control tick is enough. With `group`, only that group."""
-        self._inner.send_state(check(values, self._dispatcher.casts.state), group, timestamp_us)
+        self._inner.send_state(_to_ffi(values), group, timestamp_us)
 
     def send_video_frame(
         self,
@@ -718,7 +732,6 @@ class _Remote(_Peer):
     def _set_robot(self, info: Optional[_ffi.RobotInfo]) -> Optional[RobotParticipant]:
         robot = None if info is None else RobotParticipant(info, self)
         self._robot = robot
-        self._dispatcher.casts = Casts(None if robot is None else robot.get_schema())
         return robot
 
     def _on_robot_changed(self, info: Optional[_ffi.RobotInfo]) -> None:
@@ -831,8 +844,7 @@ class Operator(_Remote):
         With `in_reply_to_ts_us=obs.timestamp_us` the robot measures policy
         latency, and the action is spaced by the observation's timestamp, so
         one answer per observation always goes out."""
-        values = check(values, self._dispatcher.casts.action)
-        self._inner.send_action(values, group, timestamp_us, in_reply_to_ts_us)
+        self._inner.send_action(_to_ffi(values), group, timestamp_us, in_reply_to_ts_us)
 
 
 class Observer(_Remote):

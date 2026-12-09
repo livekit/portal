@@ -21,7 +21,7 @@ use livekit_portal_wire::{
 
 use crate::error::{PortalError, PortalResult};
 use crate::sync::{min_gap_us, too_soon};
-use crate::types::Values;
+use crate::types::{TypedValue, Values};
 
 const CLAMP_WARN_INTERVAL_US: u64 = 5_000_000;
 
@@ -110,16 +110,11 @@ impl GroupSender {
                 return Err(unknown());
             }
             let field = &self.slots[s].fields[f];
-            // An f64 goes into any numeric field: that is where a value too large for the
-            // field is clamped and reported, which a caller's own cast would hide. Into a bool
-            // field only 0 or 1 goes, so a binding that passes numbers can still send a bool.
-            let untyped = value.dtype() == DType::F64
-                && (field.dtype != DType::Bool || [0.0, 1.0].contains(&value.as_f64()));
-            if value.dtype() != field.dtype && !untyped {
+            if !fits(*value, field.dtype) {
                 return Err(PortalError::DtypeMismatch {
                     field: name.clone(),
                     expected: field.dtype,
-                    got: value.dtype(),
+                    got: describe(*value),
                 });
             }
             let row = staged[s].get_or_insert_with(|| vec![None; self.slots[s].fields.len()]);
@@ -192,6 +187,30 @@ impl GroupSender {
             packed.push(Packed { group: slot.name.clone(), payload, values });
         }
         Ok(packed)
+    }
+}
+
+/// A value of the field's own dtype, or an `f64` for a numeric field: that is where a value too
+/// large for the field is clamped and reported, which a caller's own cast would hide. Only a
+/// whole `f64` goes into an integer field, and only a bool goes into a bool field.
+fn fits(value: TypedValue, dtype: DType) -> bool {
+    match value {
+        _ if value.dtype() == dtype => true,
+        TypedValue::F64(v) => match dtype {
+            DType::Bool => false,
+            DType::F64 | DType::F32 => true,
+            // NaN and infinity have no whole value either.
+            _ => v.fract() == 0.0,
+        },
+        _ => false,
+    }
+}
+
+fn describe(value: TypedValue) -> String {
+    match value {
+        TypedValue::F64(v) => v.to_string(),
+        TypedValue::Bool(v) => v.to_string(),
+        _ => format!("{} ({})", value.as_f64(), value.dtype().name()),
     }
 }
 
@@ -284,7 +303,21 @@ mod tests {
     }
 
     #[test]
-    fn an_f64_goes_into_a_bool_field_only_as_0_or_1() {
+    fn an_f64_goes_into_a_numeric_field_whole_into_an_integer_one() {
+        let (mut sender, _) = sender();
+        let mismatch = |sender: &mut GroupSender, name: &str, value: TypedValue| match pack(
+            sender,
+            &values(&[(name, value)]),
+            1,
+        ) {
+            Err(PortalError::DtypeMismatch { got, .. }) => got,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(mismatch(&mut sender, "vx", 0.5f64.into()), "0.5");
+        assert_eq!(mismatch(&mut sender, "vx", true.into()), "true");
+        assert_eq!(mismatch(&mut sender, "j1", 2u8.into()), "2 (u8)");
+        assert_eq!(pack(&mut sender, &values(&[("vx", 7.0f64.into())]), 1).unwrap().len(), 1);
+
         let fields =
             RobotSchema::parse("version: 2\nrole: robot\nstate:\n  - { name: on, dtype: bool }\n")
                 .unwrap()
@@ -292,13 +325,8 @@ mod tests {
                 .fields
                 .clone();
         let mut sender = GroupSender::unthinned("state", &fields);
-        let on = values(&[("on", 1.0f64.into())]);
-        assert_eq!(
-            decode_group(&fields, &pack(&mut sender, &on, 1).unwrap()[0].payload).unwrap(),
-            [1.0]
-        );
-        let half = values(&[("on", 0.5f64.into())]);
-        assert!(matches!(pack(&mut sender, &half, 2), Err(PortalError::DtypeMismatch { .. })));
+        assert_eq!(mismatch(&mut sender, "on", 1.0f64.into()), "1");
+        assert_eq!(pack(&mut sender, &values(&[("on", true.into())]), 1).unwrap().len(), 1);
     }
 
     #[test]

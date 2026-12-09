@@ -133,7 +133,7 @@ robot.send_video_frame(track_name, frame, width=None, height=None, timestamp_us=
 |---|---|
 | `UnknownField`, `UnknownGroup` | A name the schema does not declare. |
 | `MissingFields` | A group with only some of its fields. |
-| `DtypeMismatch` | A `bool` sent to a numeric field, a number to a `bool` field, or a fraction to an integer field. `int` is accepted for floats. |
+| `DtypeMismatch` | A `bool` sent to a numeric field, a number to a `bool` field, or a fraction, `nan` or `inf` to an integer field. `int` is accepted for floats. Received values come back as `bool`, `int` or `float`, in schema order. |
 | `UnknownVideoTrack`, `WrongFrameSize`, `InvalidFrameDimensions` | The camera is not in the schema, the buffer is not `width * height * 3`, or a dimension is odd. |
 | `ValueError`, `TypeError` | The frame is not a `uint8` `(H, W, 3)` array or bytes with dimensions. |
 
@@ -702,7 +702,7 @@ Method names match Python. The differences:
 | Keyword arguments | `Options { e2ee_key, time_sync_source, action_subscription, .. }` |
 | `add_view(name, rate, include, tick=...)` | `add_view(View { name, rate, include, tick })` |
 | `get_action()` on an operator or observer | `get_actions()`, and `get_action(group)` |
-| `bool`, `int`, `float` values | `TypedValue`, in a `Values` map |
+| `bool`, `int`, `float` values | `TypedValue`, in a `Values` map (an `IndexMap`, in schema order). `TypedValue::F64` goes into any numeric field, whole for an integer one. |
 | `record_to`, `get_rpc_tools` | Python only |
 
 | Crate | Holds |

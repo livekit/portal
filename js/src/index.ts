@@ -15,9 +15,11 @@
 export {
   Observer,
   Operator,
+  Participant,
   Portal,
   Remote,
   Robot,
+  RobotParticipant,
   setLogLevel,
   type ConnectOptions,
   type RpcOptions,

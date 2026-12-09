@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::ops::Deref;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use livekit_portal_core::error::{PortalError, PortalResult};
@@ -25,13 +25,16 @@ use livekit_portal_core::{
     ParticipantSchema, PortalCore, RemoteCore, RemoteInit, RobotInfo, RobotSchema, SendAction, View,
 };
 
-use crate::peer::Peer;
+use serde_json::Value;
+
+use crate::peer::{CallPeer, Peer, Shared, call_peer, rpc_tool_schemas};
 use crate::sinks::{ObservationDrop, RobotState};
 
 /// The robot as an operator or observer sees it.
 #[derive(Clone)]
 pub struct RobotParticipant {
     info: Arc<RobotInfo>,
+    peer: Weak<Shared>,
 }
 
 impl RobotParticipant {
@@ -48,9 +51,21 @@ impl RobotParticipant {
         &self.info.schema
     }
 
-    /// The schema as the robot wrote it, comments included.
+    /// The schema as the robot wrote it, comments included, with its RPCs.
     pub fn get_raw_schema(&self) -> &str {
         &self.info.yaml
+    }
+
+    /// Calls one of its RPCs with a JSON object of arguments; returns the reply parsed from
+    /// JSON. Waits the RPC's declared timeout.
+    pub async fn call(&self, method: &str, arguments: Value) -> PortalResult<Value> {
+        call_peer(&self.peer, CallPeer { to: &self.info.identity, method, arguments }).await
+    }
+
+    /// Every RPC it declared as a `{name, description, parameters}` tool definition, each name
+    /// after `prefix`.
+    pub fn get_rpc_tool_schemas(&self, prefix: &str) -> Vec<Value> {
+        rpc_tool_schemas(&self.info.schema.rpcs, prefix)
     }
 }
 
@@ -98,7 +113,7 @@ impl Remote {
     /// `None` until the robot is in the room and its schema has arrived.
     pub fn get_robot_participant(&self) -> Option<RobotParticipant> {
         match &*self.shared.sinks.robot.borrow() {
-            RobotState::Ready(info) => Some(RobotParticipant { info: info.clone() }),
+            RobotState::Ready(info) => Some(self.robot_participant(info.clone())),
             _ => None,
         }
     }
@@ -109,8 +124,10 @@ impl Remote {
         &self,
         callback: impl Fn(Option<&RobotParticipant>) + Send + Sync + 'static,
     ) {
+        let peer = Arc::downgrade(&self.shared);
         self.shared.sinks.robot_changed.set(move |info| {
-            callback(info.clone().map(|info| RobotParticipant { info }).as_ref());
+            let robot = info.clone().map(|info| RobotParticipant { info, peer: peer.clone() });
+            callback(robot.as_ref());
         });
     }
 
@@ -137,7 +154,11 @@ impl Remote {
         self.wait_time_synced(left).await.map_err(|_| {
             PortalError::TimeSyncTimeout(u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX))
         })?;
-        Ok(RobotParticipant { info })
+        Ok(self.robot_participant(info))
+    }
+
+    fn robot_participant(&self, info: Arc<RobotInfo>) -> RobotParticipant {
+        RobotParticipant { info, peer: Arc::downgrade(&self.shared) }
     }
 
     /// The robot's views, with this peer's own added or replacing them.

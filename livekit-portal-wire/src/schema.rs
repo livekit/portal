@@ -183,8 +183,6 @@ pub struct Rpc {
     pub params: serde_json::Value,
     /// How long a caller waits for the reply.
     pub timeout: Duration,
-    /// Any caller but the active operator is refused.
-    pub active_operator_only: bool,
 }
 
 impl Rpc {
@@ -218,7 +216,6 @@ impl Rpc {
             "description": self.description,
             "params": self.params,
             "timeout": timeout,
-            "active_operator_only": self.active_operator_only,
         })
     }
 }
@@ -609,8 +606,6 @@ struct RawRpc {
     params: Option<serde_json::Value>,
     /// Seconds.
     timeout: Option<f64>,
-    #[serde(default)]
-    active_operator_only: bool,
 }
 
 impl TryFrom<RawConfig> for RobotSchema {
@@ -810,7 +805,6 @@ impl TryFrom<RawRpc> for Rpc {
                 .params
                 .unwrap_or_else(|| serde_json::json!({ "type": "object", "properties": {} })),
             timeout,
-            active_operator_only: raw.active_operator_only,
         };
         rpc.validate().map_err(SchemaError::Invalid)?;
         Ok(rpc)
@@ -894,7 +888,6 @@ rpcs:
     description: "Move the end effector to (x, y), metres."
     params: { type: object, properties: { x: { type: number }, y: { type: number } } }
     timeout: 2.5
-    active_operator_only: true
   - name: set_joint_limits
 "#;
 
@@ -922,10 +915,9 @@ rpcs:
         let move_to = &config.rpcs[0];
         assert_eq!(move_to.params["properties"]["x"]["type"], "number");
         assert_eq!(move_to.timeout, Duration::from_millis(2500));
-        assert!(move_to.active_operator_only);
         let limits = &config.rpcs[1];
         assert_eq!(limits.params, serde_json::json!({ "type": "object", "properties": {} }));
-        assert_eq!((limits.timeout, limits.active_operator_only), (DEFAULT_RPC_TIMEOUT, false));
+        assert_eq!(limits.timeout, DEFAULT_RPC_TIMEOUT);
         assert_eq!(limits.description, "");
     }
 
@@ -1138,8 +1130,15 @@ rpcs:
         assert_eq!(tools[0]["description"], "Go home");
         assert_eq!(tools[0]["parameters"]["type"], "object");
         let home = &json["rpcs"][0];
-        assert_eq!(home["timeout"], 10);
-        assert_eq!(home["active_operator_only"], false);
+        assert_eq!(
+            home,
+            &serde_json::json!({
+                "name": "home",
+                "description": "Go home",
+                "params": home["params"],
+                "timeout": 10,
+            })
+        );
     }
 
     #[test]
@@ -1223,7 +1222,6 @@ rpcs:
                 "required": ["x"],
             }),
             timeout: Duration::from_millis(1500),
-            active_operator_only: true,
         }
     }
 
@@ -1292,11 +1290,7 @@ rpcs:
             DeclaredRpcs { written: "version: 2\nrole: robot", role: Role::Robot, rpcs: &[] };
         assert_eq!(unchanged.stored_yaml(), "version: 2\nrole: robot");
 
-        let entry = rpcs[1].to_json();
-        assert_eq!(
-            (entry["timeout"].as_u64(), &entry["active_operator_only"]),
-            (Some(10), &true.into())
-        );
+        assert_eq!(rpcs[1].to_json()["timeout"], 10);
         assert_eq!(rpcs[0].to_json()["timeout"], 1.5);
     }
 }

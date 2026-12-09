@@ -54,8 +54,9 @@ takes the robot's schema (`role: robot`); `new Operator(schemas, options)` and
 `new Observer(schemas, options)` take an optional own `schema` and an optional
 expected `robotSchema`. Then `send*`, `on*` callbacks and `get*` latest values,
 views (`getViews`, `addView`, `removeView`), `setActiveOperator`,
-`sendKeypoint`, `performRpc` / `registerRpcMethod`, participants, `getTimeUs`
-and `metrics()`.
+`sendKeypoint`, RPCs (`registerRpc` before `connect`, `participant.call`,
+`getRpcToolSchemas`, `performRpc`), participants, `getTimeUs` and
+`getMetrics()`. See [JS in the API reference](../docs/reference/api.md#js).
 
 **Frames.** WebRTC tracks deliver browser `VideoFrame`s. Portal closes each
 one a few frames later; `clone()` it to keep it.

@@ -22,8 +22,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use livekit_portal::{
-    DEFAULT_RPC_TIMEOUT, Observer, Operator, Options, PortalError, RPC_NOT_AUTHORIZED, Robot,
-    RpcHandler, RpcMethod, Schemas, Source, TypedValue, Values, View,
+    DEFAULT_RPC_TIMEOUT, Observer, Operator, Options, PortalError, Robot, RpcHandler, RpcMethod,
+    Schemas, Source, TypedValue, Values, View,
 };
 
 const SCHEMA: &str = r#"
@@ -94,7 +94,6 @@ fn rpc(name: &str, handler: RpcHandler) -> RpcMethod {
         description: format!("{name}, for the test."),
         params: serde_json::json!({ "type": "object", "properties": {} }),
         timeout: DEFAULT_RPC_TIMEOUT,
-        active_operator_only: false,
         handler,
     }
 }
@@ -143,9 +142,9 @@ async fn a_session_end_to_end() {
     op.connect(&url, &token(&room, "op")).await.unwrap();
     let found = op.find_robot_participant(WAIT).await.unwrap();
     assert_eq!(found.identity(), "robot");
-    assert_eq!(found.get_raw_schema(), &*robot.raw_schema());
+    assert_eq!(found.get_raw_schema(), &*robot.get_raw_schema());
     assert!(found.get_raw_schema().starts_with(SCHEMA), "comments and all");
-    assert_eq!(found.get_schema(), &robot.schema());
+    assert_eq!(found.get_schema(), &robot.get_schema());
     assert_eq!(found.get_schema().rpcs[0].description, "home, for the test.");
     assert!(found.get_raw_schema().contains("# shoulder"));
     assert!(op.is_time_synced());
@@ -287,14 +286,16 @@ async fn a_robot_with_another_schema_is_rejected() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_rpc_for_the_active_operator_only_refuses_others() {
+async fn rpcs_are_called_with_json_arguments() {
     let Some(url) = url() else {
         return;
     };
     let room = room("rpc");
     let robot = robot();
-    let drive: RpcHandler = Arc::new(|data| Box::pin(async move { Ok(data.caller_identity) }));
-    robot.register_rpc(RpcMethod { active_operator_only: true, ..rpc("drive", drive) }).unwrap();
+    let whoami: RpcHandler = Arc::new(|data| {
+        Box::pin(async move { Ok(serde_json::json!(data.caller_identity).to_string()) })
+    });
+    robot.register_rpc(rpc("whoami", whoami)).unwrap();
     robot.connect(&url, &token(&room, "robot")).await.unwrap();
     let late: RpcHandler = Arc::new(|_| Box::pin(async move { Ok(String::new()) }));
     let refused = robot.register_rpc(rpc("late", late));
@@ -302,17 +303,20 @@ async fn an_rpc_for_the_active_operator_only_refuses_others() {
     assert_eq!(robot.get_rpcs().len(), 2);
 
     let op = Operator::new(Options::default()).unwrap();
+    let echo: RpcHandler = Arc::new(|data| Box::pin(async move { Ok(data.payload) }));
+    op.register_rpc(rpc("echo", echo)).unwrap();
     op.connect(&url, &token(&room, "op")).await.unwrap();
     let found = op.find_robot_participant(WAIT).await.unwrap();
-    assert!(found.get_schema().rpcs[1].active_operator_only);
-    let call = || op.perform_rpc(None, "drive", "{}".into(), None);
-    match call().await {
-        Err(PortalError::Rpc(e)) => assert_eq!(e.code, RPC_NOT_AUTHORIZED, "{e}"),
-        other => panic!("not refused: {other:?}"),
-    }
-    op.set_active_operator(Some("op".into())).await.unwrap();
-    until("the pointer", || robot.get_active_operator().as_deref() == Some("op")).await;
-    assert_eq!(call().await.unwrap(), "op");
+    assert_eq!(found.call("whoami", serde_json::json!({})).await.unwrap(), "op");
+    let tools = found.get_rpc_tool_schemas("robot_");
+    let names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["robot_home", "robot_whoami"]);
+    assert_eq!(tools[1]["parameters"]["type"], "object");
+
+    let op_seen = robot.find_operator_participant("op", WAIT).await.unwrap();
+    let arguments = serde_json::json!({ "x": [1, 2.5] });
+    assert_eq!(op_seen.call("echo", arguments.clone()).await.unwrap(), arguments);
+    assert_eq!(op_seen.get_rpc_tool_schemas("")[0]["name"], "echo");
 
     op.disconnect().await.unwrap();
     robot.disconnect().await.unwrap();

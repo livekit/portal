@@ -89,7 +89,6 @@ class Rpc:
     """JSON Schema of the arguments, a JSON object."""
     timeout: float
     """Seconds a caller waits."""
-    active_operator_only: bool
 
 
 @dataclass(frozen=True)

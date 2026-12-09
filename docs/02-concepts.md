@@ -231,8 +231,9 @@ tools = found.get_rpc_tools()            # LiveKit Agents function tools
 specs = found.get_rpc_tool_schemas()     # {name, description, parameters} dicts
 ```
 
-RPC does not pass through the active-operator gate unless it asks to:
-`@robot.rpc(active_operator_only=True)` refuses any other caller. To keep an
+RPC does not pass through the active-operator gate: a handler that must
+refuse other callers checks `call.caller_identity` itself, see
+[RPC](reference/api.md#rpc). To keep an
 RPC from an agent, pass the agent a subset of the tools. Operators and
 observers declare RPCs the same way, such as a policy's `run_task`.
 

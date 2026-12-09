@@ -137,25 +137,38 @@ export interface Keypoint {
  */
 export type SchemaJson = { version: number; role: Role; meta: Record<string, unknown> } & Record<string, unknown>;
 
-export interface RobotParticipant {
-  identity: string;
-  /** `portal/` and a hash of the schema's text. */
-  schemaName: string;
-  /** The schema as the robot wrote it, comments included. */
-  yaml: string;
-  schema: SchemaJson;
-}
-
-/** An operator or observer, with its schema if it declared one. */
-export interface Participant {
-  identity: string;
-  role: 'operator' | 'observer';
-  schemaName: string | null;
-  yaml: string | null;
-  schema: SchemaJson | null;
-}
-
+/** A raw RPC handler: it gets the payload as sent and returns the reply text. */
 export type RpcHandler = (data: RpcInvocationData) => Promise<string>;
+
+/** An RPC this peer offers, declared before `connect`. */
+export interface RpcMethod {
+  /** Letters, digits, `_` and `-`, at most 64. */
+  name: string;
+  /** What an agent reads. */
+  description: string;
+  /** JSON Schema of the payload, a JSON object of the arguments. */
+  params: Record<string, unknown>;
+  /** How long a caller waits. Defaults to 10 s. */
+  timeoutMs?: number;
+  /** Gets the payload as sent, and `callerIdentity` to check who may call. Reply with JSON for `call()`. */
+  handler: RpcHandler;
+}
+
+/** A declared RPC, as a stored schema lists it under `rpcs`. */
+export interface Rpc {
+  name: string;
+  description: string;
+  params: Record<string, unknown>;
+  /** Seconds. */
+  timeout: number;
+}
+
+/** An RPC as an LLM tool definition. */
+export interface RpcToolSchema {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
 
 export interface PortalMetrics {
   sync: {

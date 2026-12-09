@@ -37,8 +37,8 @@ pub use livekit_portal_core::types::{
 };
 pub use livekit_portal_core::{
     Codec, DEFAULT_RPC_TIMEOUT, DType, Field, Group, Meta, PROTOCOL_VERSION, ParticipantSchema,
-    RPC_NOT_AUTHORIZED, RobotSchema, Rpc, SET_ACTIVE_OPERATOR_RPC, SchemaError, StallBehavior,
-    Video, View,
+    RPC_APPLICATION_ERROR, RPC_NOT_AUTHORIZED, RobotSchema, Rpc, SET_ACTIVE_OPERATOR_RPC,
+    SchemaError, StallBehavior, Video, View,
 };
 pub use peer::{Participant, Peer, RpcMethod};
 pub use remote::{Observer, Operator, Remote, RobotParticipant, Schemas};

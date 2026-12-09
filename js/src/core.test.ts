@@ -156,6 +156,22 @@ describe('wasm core', () => {
     expect(events(answer)).toContainEqual({ kind: 'rpcResult', id, result: { ok: 'pong', error: null } });
   });
 
+  it('hands over the RPCs a peer declared as tool schemas', () => {
+    const robot = new Core({ role: 'robot', schema: ROBOT_SCHEMA });
+    robot.declareRpc({ name: 'home', description: 'Go home.', params: { type: 'object' }, timeoutMs: 1500 });
+    const [define] = ofType(robot.connect({ localIdentity: 'robot', localAttributes: {}, peers: [], nowUs: T0 }) as Out[], 'defineSchema');
+    const op = new Core({ role: 'operator' });
+    const out = op.connect({ localIdentity: 'op', localAttributes: {}, peers: [{ identity: 'robot', attributes: robot.connectAttributes() }], nowUs: T0 }) as Out[];
+    const [fetch] = ofType(out, 'fetchSchema');
+    const got = op.step({ type: 'schema', id: fetch!.id, peer: 'robot', name: fetch!.name, yaml: define!.yaml }, T0) as Out[];
+    const found = events(got).find((e) => e.kind === 'robotChanged')?.robot;
+    expect(found.rpcTools).toEqual([{ name: 'home', description: 'Go home.', parameters: { type: 'object' } }]);
+    expect(found.schema.rpcs).toEqual([{ name: 'home', description: 'Go home.', params: { type: 'object' }, timeout: 1.5 }]);
+    // A call without a timeout waits the one the robot declared.
+    const { outputs } = op.performRpc({ method: 'home', payload: '{}', nowUs: T0 }) as { outputs: Out[] };
+    expect(ofType(outputs, 'rpc')[0]).toMatchObject({ to: 'robot', method: 'home', timeoutMs: 1500 });
+  });
+
   it('reports metrics as plain numbers', () => {
     const { robot } = pair();
     expect(robot.metrics()).toMatchObject({ transport: { statesSent: 0 }, timeSync: { source: 'portal' } });

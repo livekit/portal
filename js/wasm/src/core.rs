@@ -13,13 +13,15 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use livekit_portal_core::io::{RPC_NO_ROBOT, RPC_NOT_CONNECTED};
 use livekit_portal_core::session::parse_role;
 use livekit_portal_core::{
-    ActionSubscription, Connect, Input, OpId, Options, Packet, PerformRpc, PortalCore, Presence,
-    RemoteCore, RemoteInit, RobotCore, RobotInit, Role, RpcId, RpcRequest, SET_ACTIVE_OPERATOR_RPC,
-    SendAction, SendKeypoint, SendState, SendTelemetry, Source, Step, TimeSyncSource, View,
+    ActionSubscription, Connect, DEFAULT_RPC_TIMEOUT, Input, OpId, Options, Packet, PerformRpc,
+    PortalCore, Presence, RemoteCore, RemoteInit, RobotCore, RobotInit, Role, Rpc, RpcId,
+    RpcRequest, SET_ACTIVE_OPERATOR_RPC, SendAction, SendKeypoint, SendState, SendTelemetry,
+    Source, Step, TimeSyncSource, View,
 };
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
@@ -201,6 +203,15 @@ struct PerformRpcInput {
     payload: String,
     timeout_ms: Option<u32>,
     now_us: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RpcInput {
+    name: String,
+    description: String,
+    params: serde_json::Value,
+    timeout_ms: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -475,6 +486,24 @@ impl Core {
             }),
         };
         js::to_value(&own)
+    }
+
+    /// Before the first `connect`: the RPC is added to the schema this peer stores.
+    #[wasm_bindgen(js_name = declareRpc)]
+    pub fn declare_rpc(&mut self, rpc: JsValue) -> Result<(), JsError> {
+        let RpcInput { name, description, params, timeout_ms } = js::from_value(rpc)?;
+        let timeout = match timeout_ms {
+            Some(ms) => Duration::try_from_secs_f64(ms / 1000.0)
+                .map_err(|_| err(format!("RPC `{name}`: `timeoutMs` must be above 0")))?,
+            None => DEFAULT_RPC_TIMEOUT,
+        };
+        self.inner.declare_rpc(Rpc { name, description, params, timeout }).map_err(err)
+    }
+
+    /// The RPCs this peer declared, as its stored schema lists them.
+    #[wasm_bindgen(js_name = declaredRpcs)]
+    pub fn declared_rpcs(&self) -> Result<JsValue, JsError> {
+        js::to_value(&self.inner.declared_rpcs().iter().map(Rpc::to_json).collect::<Vec<_>>())
     }
 
     pub fn participants(&self, role: &str) -> Result<JsValue, JsError> {

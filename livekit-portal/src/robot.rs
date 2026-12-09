@@ -54,12 +54,12 @@ impl Robot {
     }
 
     /// With the RPCs declared so far.
-    pub fn schema(&self) -> Arc<RobotSchema> {
+    pub fn get_schema(&self) -> Arc<RobotSchema> {
         self.robot_core(|robot| robot.schema().clone())
     }
 
     /// The schema as stored: as written, comments included, with the RPCs declared so far.
-    pub fn raw_schema(&self) -> Arc<str> {
+    pub fn get_raw_schema(&self) -> Arc<str> {
         self.robot_core(|robot| robot.yaml().clone())
     }
 

@@ -176,14 +176,14 @@ The rule a view follows is in [Synchronization](synchronization.md).
 ## RPCs declared in code
 
 A peer declares its RPCs in code before `connect`: `@robot.rpc` in Python,
-`register_rpc` in Rust. See [RPC](api.md#rpc). At `connect`, Portal stores the
+`register_rpc` in Rust, `registerRpc` in JS. See [RPC](api.md#rpc). At `connect`, Portal stores the
 schema with one line per RPC appended, so `get_raw_schema()`, other peers and
 agents see one schema:
 
 ```yaml
 # Added by Portal from the robot's code.
 rpcs:
-  - {"name":"move_to","description":"Move the end effector to (x, y), in metres.","params":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"}},"required":["x","y"]},"timeout":10,"active_operator_only":false}
+  - {"name":"move_to","description":"Move the end effector to (x, y), in metres.","params":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"}},"required":["x","y"]},"timeout":10}
 ```
 
 | Key | Description |
@@ -192,7 +192,6 @@ rpcs:
 | `description` | What the RPC does, for an agent. |
 | `params` | JSON Schema of the payload, a JSON object of the arguments. |
 | `timeout` | Seconds a caller waits. |
-| `active_operator_only` | Any caller other than the active operator is refused. |
 
 The schema's name is the hash of this final text. A `rpcs:` section in a
 schema you write is an error.

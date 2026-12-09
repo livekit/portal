@@ -43,8 +43,8 @@ pub use base::{SendKeypoint, SendTelemetry};
 pub use error::{PortalError, PortalResult};
 pub use frame::FramePayload;
 pub use io::{
-    Connect, Event, Input, OpId, Output, Packet, ParticipantInfo, RPC_NO_ROBOT, RPC_NOT_AUTHORIZED,
-    RobotInfo, RpcId, RpcRequest, SET_ACTIVE_OPERATOR_RPC, Step,
+    Connect, Event, Input, OpId, Output, Packet, ParticipantInfo, RPC_APPLICATION_ERROR,
+    RPC_NO_ROBOT, RPC_NOT_AUTHORIZED, RobotInfo, RpcId, RpcRequest, SET_ACTIVE_OPERATOR_RPC, Step,
 };
 pub use keypoint::Keypoint;
 pub use metrics::{
@@ -59,7 +59,7 @@ pub use types::{
     TimeSyncSource, TypedValue, Values, VideoFrameData,
 };
 
-use base::{Base, PerformRpc as BasePerformRpc};
+use base::{Base, Call};
 use metrics::MetricsRegistry;
 
 pub struct PerformRpc {
@@ -137,17 +137,36 @@ impl<F: FramePayload> PortalCore<F> {
         Ok(std::mem::take(&mut base.out))
     }
 
-    /// The outcome arrives as `Event::RpcResult` for the returned id.
+    /// The outcome arrives as `Event::RpcResult` for the returned id. Without `timeout_ms` the
+    /// caller waits the timeout the destination declared for `method`, if it declared one.
     pub fn perform_rpc(&mut self, input: PerformRpc) -> PortalResult<(OpId, Vec<Output<F>>)> {
         let PerformRpc { to, method, payload, timeout_ms, now_us } = input;
         let default = match self {
             PortalCore::Robot(_) => self.get_active_operator(),
             PortalCore::Remote(_) => self.robot_identity(),
         };
+        let to = self.base().rpc_destination(to.or(default))?;
+        let timeout_ms = timeout_ms.or_else(|| {
+            let rpc = self.peer_rpcs(&to).iter().find(|r| r.name == method)?;
+            Some(u32::try_from(rpc.timeout.as_millis()).unwrap_or(u32::MAX))
+        });
         let base = self.base_mut();
         base.now_us = now_us;
-        let id = base.perform_rpc(BasePerformRpc { to, default, method, payload, timeout_ms })?;
+        let id = base.next_op();
+        base.send_rpc(id, Call { to, method, payload, timeout_ms });
         Ok((id, std::mem::take(&mut base.out)))
+    }
+
+    /// The RPCs `peer` declared, as far as its schema has arrived: the robot's, an operator's
+    /// or an observer's.
+    pub fn peer_rpcs(&self, peer: &str) -> &[Rpc] {
+        if let PortalCore::Remote(remote) = self
+            && let Some(robot) = remote.robot().filter(|robot| robot.identity == peer)
+        {
+            return &robot.schema.rpcs;
+        }
+        let schema = self.base().participant(peer).and_then(|p| p.schema.as_ref());
+        schema.map_or(&[], |schema| &schema.rpcs)
     }
 
     pub fn local_presence(&self) -> Presence {
@@ -187,19 +206,6 @@ impl<F: FramePayload> PortalCore<F> {
                 remote.base.own_schema.as_ref().map_or(&[], |own| &own.schema.rpcs)
             }
         }
-    }
-
-    /// Checked before a declared RPC's handler runs: one for the active operator only refuses
-    /// anyone else.
-    pub fn authorize_rpc(&self, method: &str, caller: &str) -> Result<(), RpcError> {
-        let rpc = self.declared_rpcs().iter().find(|r| r.name == method);
-        if rpc.is_some_and(|r| r.active_operator_only)
-            && self.base().roster.active_operator.as_deref() != Some(caller)
-        {
-            let message = format!("{method} is for the active operator only");
-            return Err(RpcError::new(RPC_NOT_AUTHORIZED, message, None));
-        }
-        Ok(())
     }
 
     pub fn options(&self) -> &Options {

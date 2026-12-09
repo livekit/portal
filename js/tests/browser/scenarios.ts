@@ -139,7 +139,7 @@ const scenarios: Record<string, () => Promise<void>> = {
     stop();
     const action = r.getAction().arm!;
     assert(action.active && typeof action.values.gripper === 'boolean', 'action from the active operator');
-    const m = r.metrics()!;
+    const m = r.getMetrics()!;
     assert(m.policy.e2eUsP95 !== null && m.transport.actionsReceived > 0, 'robot metrics');
     assert(op.getObservation() !== undefined, 'latest values');
     assert(Math.abs(op.getTimeUs() - r.getTimeUs()) < 50_000, 'operator clock on the robot timeline');
@@ -154,23 +154,23 @@ const scenarios: Record<string, () => Promise<void>> = {
     const b = await operator(room, 'op-b');
     const obs = await observer(room);
     await until(() => r.getOperatorParticipants().length === 2 && r.getObserverParticipants().length === 1, 'rosters');
-    assert(r.activeOperator === undefined, 'no one in control at start');
+    assert(r.getActiveOperator() === undefined, 'no one in control at start');
 
     const send = () => {
       a.sendAction({ j1: 1, gripper: true });
       b.sendAction({ j1: 2, gripper: false });
     };
     await a.setActiveOperator('op-a');
-    assert(r.activeOperator === 'op-a', 'robot pointer');
+    assert(r.getActiveOperator() === 'op-a', 'robot pointer');
     await until(() => (send(), r.getAction().arm?.sender === 'op-a'), 'op-a actions executed');
-    await until(() => b.activeOperator === 'op-a', 'other operators see the pointer');
+    await until(() => b.getActiveOperator() === 'op-a', 'other operators see the pointer');
 
     await obs.setActiveOperator('op-b');
     await until(() => (send(), r.getAction().arm?.sender === 'op-b'), 'observer hands control to op-b');
     assert(r.getAction().arm!.active, 'executed action is active');
 
     await r.setActiveOperator(null);
-    assert(r.activeOperator === undefined, 'robot clears the pointer');
+    assert(r.getActiveOperator() === undefined, 'robot clears the pointer');
     assert(changes.join(',') === 'op-a,op-b,', `pointer changes: ${changes.join(',')}`);
 
     const left: string[] = [];
@@ -210,26 +210,36 @@ const scenarios: Record<string, () => Promise<void>> = {
     stop();
   },
 
-  async 'rpc: user methods, application errors and unknown methods'() {
+  async 'rpc: declared methods, application errors and unknown methods'() {
     const room = newRoom();
     const r = new Robot(SCHEMA);
-    // Registered before connect: applied on connect.
-    r.registerRpcMethod('echo', async (d) => `${d.callerIdentity}:${d.payload}`);
-    r.registerRpcMethod('fail', async () => {
-      throw new RpcError(2001, 'nope', 'details');
+    const params = { type: 'object', properties: { text: { type: 'string' } } };
+    await r.registerRpc({
+      name: 'echo',
+      description: 'Echo the text.',
+      params,
+      handler: async (d) => JSON.stringify(`${d.callerIdentity}:${JSON.parse(d.payload).text}`),
+    });
+    await r.registerRpc({
+      name: 'fail',
+      description: 'Always fails.',
+      params,
+      handler: async () => {
+        throw new RpcError(2001, 'nope', 'details');
+      },
     });
     await connect(r, 'robot', room);
-    const op = await operator(room, 'op');
-    assert((await op.performRpc('echo', 'hi')) === 'op:hi', 'default destination is the robot');
+    const op = new Operator();
+    await op.registerRpc({ name: 'ping', description: 'Ping.', params: { type: 'object' }, handler: async () => '"pong"' });
+    await remote(op, 'op', room);
+    assert((await op.performRpc('echo', '{"text":"hi"}')) === '"op:hi"', 'default destination is the robot');
+    assert((await op.getRobotParticipant()!.call('echo', { text: 'hi' })) === 'op:hi', 'call parses the reply');
     const e = (await rejects(op.performRpc('fail', ''), /nope/, 'application error')) as RpcError;
     assert(e.code === 2001 && e.data === 'details', `error code and data: ${e.code} ${e.data}`);
     await rejects(op.performRpc('missing', ''), /./, 'unknown method');
-    r.unregisterRpcMethod('echo');
-    await rejects(op.performRpc('echo', ''), /./, 'unregistered method');
     // Robot to operator, after a handoff names the counterpart.
-    op.registerRpcMethod('ping', async () => 'pong');
     await op.setActiveOperator('op');
-    assert((await r.performRpc('ping', '')) === 'pong', 'robot reaches the active operator');
+    assert((await r.performRpc('ping', '')) === '"pong"', 'robot reaches the active operator');
   },
 
   async 'a portal reconnects after disconnect and stays usable'() {
@@ -244,7 +254,7 @@ const scenarios: Record<string, () => Promise<void>> = {
       const before = observations;
       await until(() => observations > before + 10, `observations in round ${round}`);
       await op.setActiveOperator('op');
-      await until(() => r.activeOperator === 'op', `handoff in round ${round}`);
+      await until(() => r.getActiveOperator() === 'op', `handoff in round ${round}`);
       await op.disconnect();
       assert(op.getObservation() === undefined, 'latest values cleared on disconnect');
     }
@@ -266,7 +276,7 @@ const scenarios: Record<string, () => Promise<void>> = {
     const before = observations;
     await until(() => observations > before + 10, `observations from the restarted robot`);
     await op.setActiveOperator('op');
-    await until(() => r2.activeOperator === 'op', 'handoff on the new robot');
+    await until(() => r2.getActiveOperator() === 'op', 'handoff on the new robot');
     stop();
   },
 
@@ -288,8 +298,8 @@ const scenarios: Record<string, () => Promise<void>> = {
       await until(() => observations > before + 20, `observations after ${scenario}`, 15_000);
     }
     await r.livekitRoom!.simulateScenario('full-reconnect');
-    const before = r.metrics()!.transport.actionsReceived;
-    await until(() => r.metrics()!.transport.actionsReceived > before + 20 && r.activeOperator === 'op', 'robot keeps executing after its own reconnect', 15_000);
+    const before = r.getMetrics()!.transport.actionsReceived;
+    await until(() => r.getMetrics()!.transport.actionsReceived > before + 20 && r.getActiveOperator() === 'op', 'robot keeps executing after its own reconnect', 15_000);
     stop();
   },
 
@@ -343,7 +353,7 @@ const scenarios: Record<string, () => Promise<void>> = {
     await sleep(10_000);
     stop();
     for (const [i, op] of ops.entries()) {
-      const m = op.metrics()!;
+      const m = op.getMetrics()!;
       assert(counts[i]! > 250, `op-${i + 1} observations: ${counts[i]}`);
       assert(m.sync.observationsDropped < 10, `op-${i + 1} dropped ${m.sync.observationsDropped} observations`);
     }

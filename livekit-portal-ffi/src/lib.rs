@@ -609,7 +609,6 @@ pub struct RpcMethod {
     /// JSON Schema of the payload, a JSON object of the arguments.
     pub params_json: String,
     pub timeout_ms: u64,
-    pub active_operator_only: bool,
 }
 
 /// The host's handler for one RPC method.
@@ -663,6 +662,25 @@ pub fn schema_rpc_tools(yaml: String) -> PortalResult<String> {
 pub fn participant_schema_to_json(yaml: String) -> PortalResult<String> {
     let schema = core::ParticipantSchema::parse(&yaml).map_err(core::PortalError::from)?;
     Ok(schema.to_json().to_string())
+}
+
+/// Values the bindings take from the core rather than repeat.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct Constants {
+    pub protocol_version: String,
+    /// The RPC error code for a caller that may not call.
+    pub rpc_not_authorized: u32,
+    /// LiveKit's RPC error code for a failure in the handler.
+    pub rpc_application_error: u32,
+}
+
+#[uniffi::export]
+pub fn constants() -> Constants {
+    Constants {
+        protocol_version: core::PROTOCOL_VERSION.to_string(),
+        rpc_not_authorized: core::RPC_NOT_AUTHORIZED,
+        rpc_application_error: core::RPC_APPLICATION_ERROR,
+    }
 }
 
 /// The name a schema is stored under: `portal/` and a hash of the text.
@@ -903,8 +921,8 @@ impl Portal {
     pub fn get_own_schema(&self) -> Option<OwnSchema> {
         match &self.inner {
             Inner::Robot(robot) => Some(OwnSchema {
-                yaml: robot.raw_schema().to_string(),
-                schema_json: robot.schema().to_json().to_string(),
+                yaml: robot.get_raw_schema().to_string(),
+                schema_json: robot.get_schema().to_json().to_string(),
             }),
             Inner::Operator(_) | Inner::Observer(_) => {
                 let remote = self.inner.remote().ok()?;
@@ -1026,7 +1044,7 @@ impl Portal {
         method: RpcMethod,
         handler: Arc<dyn RpcHandler>,
     ) -> PortalResult<()> {
-        let RpcMethod { name, description, params_json, timeout_ms, active_operator_only } = method;
+        let RpcMethod { name, description, params_json, timeout_ms } = method;
         let params = serde_json::from_str(&params_json).map_err(|e| {
             PortalError::InvalidRpc(format!("RPC `{name}`: `params` is not JSON: {e}"))
         })?;
@@ -1035,8 +1053,7 @@ impl Portal {
             Box::pin(async move { handler.handle(data.into()).await.map_err(Into::into) })
         });
         let timeout = Duration::from_millis(timeout_ms);
-        let method =
-            core::RpcMethod { name, description, params, timeout, active_operator_only, handler };
+        let method = core::RpcMethod { name, description, params, timeout, handler };
         Ok(self.inner.peer().register_rpc(method)?)
     }
 

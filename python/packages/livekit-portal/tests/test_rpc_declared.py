@@ -221,7 +221,7 @@ def test_the_decorator_takes_options_and_returns_the_function():
         """Go home."""
         return "home"
 
-    @robot.rpc(name="drive", timeout=2.5, active_operator_only=True)
+    @robot.rpc(name="drive", timeout=2.5)
     async def follow(path: list[Pose]) -> int:
         return len(path)
 
@@ -229,8 +229,8 @@ def test_the_decorator_takes_options_and_returns_the_function():
     assert asyncio.run(follow([])) == 0
     rpcs = robot.get_schema().rpcs
     assert list(rpcs) == ["home", "drive"]
-    assert (rpcs["home"].timeout, rpcs["home"].active_operator_only) == (10, False)
-    assert (rpcs["drive"].timeout, rpcs["drive"].active_operator_only) == (2.5, True)
+    assert (rpcs["home"].timeout, rpcs["drive"].timeout) == (10, 2.5)
+    assert robot.get_rpcs() == list(rpcs.values())
     assert rpcs["drive"].params == {"type": "object", "properties": {"path": {"type": "array", "items": POSE}}, "required": ["path"]}
 
 

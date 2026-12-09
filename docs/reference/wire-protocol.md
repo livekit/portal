@@ -215,11 +215,10 @@ with `portal.` are reserved.
 
 A peer's stored schema ends with an `rpcs:` list that Portal writes from the
 RPCs declared in code, one JSON object per line: `name`, `description`,
-`params` (the JSON Schema of the payload), `timeout` in seconds and
-`active_operator_only`. See [Schema](schema.md#rpcs-declared-in-code). The
-payload of a declared RPC is a JSON object of its arguments, and the reply is
-JSON. A peer refuses a call to an `active_operator_only` RPC from anyone but
-the robot's active operator with code `2003`.
+`params` (the JSON Schema of the payload) and `timeout` in seconds. See
+[Schema](schema.md#rpcs-declared-in-code). The payload of a declared RPC is a
+JSON object of its arguments, and the reply is JSON. A caller that gives no
+timeout waits the declared `timeout`.
 
 See [RPC](api.md#rpc) for the SDK-level surface.
 

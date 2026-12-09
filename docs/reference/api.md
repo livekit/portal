@@ -41,6 +41,7 @@ Enum arguments take the name in any case or the enum member
 await peer.connect(url, token)
 await peer.disconnect()
 peer.identity        # Optional[str], set after connect
+peer.room_name       # Optional[str], set after connect
 peer.role                    # Role.ROBOT | Role.OPERATOR | Role.OBSERVER
 ```
 
@@ -174,8 +175,9 @@ op.remove_view(name)
   group, or the first camera.
 - `remove_view` only removes a view this peer added. A robot view it replaced
   comes back.
-- A peer receives only the state groups its views read, unless `on_state` is
-  registered or it is recording.
+- A peer receives only the state groups its views read, unless
+  `set_raw_state(True)` is called, `on_state` is registered (it turns that on)
+  or it is recording.
 
 | Error | When |
 |---|---|
@@ -238,7 +240,7 @@ Operator and observer. `action_subscription` picks which actions reach
 | `"all"` | Every operator's actions, with `active` telling them apart. |
 
 - `get_action(group)` returns the latest `Action` of that group or `None`.
-  `get_action()` returns every group as a dict.
+  `get_actions()`, or `get_action()`, returns every group as a dict.
 - An operator's own actions echo back when the subscription would have
   delivered them from anyone else.
 - Label rows with `action.sender` and `action.active`, set on arrival.
@@ -323,6 +325,7 @@ Every peer syncs to the robot's clock in the background. It is always on.
 ```text
 peer.get_time_us() -> int             # now on the robot's clock
 peer.is_time_synced() -> bool
+await peer.wait_time_synced(timeout=10.0)   # TimeSyncTimeout after timeout seconds
 peer.on_time_synced(cb)          # first sync, and after each resync
 ```
 
@@ -382,7 +385,8 @@ peer.get_telemetry(sender)       # latest from that peer, or None
 For commands that need a reply. Every role declares and calls.
 
 ```text
-@peer.rpc                                     # or @peer.rpc(name=, description=, timeout=10.0, active_operator_only=False)
+@peer.rpc                                     # or @peer.rpc(name=, description=, timeout=10.0)
+peer.get_rpcs() -> List[Rpc]                  # what this peer declared
 await participant.call(method, **arguments) -> Any
 await peer.perform_rpc(method, payload="", destination=None, response_timeout_ms=None) -> str
 ```
@@ -410,9 +414,11 @@ class Pose:
     yaw: Annotated[float, "rad"] = 0.0
 
 
-@robot.rpc(active_operator_only=True, timeout=60)
-async def follow(path: list[Pose]) -> int:
+@robot.rpc(timeout=60)
+async def follow(path: list[Pose], call: RpcInvocationData) -> int:
     """Drive through each pose in turn. Returns the number reached."""
+    if call.caller_identity != robot.get_active_operator():
+        raise RpcError(RpcError.NOT_AUTHORIZED, "take control first")
     return await hardware.follow(path)
 
 
@@ -441,8 +447,11 @@ so every other peer and agent sees it. See
 |---|---|---|
 | `name` | the function's name | Letters, digits, `_` and `-`, at most 64. Unique per peer. A bad one raises `PortalError.InvalidRpc`. |
 | `description` | the docstring | What an agent reads. |
-| `timeout` | `10.0` | Seconds a caller waits: `call()`, the agent tools and the code environment. |
-| `active_operator_only` | `False` | Any caller other than the active operator is refused with code `2003` before the function runs. |
+| `timeout` | `10.0` | Seconds a caller waits: `call()`, the agent tools, the code environment, and `perform_rpc` without `response_timeout_ms`. |
+
+**Who may call.** Every peer and agent in the room may call every RPC. A
+handler that serves only the active operator checks the caller itself, as
+`follow` does above: `RpcError.NOT_AUTHORIZED` is `2003`.
 
 **Parameters** come from the type hints: `bool`, `int`, `float`, `str`,
 `list[T]`, `dict`, `Optional[T]`, `Literal[...]`, and a dataclass or
@@ -472,7 +481,8 @@ code and message in `str(e)`. Codes 1001 to 1999 belong to the LiveKit SDK.
 **Raw calls.** `perform_rpc` sends a string and returns the reply text as
 sent. An operator or observer calls the robot by default, the robot the active
 operator, otherwise the one other Portal peer, else `NoPeer` or
-`AmbiguousPeer`: pass `destination`.
+`AmbiguousPeer`: pass `destination`. Without `response_timeout_ms` it waits
+the timeout the destination declared for the method.
 
 **Limits**, from the LiveKit SDK: `RpcError.message` 256 bytes and
 `RpcError.data` 15 KB. Payloads between Portal peers have no 15 KB cap. To a
@@ -750,13 +760,13 @@ Method names match Python. The differences:
 |---|---|
 | `Robot(schema)` | `Robot::new(yaml, options)`, `Robot::from_file(path, options)` |
 | `Operator(schema=..., robot_schema=...)` | `Operator::with_schemas(Schemas { schema, robot_schema }, options)` |
-| `robot.get_schema()`, `get_raw_schema()` | `robot.schema()`, `robot.raw_schema()` |
-| `@peer.rpc` | `peer.register_rpc(RpcMethod { name, description, params, timeout, active_operator_only, handler })`. `params` is the JSON Schema; the handler gets the raw JSON payload. |
+| `@peer.rpc` | `peer.register_rpc(RpcMethod { name, description, params, timeout, handler })`. `params` is the JSON Schema; the handler gets the raw JSON payload. |
+| `participant.call(method, **arguments)` | `participant.call(method, serde_json::json!({ .. }))`, returning a `serde_json::Value`. |
+| `get_rpc_tool_schemas(prefix="")` | `get_rpc_tool_schemas(prefix)`, a `Vec<serde_json::Value>`. |
 | Keyword arguments | `Options { e2ee_key, time_sync_source, action_subscription, .. }` |
 | `add_view(name, rate, include, tick=...)` | `add_view(View { name, rate, include, tick })` |
-| `get_action()` on an operator or observer | `get_actions()`, and `get_action(group)` |
 | `bool`, `int`, `float` values | `TypedValue`, in a `Values` map (an `IndexMap`, in schema order). `TypedValue::F64` goes into any numeric field, whole for an integer one. |
-| `record_to`, `call`, `get_rpc_tools` | Python only |
+| `record_to`, `get_rpc_tools`, the code environment | Python only |
 
 | Crate | Holds |
 |---|---|
@@ -764,5 +774,42 @@ Method names match Python. The differences:
 | `livekit-portal-core` | The protocol, with no I/O: sync, clock, roster. |
 | `livekit-portal` | `Robot`, `Operator`, `Observer` over the LiveKit Rust SDK. |
 | `livekit-portal-ffi` | UniFFI bindings behind the Python package. |
+| `js/wasm` | The core compiled to WebAssembly, behind the browser package. |
 
-JS and the browser are not ported to v0.4.
+## JS
+
+The browser package in [`js/`](../../js) has the same methods in camelCase:
+`new Robot(schemaYaml, options)`, `new Operator({ schema, robotSchema }, options)`,
+`getActiveOperator()`, `getMetrics()`, `findRobotParticipant(timeoutMs)`. See
+its [README](../../js/README.md) for setup and limits.
+
+```ts
+import { Operator, Robot, RpcError } from '@livekit/portal';
+
+const robot = new Robot(schemaYaml);
+await robot.registerRpc({
+  name: 'move_to',
+  description: 'Move the end effector to (x, y), in metres.',
+  params: { type: 'object', properties: { x: { type: 'number' }, y: { type: 'number' } }, required: ['x', 'y'] },
+  timeoutMs: 10_000,
+  handler: async (call) => {
+    if (call.callerIdentity !== robot.getActiveOperator()) throw new RpcError(2003, 'take control first');
+    const { x, y } = JSON.parse(call.payload);
+    return JSON.stringify(await moveTo(x, y));
+  },
+});
+
+const found = await op.findRobotParticipant();
+await found.call('move_to', { x: 0.2, y: 0.1 });       // the reply, parsed from JSON
+found.getRpcToolSchemas('robot_');                      // [{ name, description, parameters }]
+```
+
+| Python | JS |
+|---|---|
+| `@peer.rpc` | `await peer.registerRpc({ name, description, params, timeoutMs, handler })`, before `connect`. `params` is the JSON Schema, written by hand. The handler gets `RpcInvocationData` with the raw JSON payload and returns the reply text: JSON, for `call()`. It rejects as `register_rpc` raises. |
+| `participant.call(method, **arguments)` | `participant.call(method, args)`, resolving to the parsed reply. |
+| `get_rpc_tool_schemas(prefix="")` | `getRpcToolSchemas(prefix = '')` |
+| `get_schema()`, `get_raw_schema()` | The same, `getSchema()` and `getRawSchema()`: on the peer, a `Participant` and a `RobotParticipant`. A schema is its parsed JSON, keys as in the yaml. |
+| `peer.identity`, `peer.room_name`, `peer.role` | `peer.identity`, `peer.roomName`, `peer.role` |
+| `PortalError` | An `Error` with the core's message; an RPC failure is livekit-client's `RpcError`. |
+| `record_to`, `send_video_frame` on a robot | Not in the browser. |

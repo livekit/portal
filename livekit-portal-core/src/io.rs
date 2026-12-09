@@ -31,6 +31,7 @@ pub const RPC_NOT_AUTHORIZED: u32 = 2003;
 pub const RPC_NO_ROBOT: u32 = 2004;
 /// LiveKit's own codes, reused so callers see one vocabulary.
 pub const RPC_UNSUPPORTED_METHOD: u32 = 1400;
+pub const RPC_APPLICATION_ERROR: u32 = 1500;
 pub const RPC_RECIPIENT_DISCONNECTED: u32 = 1503;
 
 /// How long the robot waits for a `set_active_operator` caller to appear in the rosters before

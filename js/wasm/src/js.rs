@@ -346,6 +346,8 @@ pub struct JsRobot {
     schema_name: String,
     yaml: Arc<str>,
     schema: serde_json::Value,
+    /// Its RPCs as `{name, description, parameters}` tool definitions.
+    rpc_tools: serde_json::Value,
 }
 
 impl From<&RobotInfo> for JsRobot {
@@ -355,6 +357,7 @@ impl From<&RobotInfo> for JsRobot {
             schema_name: r.schema_name.clone(),
             yaml: r.yaml.clone(),
             schema: r.schema.to_json(),
+            rpc_tools: r.schema.rpc_tools(),
         }
     }
 }
@@ -367,6 +370,8 @@ pub struct JsParticipant {
     schema_name: Option<String>,
     yaml: Option<Arc<str>>,
     schema: Option<serde_json::Value>,
+    /// Its RPCs as `{name, description, parameters}` tool definitions.
+    rpc_tools: serde_json::Value,
 }
 
 impl From<&ParticipantInfo> for JsParticipant {
@@ -377,6 +382,7 @@ impl From<&ParticipantInfo> for JsParticipant {
             schema_name: p.schema_name.clone(),
             yaml: p.yaml.clone(),
             schema: p.schema.as_ref().map(|s| s.to_json()),
+            rpc_tools: p.schema.as_ref().map_or_else(|| json!([]), |s| s.rpc_tools()),
         }
     }
 }

@@ -128,9 +128,7 @@ def test_the_full_example_parses():
     assert schema.views == {"policy": View("policy", 10.0, ["arm.left", "front"])}
     rpc = schema.rpcs["move_to"]
     assert rpc.params["properties"] == {"x": {"type": "number"}}
-    assert (rpc.description, rpc.timeout, rpc.active_operator_only) == (
-        "Move the end effector to x, in metres.", 10, False,
-    )
+    assert (rpc.description, rpc.timeout) == ("Move the end effector to x, in metres.", 10)
 
 
 def test_an_empty_views_list_means_no_views():

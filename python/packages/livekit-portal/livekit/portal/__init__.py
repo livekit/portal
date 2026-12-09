@@ -71,8 +71,15 @@ PortalError = _ffi.PortalError
 RpcInvocationData = _ffi.RpcInvocationData
 
 
+_CONSTANTS = _ffi.constants()
+
+
 class RpcError(_ffi.RpcError):
     """Raise it in an RPC to answer the caller with `code` and `message`."""
+
+    NOT_AUTHORIZED = _CONSTANTS.rpc_not_authorized
+    """For a caller that may not call, such as one that is not the active
+    operator."""
 
     def __init__(self, code: int, message: str, data: Optional[str] = None) -> None:
         super().__init__(code, message)
@@ -80,7 +87,7 @@ class RpcError(_ffi.RpcError):
         self.message = message
         self.data = data
 
-PROTOCOL_VERSION = "4"
+PROTOCOL_VERSION = _CONSTANTS.protocol_version
 
 
 @dataclass(frozen=True, slots=True)
@@ -308,8 +315,7 @@ def _safely_call(cb: Callable[..., Any], *args: Any) -> None:
         traceback.print_exc()
 
 
-# LiveKit's code for an application error.
-_RPC_APPLICATION_ERROR = 1500
+_RPC_APPLICATION_ERROR = _CONSTANTS.rpc_application_error
 
 
 def _application_error(message: str) -> _ffi.RpcError:
@@ -396,6 +402,11 @@ class _Peer:
         """`None` until connected."""
         return self._inner.identity()
 
+    @property
+    def room_name(self) -> Optional[str]:
+        """`None` until connected."""
+        return self._inner.room_name()
+
     def get_time_us(self) -> int:
         """Now, in microseconds on the robot's clock. Before the first sync
         it is local time. After it, it goes backwards only when the robot's
@@ -404,6 +415,11 @@ class _Peer:
 
     def is_time_synced(self) -> bool:
         return self._inner.is_time_synced()
+
+    async def wait_time_synced(self, timeout: float = 10.0) -> None:
+        """Wait until `get_time_us()` is on the robot's clock. Raises
+        `PortalError.TimeSyncTimeout` after `timeout` seconds."""
+        await self._inner.wait_time_synced(int(timeout * 1000))
 
     def on_time_synced(self, callback: Callable[[], Any]) -> None:
         """Fires on the first sync with the robot's clock and on each resync."""
@@ -492,7 +508,6 @@ class _Peer:
         name: Optional[str] = None,
         description: Optional[str] = None,
         timeout: float = 10.0,
-        active_operator_only: bool = False,
     ) -> Any:
         """Declare an RPC, before `connect`: `@peer.rpc` or `@peer.rpc(...)`
         on a `def` or `async def`, run on this peer's asyncio loop.
@@ -504,12 +519,12 @@ class _Peer:
         it optional. A parameter typed `RpcInvocationData` gets the call
         itself. A call's arguments are checked against the hints, and the
         return value is sent back as JSON. `raise RpcError(code, message)`
-        answers with that code.
+        answers with that code; a handler checks `call.caller_identity`
+        itself to refuse a caller.
 
-        `timeout` is how many seconds a caller waits. With
-        `active_operator_only`, any other caller is refused with
-        `NOT_AUTHORIZED` (2003). The RPC is listed in the schema this peer
-        stores, so every other peer and agent can call it."""
+        `timeout` is how many seconds a caller waits. The RPC is listed in
+        the schema this peer stores, so every other peer and agent can call
+        it."""
 
         def declare(fn: Callable[..., Any]) -> Callable[..., Any]:
             declared = _rpc.Declared.from_function(fn, name, description)
@@ -518,12 +533,16 @@ class _Peer:
                 description=declared.description,
                 params_json=json.dumps(declared.params),
                 timeout_ms=max(0, round(timeout * 1000)),
-                active_operator_only=active_operator_only,
             )
             self._inner.register_rpc(method, _RpcHandlerAdapter(declared))
             return fn
 
         return declare if fn is None else declare(fn)
+
+    def get_rpcs(self) -> List[Rpc]:
+        """The RPCs this peer declared, as listed in the schema it stores."""
+        schema = self.get_schema()
+        return [] if schema is None else list(schema.rpcs.values())
 
     async def perform_rpc(
         self,
@@ -534,7 +553,8 @@ class _Peer:
     ) -> str:
         """Call `method` on a peer. Without `destination` the call goes to
         the robot (from an operator or observer) or the active operator
-        (from the robot)."""
+        (from the robot). Without `response_timeout_ms` it waits the
+        timeout the peer declared for `method`."""
         return await self._inner.perform_rpc(destination, method, payload, response_timeout_ms)
 
     def get_metrics(self) -> PortalMetrics:
@@ -669,13 +689,7 @@ class _Callee:
 
     async def _perform(self, method: str, arguments: Dict[str, Any]) -> str:
         """The reply as sent: JSON text."""
-        schema = self.get_schema()
-        rpc = None if schema is None else schema.rpcs.get(method)
-        timeout = 10.0 if rpc is None else rpc.timeout
-        payload = json.dumps(arguments)
-        return await self._owner.perform_rpc(
-            method, payload, destination=self.identity, response_timeout_ms=round(timeout * 1000)
-        )
+        return await self._owner.perform_rpc(method, json.dumps(arguments), destination=self.identity)
 
     async def call(self, method: str, /, **arguments: Any) -> Any:
         """Call one of its RPCs with keyword arguments; returns the reply
@@ -887,17 +901,24 @@ class _Remote(_Peer):
         raw = self._inner.get_state(group)
         return None if raw is None else self._dispatcher.wrap_state(raw)
 
+    def set_raw_state(self, raw_state: bool) -> None:
+        """Receive every state group, not only the groups a view reads."""
+        self._inner.set_raw_state(raw_state)
+
     def on_state(self, callback: Callable[[State], Any]) -> None:
+        """Turns on `set_raw_state`, so it fires for every group."""
         self._dispatcher.callbacks["state"] = callback
         self._inner.set_raw_state(True)
 
     def get_action(self, group: Optional[str] = None) -> Union[Optional[Action], Dict[str, Action]]:
         """The latest action of `group`, or of every group as a dict."""
+        actions = self.get_actions()
+        return actions if group is None else actions.get(group)
+
+    def get_actions(self) -> Dict[str, Action]:
+        """The latest action of every group."""
         wrap = self._dispatcher.wrap_action
-        actions = self._inner.get_actions()
-        if group is None:
-            return {name: wrap(a) for name, a in actions.items()}
-        return wrap(actions[group]) if group in actions else None
+        return {name: wrap(a) for name, a in self._inner.get_actions().items()}
 
     def on_action(self, callback: Callable[[Action], Any]) -> None:
         self._dispatcher.callbacks["action"] = callback

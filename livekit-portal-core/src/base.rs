@@ -83,15 +83,6 @@ pub(crate) struct Call {
     pub timeout_ms: Option<u32>,
 }
 
-pub(crate) struct PerformRpc {
-    /// `None` picks `default`, or the only other peer in the room.
-    pub to: Option<PeerId>,
-    pub default: Option<PeerId>,
-    pub method: String,
-    pub payload: String,
-    pub timeout_ms: Option<u32>,
-}
-
 pub(crate) struct Base<F> {
     pub role: Role,
     pub options: Options,
@@ -564,30 +555,28 @@ impl<F> Base<F> {
         }
     }
 
-    pub fn perform_rpc(&mut self, input: PerformRpc) -> PortalResult<OpId> {
-        let PerformRpc { to, default, method, payload, timeout_ms } = input;
+    /// Where a call goes: `to`, else the only other Portal peer in the room.
+    pub fn rpc_destination(&self, to: Option<PeerId>) -> PortalResult<PeerId> {
         if self.local_peer.is_none() {
             return Err(PortalError::NotConnected);
         }
-        let to = match to.or(default) {
-            Some(to) => to,
-            None => {
-                // Participants without a Portal role, such as agents, do not count.
-                let roster = &self.roster;
-                let mut known =
-                    roster.robot.iter().chain(&roster.operators).chain(&roster.observers);
-                let Some(peer) = known.next() else {
-                    return Err(PortalError::NoPeer);
-                };
-                if known.any(|other| other != peer) {
-                    return Err(PortalError::AmbiguousPeer);
-                }
-                peer.clone()
-            }
+        if let Some(to) = to {
+            return Ok(to);
+        }
+        // Participants without a Portal role, such as agents, do not count.
+        let roster = &self.roster;
+        let mut known = roster.robot.iter().chain(&roster.operators).chain(&roster.observers);
+        let Some(peer) = known.next() else {
+            return Err(PortalError::NoPeer);
         };
-        let id = self.next_op();
-        self.send_rpc(id, Call { to, method, payload, timeout_ms });
-        Ok(id)
+        if known.any(|other| other != peer) {
+            return Err(PortalError::AmbiguousPeer);
+        }
+        Ok(peer.clone())
+    }
+
+    pub fn participant(&self, peer: &str) -> Option<&Arc<ParticipantInfo>> {
+        self.participants.get(peer)
     }
 
     pub fn send_rpc(&mut self, id: OpId, call: Call) {

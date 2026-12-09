@@ -44,9 +44,11 @@ def _declare(robot: Robot) -> None:
         """Drive through each pose."""
         return {"reached": len(path), "by": call.caller_identity, "last": path[-1]}
 
-    @robot.rpc(active_operator_only=True)
-    def drive(speed: float) -> float:
+    @robot.rpc
+    def drive(speed: float, call: RpcInvocationData) -> float:
         """Drive at a speed."""
+        if call.caller_identity != robot.get_active_operator():
+            raise RpcError(RpcError.NOT_AUTHORIZED, "take control first")
         return speed
 
     @robot.rpc
@@ -105,11 +107,11 @@ async def test_an_rpc_it_does_not_declare_is_unsupported(pair):
         await robot.call("fly", to="moon")
 
 
-async def test_an_rpc_for_the_active_operator_refuses_anyone_else(pair):
+async def test_a_handler_refuses_anyone_but_the_active_operator(pair):
     robot = await _started(pair, claim=False)
     other = await pair.add(Operator(), "other")
     observer = await pair.observer()
-    refused = "rpc error 2003: drive is for the active operator only"
+    refused = "rpc error 2003: take control first"
     for caller in (pair.operator, other, observer):
         with pytest.raises(PortalError.Rpc, match=refused):
             await caller.get_robot_participant().call("drive", speed=1)
@@ -120,7 +122,6 @@ async def test_an_rpc_for_the_active_operator_refuses_anyone_else(pair):
     for caller in (other, observer):
         with pytest.raises(PortalError.Rpc, match=refused):
             await caller.get_robot_participant().call("drive", speed=1)
-    assert robot.get_schema().rpcs["drive"].active_operator_only
 
     await observer.set_active_operator("other")
     assert await wait_for(lambda: pair.robot.get_active_operator() == "other")

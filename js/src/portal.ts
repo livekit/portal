@@ -36,12 +36,14 @@ import type {
   Keypoint,
   Observation,
   ObservationDrop,
-  Participant,
   PortalMetrics,
   PortalOptions,
   Role,
-  RobotParticipant,
+  Rpc,
   RpcHandler,
+  RpcMethod,
+  RpcToolSchema,
+  SchemaJson,
   Schemas,
   State,
   Telemetry,
@@ -78,6 +80,21 @@ interface JsFrame {
   timestampUs: number;
   source: VideoFrameData['source'];
 }
+interface JsRobot {
+  identity: string;
+  schemaName: string;
+  yaml: string;
+  schema: SchemaJson;
+  rpcTools: RpcToolSchema[];
+}
+interface JsParticipant {
+  identity: string;
+  role: 'operator' | 'observer';
+  schemaName: string | null;
+  yaml: string | null;
+  schema: SchemaJson | null;
+  rpcTools: RpcToolSchema[];
+}
 interface RpcResult {
   ok: string | null;
   error: { code: number; message: string; data: string | null } | null;
@@ -93,9 +110,9 @@ type CoreEvent =
   | { kind: 'timeSynced' }
   | { kind: 'operatorJoined' | 'operatorLeft'; identity: string }
   | { kind: 'activeOperatorChanged'; identity: string | null }
-  | { kind: 'robotChanged'; robot: RobotParticipant | null }
+  | { kind: 'robotChanged'; robot: JsRobot | null }
   | { kind: 'robotRejected'; identity: string; reason: string }
-  | { kind: 'participantChanged'; identity: string; participant: Participant | null }
+  | { kind: 'participantChanged'; identity: string; participant: JsParticipant | null }
   | { kind: 'rpcResult'; id: number; result: RpcResult };
 type Bytes = Uint8Array<ArrayBuffer>;
 type Output =
@@ -181,6 +198,68 @@ interface RemoteData {
 
 const key = (peer: string, track: string) => `${peer}\u0000${track}`;
 
+/** A peer whose declared RPCs can be called, or handed to an LLM as tools. */
+abstract class Callee {
+  readonly identity: string;
+  protected constructor(
+    protected readonly info: { identity: string; rpcTools: RpcToolSchema[] },
+    private readonly owner: Portal,
+  ) {
+    this.identity = info.identity;
+  }
+
+  /**
+   * Calls one of its RPCs with a JSON object of arguments; resolves to the
+   * reply parsed from JSON. Waits the RPC's declared timeout.
+   */
+  async call(method: string, args: Record<string, unknown> = {}): Promise<unknown> {
+    const reply = await this.owner.performRpc(method, JSON.stringify(args), { destination: this.identity });
+    return reply ? JSON.parse(reply) : null;
+  }
+
+  /** Every RPC it declared as a tool definition, each name after `prefix`. */
+  getRpcToolSchemas(prefix = ''): RpcToolSchema[] {
+    return this.info.rpcTools.map((tool) => ({ ...tool, name: prefix + tool.name }));
+  }
+}
+
+/** The robot, as an operator or observer sees it. */
+export class RobotParticipant extends Callee {
+  /** `portal/` and a hash of the schema's text. */
+  readonly schemaName: string;
+  constructor(protected override readonly info: JsRobot, owner: Portal) {
+    super(info, owner);
+    this.schemaName = info.schemaName;
+  }
+  getSchema(): SchemaJson {
+    return this.info.schema;
+  }
+  /** The schema as the robot wrote it, comments included, with its RPCs. */
+  getRawSchema(): string {
+    return this.info.yaml;
+  }
+}
+
+/** An operator or observer, as any other peer sees it. */
+export class Participant extends Callee {
+  readonly role: 'operator' | 'observer';
+  /** `portal/` and a hash of its schema's text; `null` without one. */
+  readonly schemaName: string | null;
+  constructor(protected override readonly info: JsParticipant, owner: Portal) {
+    super(info, owner);
+    this.role = info.role;
+    this.schemaName = info.schemaName;
+  }
+  /** `null` when it declared no schema. */
+  getSchema(): SchemaJson | null {
+    return this.info.schema;
+  }
+  /** The schema as the participant wrote it, comments included, with its RPCs. */
+  getRawSchema(): string | null {
+    return this.info.yaml;
+  }
+}
+
 /** One LiveKit Portal peer. Use `Robot`, `Operator` or `Observer`. */
 export class Portal {
   protected core?: Core;
@@ -207,7 +286,7 @@ export class Portal {
   protected robotState: RobotState = { kind: 'unknown' };
 
   protected constructor(
-    private readonly role: Role,
+    readonly role: Role,
     private readonly schemas: Schemas,
     private readonly options: PortalOptions,
   ) {}
@@ -221,7 +300,7 @@ export class Portal {
   async connect(url: string, token: string, options: ConnectOptions = {}): Promise<void> {
     if (this.room) throw new Error('already connected');
     await loadWasm();
-    const core = (this.core ??= new Core({ role: this.role, ...this.schemas, options: this.options }));
+    const core = this.makeCore();
     const own = core.ownSchema() as { schema: { videos?: unknown[] } } | null;
     if (this.role === 'robot' && own?.schema.videos?.length) {
       throw new Error('a browser robot cannot publish video tracks yet');
@@ -348,14 +427,22 @@ export class Portal {
   get identity(): string | undefined {
     return this.core?.identity();
   }
+  /** `undefined` until connected. */
+  get roomName(): string | undefined {
+    return this.room?.name;
+  }
   /** The operator whose actions the robot executes. */
-  get activeOperator(): string | undefined {
+  getActiveOperator(): string | undefined {
     return this.core?.activeOperator();
   }
   get robotIdentity(): string | undefined {
     return this.core?.robotIdentity();
   }
-  /** This peer's own schema as written; `undefined` before `connect` or without one. */
+  /** This peer's own schema, with the RPCs declared so far; `undefined` before the wasm loads or without one. */
+  getSchema(): SchemaJson | undefined {
+    return (this.core?.ownSchema() as { schema: SchemaJson } | null)?.schema;
+  }
+  /** This peer's own schema as stored: as written, with the RPCs declared so far. */
   getRawSchema(): string | undefined {
     return (this.core?.ownSchema() as { yaml: string } | null)?.yaml;
   }
@@ -378,7 +465,8 @@ export class Portal {
     return this.findParticipant('observer', identity, timeoutMs);
   }
   private participants(role: Participant['role']): Participant[] {
-    return (this.core?.participants(role) as Participant[] | undefined) ?? [];
+    const found = (this.core?.participants(role) as JsParticipant[] | undefined) ?? [];
+    return found.map((info) => new Participant(info, this));
   }
   private findParticipant(role: Participant['role'], identity: string, timeoutMs: number): Promise<Participant> {
     const found = () => this.participants(role).find((p) => p.identity === identity);
@@ -387,22 +475,27 @@ export class Portal {
 
   // --- RPC ------------------------------------------------------------------
 
-  // TODO: declare RPCs in code, listed in the stored schema, as `register_rpc` does in Rust and `@peer.rpc` in Python.
-  /** Before or after `connect`. The RPC is not listed in this peer's schema. */
-  registerRpcMethod(method: string, handler: RpcHandler): void {
-    this.rpcHandlers.set(method, handler);
-    this.room?.unregisterRpcMethod(method);
-    this.room?.registerRpcMethod(method, handler);
+  /**
+   * Before the first `connect`: the RPC is added to the schema this peer
+   * stores, so other peers and agents can call it. Rejects a bad name or
+   * `params`, a name declared twice, or a call after `connect`.
+   */
+  async registerRpc(rpc: RpcMethod): Promise<void> {
+    await loadWasm();
+    const { handler, ...declared } = rpc;
+    this.makeCore().declareRpc(declared);
+    this.rpcHandlers.set(rpc.name, handler);
   }
 
-  unregisterRpcMethod(method: string): void {
-    this.rpcHandlers.delete(method);
-    this.room?.unregisterRpcMethod(method);
+  /** The RPCs this peer declared, as its stored schema lists them. */
+  getRpcs(): Rpc[] {
+    return (this.core?.declaredRpcs() as Rpc[] | undefined) ?? [];
   }
 
   /**
    * With no destination the call goes to the robot for an operator or
-   * observer, the active operator for the robot, else the only other Portal peer.
+   * observer, the active operator for the robot, else the only other Portal
+   * peer. Without `responseTimeoutMs` it waits the timeout the peer declared for `method`.
    */
   performRpc(method: string, payload: string, opts: RpcOptions = {}): Promise<string> {
     return this.call((core, nowUs) =>
@@ -439,7 +532,7 @@ export class Portal {
   }
 
   /** Since construction or the last `resetMetrics`. */
-  metrics(): PortalMetrics | undefined {
+  getMetrics(): PortalMetrics | undefined {
     return this.core?.metrics();
   }
 
@@ -449,6 +542,11 @@ export class Portal {
   }
 
   // --- Driver ---------------------------------------------------------------
+
+  /** Once the wasm is loaded. */
+  private makeCore(): Core {
+    return (this.core ??= new Core({ role: this.role, ...this.schemas, options: this.options }));
+  }
 
   protected connected(): Core {
     if (!this.core || !this.room) throw new Error('not connected');
@@ -714,11 +812,13 @@ export class Portal {
       case 'activeOperatorChanged':
         cb.activeOperatorChanged?.(e.identity);
         break;
-      case 'robotChanged':
+      case 'robotChanged': {
         this.latest = new Latest();
-        this.robotState = e.robot ? { kind: 'ready', robot: e.robot } : { kind: 'unknown' };
-        cb.robotChanged?.(e.robot);
+        const robot = e.robot && new RobotParticipant(e.robot, this);
+        this.robotState = robot ? { kind: 'ready', robot } : { kind: 'unknown' };
+        cb.robotChanged?.(robot);
         break;
+      }
       case 'robotRejected':
         this.robotState = { kind: 'rejected', reason: e.reason };
         break;

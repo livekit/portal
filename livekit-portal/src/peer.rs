@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use livekit::prelude::*;
 use livekit_portal_core::error::{PortalError, PortalResult};
-use livekit_portal_core::io::{RPC_NO_ROBOT, RPC_NOT_CONNECTED};
+use livekit_portal_core::io::{RPC_APPLICATION_ERROR, RPC_NO_ROBOT, RPC_NOT_CONNECTED};
 use livekit_portal_core::keypoint::Keypoint;
 use livekit_portal_core::metrics::{MetricsRegistry, PortalMetrics};
 use livekit_portal_core::rpc::{RpcError, RpcHandler, RpcInvocationData};
@@ -40,6 +40,7 @@ use livekit_portal_core::{
     SendTelemetry, Step,
 };
 use parking_lot::Mutex;
+use serde_json::Value;
 use tokio::runtime::Handle;
 use tokio::sync::{oneshot, watch};
 
@@ -291,15 +292,9 @@ async fn set_attributes(
     Err(e.to_string())
 }
 
-/// The core refuses a caller the RPC is not for before the handler runs.
-fn register_handler(
-    lp: &LocalParticipant,
-    method: String,
-    handler: RpcHandler,
-    shared: Weak<Shared>,
-) {
-    lp.register_rpc_method(method.clone(), move |data| {
-        let (handler, shared, method) = (handler.clone(), shared.clone(), method.clone());
+fn register_handler(lp: &LocalParticipant, method: String, handler: RpcHandler) {
+    lp.register_rpc_method(method, move |data| {
+        let handler = handler.clone();
         Box::pin(async move {
             let data = RpcInvocationData {
                 request_id: data.request_id,
@@ -307,14 +302,7 @@ fn register_handler(
                 payload: data.payload,
                 response_timeout: data.response_timeout,
             };
-            let not_connected = || RpcError::new(RPC_NOT_CONNECTED, "not connected", None);
-            let authorized = shared.upgrade().ok_or_else(not_connected).and_then(|shared| {
-                shared.with_core(|core, _| core.authorize_rpc(&method, &data.caller_identity))
-            });
-            let result = match authorized {
-                Ok(()) => handler(data).await,
-                Err(e) => Err(e),
-            };
+            let result = handler(data).await;
             result.map_err(|e| livekit::prelude::RpcError::new(e.code, e.message, e.data))
         })
     });
@@ -330,9 +318,7 @@ pub struct RpcMethod {
     pub params: serde_json::Value,
     /// How long a caller waits; `DEFAULT_RPC_TIMEOUT` is usual.
     pub timeout: Duration,
-    /// Any caller but the active operator is refused with `RPC_NOT_AUTHORIZED`.
-    pub active_operator_only: bool,
-    /// Gets the payload as sent.
+    /// Gets the payload as sent, and the caller's identity to check who may call.
     pub handler: RpcHandler,
 }
 
@@ -350,9 +336,22 @@ pub struct Peer {
 }
 
 /// An operator or observer, as any other peer sees it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone)]
 pub struct Participant {
     info: Arc<ParticipantInfo>,
+    peer: Weak<Shared>,
+}
+
+impl PartialEq for Participant {
+    fn eq(&self, other: &Self) -> bool {
+        self.info == other.info
+    }
+}
+
+impl std::fmt::Debug for Participant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.info.fmt(f)
+    }
 }
 
 impl Participant {
@@ -369,10 +368,60 @@ impl Participant {
         self.info.schema.as_ref()
     }
 
-    /// The schema as the participant wrote it, comments included.
+    /// The schema as the participant wrote it, comments included, with its RPCs.
     pub fn get_raw_schema(&self) -> Option<&str> {
         self.info.yaml.as_deref()
     }
+
+    /// Calls one of its RPCs with a JSON object of arguments; returns the reply parsed from
+    /// JSON. Waits the RPC's declared timeout.
+    pub async fn call(&self, method: &str, arguments: Value) -> PortalResult<Value> {
+        call_peer(&self.peer, CallPeer { to: &self.info.identity, method, arguments }).await
+    }
+
+    /// Every RPC it declared as a `{name, description, parameters}` tool definition, each name
+    /// after `prefix`.
+    pub fn get_rpc_tool_schemas(&self, prefix: &str) -> Vec<Value> {
+        let rpcs = self.info.schema.as_ref().map_or(&[][..], |schema| &schema.rpcs);
+        rpc_tool_schemas(rpcs, prefix)
+    }
+}
+
+pub(crate) struct CallPeer<'a> {
+    pub to: &'a str,
+    pub method: &'a str,
+    pub arguments: Value,
+}
+
+pub(crate) async fn call_peer(peer: &Weak<Shared>, call: CallPeer<'_>) -> PortalResult<Value> {
+    let CallPeer { to, method, arguments } = call;
+    let shared = peer.upgrade().ok_or(PortalError::NotConnected)?;
+    let input = |now_us| PerformRpc {
+        to: Some(to.to_string()),
+        method: method.to_string(),
+        payload: arguments.to_string(),
+        timeout_ms: None,
+        now_us,
+    };
+    let reply = shared.call(|core, now_us| core.perform_rpc(input(now_us))).await?;
+    if reply.is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_str(&reply).map_err(|e| {
+        let message = format!("the reply of {method} is not JSON: {e}");
+        PortalError::Rpc(RpcError::new(RPC_APPLICATION_ERROR, message, None))
+    })
+}
+
+pub(crate) fn rpc_tool_schemas(rpcs: &[Rpc], prefix: &str) -> Vec<Value> {
+    let tool = |rpc: &Rpc| {
+        serde_json::json!({
+            "name": format!("{prefix}{}", rpc.name),
+            "description": rpc.description,
+            "parameters": rpc.params,
+        })
+    };
+    rpcs.iter().map(tool).collect()
 }
 
 impl Peer {
@@ -490,7 +539,7 @@ impl Peer {
             // After the core's connect, which ends declaring: `register_rpc` declares under this
             // lock, so every RPC declared is here.
             for (method, handler) in self.rpc_handlers.lock().iter() {
-                register_handler(&lp, method.clone(), handler.clone(), Arc::downgrade(shared));
+                register_handler(&lp, method.clone(), handler.clone());
             }
 
             // The schema is stored before the robot announces its name, so
@@ -707,7 +756,8 @@ impl Peer {
 
     fn participants(&self, role: Role) -> Vec<Participant> {
         let found = self.shared.with_core(|core, _| core.get_participants(role));
-        found.into_iter().map(|info| Participant { info }).collect()
+        let peer = Arc::downgrade(&self.shared);
+        found.into_iter().map(|info| Participant { info, peer: peer.clone() }).collect()
     }
 
     async fn find_participant(
@@ -752,10 +802,9 @@ impl Peer {
 
     /// Before the first `connect`: the RPC is added to the schema this peer stores.
     pub fn register_rpc(&self, method: RpcMethod) -> PortalResult<()> {
-        let RpcMethod { name, description, params, timeout, active_operator_only, handler } =
-            method;
+        let RpcMethod { name, description, params, timeout, handler } = method;
         let mut handlers = self.rpc_handlers.lock();
-        let rpc = Rpc { name: name.clone(), description, params, timeout, active_operator_only };
+        let rpc = Rpc { name: name.clone(), description, params, timeout };
         self.shared.with_core(|core, _| core.declare_rpc(rpc))?;
         handlers.insert(name, handler);
         Ok(())

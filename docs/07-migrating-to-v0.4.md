@@ -9,7 +9,8 @@ v0.3 and v0.4 peers cannot share a room. A peer on another version is logged as
 `[version-mismatch]` and left out of every roster, so an operator that raises
 `PortalError.NoRobot` right after an upgrade is usually facing an old robot.
 
-The browser package in `js/` is not ported yet and still speaks v0.3.
+The browser package in `js/` speaks v0.4 too, with the limits in its
+[README](../js/README.md).
 
 ## 2. Enable data blobs on the server
 
@@ -195,6 +196,9 @@ robot first. See [Recording](04-recording.md).
 | `perform_rpc(name, json.dumps(args), destination=...)` | `participant.call(name, **args)`, which parses the reply. `perform_rpc` stays for raw text. |
 | `RpcError.Error(code, message, data)` | `RpcError(code, message, data=None)`. |
 | `PortalError.RpcWithoutHandler` | Gone: a declared RPC always has its handler. |
+| JS `registerRpcMethod`, `unregisterRpcMethod` | `await peer.registerRpc({ name, description, params, timeoutMs, handler })` before `connect`. |
+| JS `peer.activeOperator`, `peer.metrics()` | `peer.getActiveOperator()`, `peer.getMetrics()`. |
+| JS participant fields `yaml`, `schema` | `getRawSchema()`, `getSchema()`, beside `call()` and `getRpcToolSchemas()`. |
 
 ## 8. Re-record before converting
 

@@ -15,6 +15,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::error::{PortalError, PortalResult};
+
 /// `kind` is the wire's `type`, a Rust keyword.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Keypoint {
@@ -32,6 +34,16 @@ struct Wire {
     #[serde(default)]
     payload: Map<String, Value>,
     timestamp_us: u64,
+}
+
+/// A payload given as JSON text, as a binding gets it.
+pub fn payload_from_json(json: &str) -> PortalResult<Map<String, Value>> {
+    let invalid = |reason: String| PortalError::InvalidKeypoint(reason);
+    match serde_json::from_str(json) {
+        Ok(Value::Object(payload)) => Ok(payload),
+        Ok(_) => Err(invalid("the payload must be a JSON object".into())),
+        Err(e) => Err(invalid(format!("the payload is not JSON: {e}"))),
+    }
 }
 
 #[doc(hidden)]
@@ -59,6 +71,17 @@ mod tests {
 
     fn map(value: Value) -> Map<String, Value> {
         value.as_object().expect("object").clone()
+    }
+
+    #[test]
+    fn a_payload_from_json_is_an_object() {
+        assert_eq!(payload_from_json(r#"{"a": 1}"#).unwrap(), map(serde_json::json!({ "a": 1 })));
+        for bad in ["[1]", "{"] {
+            assert!(
+                matches!(payload_from_json(bad), Err(PortalError::InvalidKeypoint(_))),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

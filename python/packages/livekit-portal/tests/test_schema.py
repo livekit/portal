@@ -205,10 +205,13 @@ TOOLS = _with(
 
 def _participant(schema: dict) -> RobotParticipant:
     text = json.dumps(schema)
-    info = ffi.RobotInfo(
+    rpcs = RobotSchema.parse(text).rpcs.values()
+    tools = [{"name": r.name, "description": r.description, "parameters": r.params} for r in rpcs]
+    info = ffi.RobotParticipantInfo(
         identity="robot",
         yaml=text,
         schema_json=ffi.schema_to_json(text),
+        rpc_tools_json=json.dumps(tools),
     )
     return RobotParticipant(info, Operator())
 

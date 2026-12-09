@@ -222,10 +222,11 @@ def test_nothing_is_accepted_after_stop():
 def test_observer_records_one_sink_at_a_time():
     obs = Observer()
     obs._on_robot_changed(
-        ffi.RobotInfo(
+        ffi.RobotParticipantInfo(
             identity="robot",
             yaml=YAML,
             schema_json=ffi.schema_to_json(YAML),
+            rpc_tools_json="[]",
         )
     )
     try:

@@ -124,14 +124,16 @@ def test_frames_are_checked_before_they_are_sent():
         robot.send_video_frame("cam", b"\x00" * 48)
     with pytest.raises(ValueError, match="size mismatch"):
         robot.send_video_frame("cam", b"\x00" * 47, width=4, height=4)
-    with pytest.raises(PortalError.UnknownVideoTrack):
+    with pytest.raises(PortalError.UnknownVideo):
         robot.send_video_frame("nope", np.zeros((4, 4, 3), dtype=np.uint8))
 
 
 def test_a_frame_is_handed_over_as_rgb_bytes():
     robot = Robot({**SCHEMA, "videos": [{"name": "cam", "codec": "vp8"}]})
     sent = []
-    robot._inner = SimpleNamespace(send_video_frame=lambda *args: sent.append(args))
+    robot._inner = SimpleNamespace(
+        send_video_frame=lambda f: sent.append((f.video, f.rgb, f.width, f.height, f.timestamp_us))
+    )
     pixels = np.arange(2 * 4 * 3, dtype=np.uint8).reshape(2, 4, 3)
     robot.send_video_frame("cam", pixels, timestamp_us=5)
     robot.send_video_frame("cam", bytearray(pixels.tobytes()), width=4, height=2)
@@ -162,7 +164,9 @@ def test_a_robot_change_hands_over_the_participant_get_robot_participant_returns
     op.on_robot_changed(changes.append)
     text = json.dumps(SCHEMA)
     op._dispatcher.on_robot_changed(
-        ffi.RobotInfo(identity="robot", yaml=text, schema_json=ffi.schema_to_json(text))
+        ffi.RobotParticipantInfo(
+            identity="robot", yaml=text, schema_json=ffi.schema_to_json(text), rpc_tools_json="[]"
+        )
     )
     op._dispatcher.on_robot_changed(None)
     robot, gone = changes
@@ -184,9 +188,9 @@ def test_each_role_has_only_its_own_methods():
 
 def test_the_core_refuses_what_the_wrapper_hides():
     with pytest.raises(PortalError.WrongRole):
-        Observer()._inner.send_action({"a": ffi.Value.FLOAT(1.0)}, None, None, None)
+        Observer()._inner.send_action(ffi.SendAction(values={"a": ffi.Value.FLOAT(1.0)}))
     with pytest.raises(PortalError.WrongRole):
-        Operator()._inner.send_state({"j": ffi.Value.FLOAT(1.0)}, None, None)
+        Operator()._inner.send_state(ffi.SendState(values={"j": ffi.Value.FLOAT(1.0)}))
     with pytest.raises(PortalError.WrongRole):
         Robot(SCHEMA)._inner.add_view(ffi.View(name="v", rate=1.0, include=["default"], tick=None))
 

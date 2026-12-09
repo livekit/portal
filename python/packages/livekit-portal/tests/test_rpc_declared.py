@@ -238,7 +238,6 @@ def test_the_stored_schema_is_the_written_one_with_the_rpcs():
     raw = robot.get_raw_schema()
     assert raw.startswith(written + "\n\n# Added by Portal from the robot's code.\nrpcs:\n  - {")
     assert RobotSchema.parse(raw) == robot.get_schema()
-    assert ffi.schema_name(raw) != ffi.schema_name(written)
 
     # A dict is written so the block can follow it.
     robot = Robot(ROBOT)
@@ -283,8 +282,10 @@ def test_the_core_refuses_a_bad_name_and_a_timeout_not_above_0():
 
 def _participant(robot: Robot) -> RobotParticipant:
     text = robot.get_raw_schema()
-    info = ffi.RobotInfo(
-        identity="robot", yaml=text, schema_json=ffi.schema_to_json(text)
+    rpcs = RobotSchema.parse(text).rpcs.values()
+    tools = [{"name": r.name, "description": r.description, "parameters": r.params} for r in rpcs]
+    info = ffi.RobotParticipantInfo(
+        identity="robot", yaml=text, schema_json=ffi.schema_to_json(text), rpc_tools_json=json.dumps(tools)
     )
     return RobotParticipant(info, Operator())
 

@@ -39,7 +39,7 @@ async def test_a_view_observes_its_groups_and_cameras(pair):
         View("policy", 10.0, ["arm", "base", "front"]),
         View("mine", 5.0, ["base"]),
     ]
-    with pytest.raises(PortalError.InvalidView, match="'leg' is neither a state group nor a camera"):
+    with pytest.raises(PortalError.InvalidView, match="'leg' is neither a state group nor a video"):
         op.add_view("bad", rate=5, include=["leg"])
     policy = []
     op.on_observation(policy.append, view="policy")

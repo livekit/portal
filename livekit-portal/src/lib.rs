@@ -24,7 +24,7 @@ pub mod rpc;
 mod sinks;
 mod video;
 
-pub use livekit_portal_core::{error, metrics, session, types, wire};
+pub use livekit_portal_core::{error, keypoint, metrics, session, types, wire};
 
 pub use livekit_portal_core::error::{PortalError, PortalResult};
 pub use livekit_portal_core::keypoint::Keypoint;
@@ -36,9 +36,9 @@ pub use livekit_portal_core::types::{
     TimeSyncSource, TypedValue, Values, VideoFrameData,
 };
 pub use livekit_portal_core::{
-    Codec, DEFAULT_RPC_TIMEOUT, DType, Field, Group, Meta, PROTOCOL_VERSION, ParticipantSchema,
-    RPC_APPLICATION_ERROR, RPC_NOT_AUTHORIZED, RobotSchema, Rpc, SET_ACTIVE_OPERATOR_RPC,
-    SchemaError, StallBehavior, Video, View,
+    AsOf, AsOfRow, AsOfSample, Codec, DEFAULT_RPC_TIMEOUT, DType, Field, Group, Meta,
+    PROTOCOL_VERSION, ParticipantSchema, RPC_APPLICATION_ERROR, RPC_NOT_AUTHORIZED, RobotSchema,
+    Rpc, SET_ACTIVE_OPERATOR_RPC, SchemaError, StallBehavior, Video, View, as_of,
 };
 pub use peer::{Participant, Peer, PerformRpc, RpcMethod, SendKeypoint, SendTelemetry};
 pub use remote::{Observer, Operator, Remote, RobotParticipant, SendAction};

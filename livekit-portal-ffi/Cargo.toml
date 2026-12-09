@@ -16,9 +16,7 @@ path = "uniffi-bindgen.rs"
 [dependencies]
 livekit-portal = { path = "../livekit-portal" }
 uniffi = { version = "0.33.0", features = ["cli", "tokio"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "sync", "macros"] }
 thiserror = { workspace = true }
-log = { workspace = true }
 env_logger = "0.11"
 ctor = "1"
 async-trait = "0.1"

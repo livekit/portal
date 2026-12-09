@@ -237,7 +237,7 @@ class _Dispatcher(_ffi.PortalCallbacks):
         # Recording tap: sees every raw record on the delivering thread.
         self.tap: Optional[Callable[[str, Any], None]] = None
         # Runs first on a robot change, on the delivering thread.
-        self.robot_hook: Optional[Callable[[Optional[_ffi.RobotInfo]], Any]] = None
+        self.robot_hook: Optional[Callable[[Optional[_ffi.RobotParticipantInfo]], Any]] = None
 
     def _schedule(self, cb: Callable[..., Any], *args: Any) -> None:
         loop = self.loop
@@ -295,10 +295,13 @@ class _Dispatcher(_ffi.PortalCallbacks):
     def on_active_operator_changed(self, identity: Optional[str]) -> None:
         self._fire("active_operator_changed", identity)
 
-    def on_robot_changed(self, robot: Optional[_ffi.RobotInfo]) -> None:
+    def on_robot_changed(self, robot: Optional[_ffi.RobotParticipantInfo]) -> None:
         hook = self.robot_hook
         if hook is not None:
             hook(robot)
+
+    def on_disconnected(self, reason: str) -> None:
+        self._fire("disconnected", reason)
 
 
 def _safely_call(cb: Callable[..., Any], *args: Any) -> None:
@@ -371,7 +374,8 @@ class _Peer:
             clock_skew_us=_clock_skew_us,
         )
         self._dispatcher = _Dispatcher()
-        self._inner = _ffi.Portal(self._role, robot_schema, options, self._dispatcher)
+        init = _ffi.PortalInit(role=self._role, robot_schema_yaml=robot_schema, options=options)
+        self._inner = _ffi.Portal(init, self._dispatcher)
 
     async def connect(self, url: str, token: str) -> None:
         """Join the room. The token needs `canUpdateOwnMetadata`: a peer
@@ -411,7 +415,7 @@ class _Peer:
     def send_telemetry(self, values: Mapping[str, Any], timestamp_us: Optional[int] = None) -> None:
         """Send the schema's `telemetry:` fields. A field left out carries
         forward its last sent value."""
-        self._inner.send_telemetry(_to_ffi(values), timestamp_us)
+        self._inner.send_telemetry(_ffi.SendTelemetry(values=_to_ffi(values), timestamp_us=timestamp_us))
 
     def get_telemetry(self, sender: str) -> Optional[Telemetry]:
         raw = self._inner.get_telemetry(sender)
@@ -435,7 +439,8 @@ class _Peer:
             payload = {}
         elif not isinstance(payload, dict):
             raise TypeError(f"keypoint payload must be a dict, got {payload.__class__.__name__}")
-        return list(await self._inner.send_keypoint(type, json.dumps(payload), timestamp_us))
+        keypoint = _ffi.SendKeypoint(kind=type, payload_json=json.dumps(payload), timestamp_us=timestamp_us)
+        return list(await self._inner.send_keypoint(keypoint))
 
     def on_keypoint(self, callback: Callable[[Keypoint], Any]) -> None:
         self._dispatcher.callbacks["keypoint"] = callback
@@ -538,15 +543,18 @@ class _Peer:
         (from the robot). Without `response_timeout_ms` it waits the
         timeout the peer declared for `method`. An error the RPC answers
         with raises `RpcError`."""
-        reply = await self._inner.perform_rpc(destination, method, payload, response_timeout_ms)
-        if reply.is_error():
-            raise RpcError(reply.code, reply.message, reply.data)
-        return reply.payload
+        call = _ffi.PerformRpc(
+            method=method, payload=payload, destination=destination, timeout_ms=response_timeout_ms
+        )
+        try:
+            return await self._inner.perform_rpc(call)
+        except _ffi.PortalError.Rpc as e:
+            raise RpcError(e.code, e.message, e.data) from None
 
     def get_raw_schema(self) -> str:
         """This peer's own schema as Portal stores it: as written, comments
         included, with the RPCs declared so far appended."""
-        return self._inner.get_own_schema().yaml
+        return self._inner.get_raw_schema()
 
     def on_action(self, callback: Callable[[Action], Any]) -> None:
         self._dispatcher.callbacks["action"] = callback
@@ -579,7 +587,7 @@ class Robot(_Peer):
 
     def get_schema(self) -> RobotSchema:
         """With the RPCs declared so far."""
-        return RobotSchema._from_json(self._inner.get_own_schema().schema_json)
+        return RobotSchema._from_json(self._inner.get_schema_json())
 
     def send_state(
         self,
@@ -591,7 +599,7 @@ class Robot(_Peer):
         """Send state. `values` may span several groups: each group whose
         fields are all there is sent, at most at its declared rate, so one
         call per control tick is enough. With `group`, only that group."""
-        self._inner.send_state(_to_ffi(values), group, timestamp_us)
+        self._inner.send_state(_ffi.SendState(values=_to_ffi(values), group=group, timestamp_us=timestamp_us))
 
     def send_video_frame(
         self,
@@ -621,7 +629,8 @@ class Robot(_Peer):
                 raise ValueError(f"raw RGB frame size mismatch: {w}x{h} needs {w * h * 3} bytes, got {len(rgb)}")
         else:
             raise TypeError(f"a frame is bytes or an (H, W, 3) uint8 np.ndarray, not {type(frame).__name__}")
-        self._inner.send_video_frame(track_name, rgb, w, h, timestamp_us)
+        frame = _ffi.SendVideoFrame(video=track_name, rgb=rgb, width=w, height=h, timestamp_us=timestamp_us)
+        self._inner.send_video_frame(frame)
 
     def get_action(self) -> Dict[str, Action]:
         """The newest action of each group from the active operator. A group
@@ -646,8 +655,6 @@ class _Callee:
         with its RPCs appended. What to hand a model as context."""
         return self._info.yaml
 
-    _tool_schemas: Callable[[], List[Dict[str, Any]]]
-
     async def _perform(self, method: str, arguments: Dict[str, Any]) -> str:
         """The reply as sent: JSON text."""
         return await self._owner.perform_rpc(method, json.dumps(arguments), destination=self.identity)
@@ -662,7 +669,7 @@ class _Callee:
     def get_rpc_tool_schemas(self, prefix: str = "") -> List[Dict[str, Any]]:
         """Every RPC it declared, as `{name, description, parameters}` tool
         definitions, each name after `prefix`. Empty if it declared none."""
-        return [{**spec, "name": prefix + spec["name"]} for spec in self._tool_schemas()]
+        return [{**spec, "name": prefix + spec["name"]} for spec in json.loads(self._info.rpc_tools_json)]
 
     def get_rpc_tools(self, prefix: str = "") -> List[Any]:
         """One LiveKit Agents function tool per RPC it declared, named after
@@ -707,21 +714,15 @@ class Participant(_Callee):
         be read."""
         return ParticipantSchema._from_json(self._info.schema_json)
 
-    def _tool_schemas(self) -> List[Dict[str, Any]]:
-        return json.loads(self._info.rpc_tools_json)
-
 
 class RobotParticipant(_Callee):
-    _info: _ffi.RobotInfo
+    _info: _ffi.RobotParticipantInfo
     _schema: Optional[RobotSchema] = None
 
     def get_schema(self) -> RobotSchema:
         if self._schema is None:
             self._schema = RobotSchema._from_json(self._info.schema_json)
         return self._schema
-
-    def _tool_schemas(self) -> List[Dict[str, Any]]:
-        return json.loads(_ffi.schema_rpc_tools(self._info.yaml))
 
 
 class _Remote(_Peer):
@@ -758,14 +759,14 @@ class _Remote(_Peer):
 
     def get_schema(self) -> ParticipantSchema:
         """This peer's own schema: its `meta` and the RPCs declared so far."""
-        return ParticipantSchema._from_json(self._inner.get_own_schema().schema_json)
+        return ParticipantSchema._from_json(self._inner.get_schema_json())
 
-    def _set_robot(self, info: Optional[_ffi.RobotInfo]) -> Optional[RobotParticipant]:
+    def _set_robot(self, info: Optional[_ffi.RobotParticipantInfo]) -> Optional[RobotParticipant]:
         robot = None if info is None else RobotParticipant(info, self)
         self._robot = robot
         return robot
 
-    def _on_robot_changed(self, info: Optional[_ffi.RobotInfo]) -> None:
+    def _on_robot_changed(self, info: Optional[_ffi.RobotParticipantInfo]) -> None:
         self._dispatcher._fire("robot_changed", self._set_robot(info))
 
     def get_robot_participant(self) -> Optional[RobotParticipant]:
@@ -779,7 +780,7 @@ class _Remote(_Peer):
         showed up (one on another protocol version, or whose schema cannot be
         used, counts as absent), and `PortalError.TimeSyncTimeout` if one did
         but its clock never answered."""
-        info = await self._inner.find_robot(int(timeout * 1000))
+        info = await self._inner.find_robot_participant(int(timeout * 1000))
         # The change callback may not have run yet on its own thread.
         robot = self._robot
         if robot is None or robot._info != info:
@@ -823,6 +824,7 @@ class _Remote(_Peer):
             self._dispatcher.callbacks["observation"] = callback
         else:
             self._dispatcher.view_callbacks[view] = callback
+        self._inner.watch_observations()
 
     def get_state(self, group: str) -> Optional[State]:
         raw = self._inner.get_state(group)
@@ -873,7 +875,10 @@ class Operator(_Remote):
         With `in_reply_to_ts_us=obs.timestamp_us` the robot measures policy
         latency, and the action is spaced by the observation's timestamp, so
         one answer per observation always goes out."""
-        self._inner.send_action(_to_ffi(values), group, timestamp_us, in_reply_to_ts_us)
+        action = _ffi.SendAction(
+            values=_to_ffi(values), group=group, timestamp_us=timestamp_us, in_reply_to_ts_us=in_reply_to_ts_us
+        )
+        self._inner.send_action(action)
 
 
 class Observer(_Remote):

@@ -123,7 +123,10 @@ impl TryFrom<Options> for core::Options {
     fn try_from(o: Options) -> PortalResult<Self> {
         let meta = match serde_json::from_str(&o.meta_json) {
             Ok(serde_json::Value::Object(meta)) => meta,
-            _ => return Err(PortalError::Schema("`meta` must be a JSON object".into())),
+            _ => {
+                let message = "`meta` must be a JSON object".into();
+                return Err(PortalError::Schema { message });
+            }
         };
         Ok(Self {
             e2ee_key: o.e2ee_key,
@@ -376,36 +379,35 @@ mirror_record!(
     }
 );
 
-/// A peer's own schema.
-#[derive(Debug, Clone, uniffi::Record)]
-pub struct OwnSchema {
-    /// The schema as stored.
-    pub yaml: String,
-    pub schema_json: String,
-}
-
-/// The robot an operator or observer found, with the schema it stored.
-#[derive(Debug, Clone, uniffi::Record)]
-pub struct RobotInfo {
+/// The robot as an operator or observer sees it, with the schema it stored.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct RobotParticipantInfo {
     pub identity: String,
-    /// The yaml exactly as the robot wrote it, comments included.
+    /// The yaml exactly as the robot wrote it, comments included, with its RPCs.
     pub yaml: String,
     /// The parsed schema, in the form `schema_to_json` returns.
     pub schema_json: String,
+    /// Its RPCs as a JSON list of `{name, description, parameters}` tool definitions.
+    pub rpc_tools_json: String,
 }
 
-impl From<&core::RobotParticipant> for RobotInfo {
+impl From<&core::RobotParticipant> for RobotParticipantInfo {
     fn from(robot: &core::RobotParticipant) -> Self {
         Self {
             identity: robot.identity().to_string(),
             yaml: robot.get_raw_schema().to_string(),
             schema_json: robot.get_schema().to_json().to_string(),
+            rpc_tools_json: tools_json(robot.get_rpc_tool_schemas("")),
         }
     }
 }
 
+fn tools_json(tools: Vec<serde_json::Value>) -> String {
+    serde_json::Value::Array(tools).to_string()
+}
+
 /// An operator or observer, with the schema Portal stored for it.
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct ParticipantInfo {
     pub identity: String,
     pub role: Role,
@@ -413,19 +415,18 @@ pub struct ParticipantInfo {
     pub yaml: String,
     /// The parsed schema: `meta`, and `rpcs` declared in code.
     pub schema_json: String,
-    /// Its RPCs as a JSON list of tool definitions.
+    /// Its RPCs as a JSON list of `{name, description, parameters}` tool definitions.
     pub rpc_tools_json: String,
 }
 
 impl From<&core::Participant> for ParticipantInfo {
     fn from(participant: &core::Participant) -> Self {
-        let schema = participant.get_schema();
         Self {
             identity: participant.identity().to_string(),
             role: participant.role().into(),
             yaml: participant.get_raw_schema().to_string(),
-            schema_json: schema.to_json().to_string(),
-            rpc_tools_json: schema.rpc_tools().to_string(),
+            schema_json: participant.get_schema().to_json().to_string(),
+            rpc_tools_json: tools_json(participant.get_rpc_tool_schemas("")),
         }
     }
 }
@@ -502,34 +503,94 @@ mirror_record!(
         }
 );
 
-macro_rules! portal_errors {
-    (core { $($shared:ident),+ $(,)? } own { $($own:ident),+ $(,)? }) => {
-        #[derive(Debug, thiserror::Error, uniffi::Error)]
-        #[uniffi(flat_error)]
-        pub enum PortalError {
-            $(#[error("{0}")] $shared(String),)+
-            $(#[error("{0}")] $own(String),)+
-        }
-
-        impl From<core::PortalError> for PortalError {
-            fn from(e: core::PortalError) -> Self {
-                let message = e.to_string();
-                match e {
-                    $(core::PortalError::$shared { .. } => PortalError::$shared(message),)+
-                }
-            }
-        }
-    };
+/// Each variant carries the core's message, and `Rpc` the fields of the error a call was
+/// answered with.
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum PortalError {
+    #[error("{message}")]
+    Room { message: String },
+    #[error("{message}")]
+    AlreadyConnected { message: String },
+    #[error("{message}")]
+    NotConnected { message: String },
+    #[error("{message}")]
+    NoRobot { message: String },
+    #[error("{message}")]
+    NoPeer { message: String },
+    #[error("{message}")]
+    NoParticipant { message: String },
+    #[error("{message}")]
+    AmbiguousPeer { message: String },
+    #[error("{message}")]
+    Schema { message: String },
+    #[error("{message}")]
+    SchemaFile { message: String },
+    #[error("{message}")]
+    NoTelemetrySchema { message: String },
+    #[error("{message}")]
+    UnknownGroup { message: String },
+    #[error("{message}")]
+    UnknownField { message: String },
+    #[error("{message}")]
+    MissingFields { message: String },
+    #[error("{message}")]
+    UnknownView { message: String },
+    #[error("{message}")]
+    InvalidView { message: String },
+    #[error("{message}")]
+    UnknownVideo { message: String },
+    #[error("{message}")]
+    WrongFrameSize { message: String },
+    #[error("{message}")]
+    InvalidFrameDimensions { message: String },
+    #[error("{message}")]
+    WrongRole { message: String },
+    #[error("{message}")]
+    DtypeMismatch { message: String },
+    #[error("{message}")]
+    InvalidKeypoint { message: String },
+    #[error("{message}")]
+    RpcAfterConnect { message: String },
+    #[error("{message}")]
+    InvalidRpc { message: String },
+    #[error("rpc error {code}: {message}")]
+    Rpc { code: u32, message: String, data: Option<String> },
+    #[error("{message}")]
+    TimeSyncTimeout { message: String },
 }
 
-portal_errors! {
-    core {
-        Room, AlreadyConnected, NotConnected, NoRobot, NoPeer, NoParticipant, AmbiguousPeer, Schema,
-        SchemaFile, NoTelemetrySchema, UnknownGroup, UnknownField, MissingFields, UnknownView, InvalidView, UnknownVideo, WrongFrameSize,
-        InvalidFrameDimensions, WrongRole, DtypeMismatch, RpcAfterConnect, InvalidRpc, Rpc,
-        TimeSyncTimeout,
+impl From<core::PortalError> for PortalError {
+    fn from(e: core::PortalError) -> Self {
+        use core::PortalError as E;
+        let message = e.to_string();
+        match e {
+            E::Room(_) => Self::Room { message },
+            E::AlreadyConnected => Self::AlreadyConnected { message },
+            E::NotConnected => Self::NotConnected { message },
+            E::NoRobot => Self::NoRobot { message },
+            E::NoPeer => Self::NoPeer { message },
+            E::NoParticipant(_) => Self::NoParticipant { message },
+            E::AmbiguousPeer => Self::AmbiguousPeer { message },
+            E::Schema(_) => Self::Schema { message },
+            E::SchemaFile { .. } => Self::SchemaFile { message },
+            E::NoTelemetrySchema => Self::NoTelemetrySchema { message },
+            E::UnknownGroup { .. } => Self::UnknownGroup { message },
+            E::UnknownField { .. } => Self::UnknownField { message },
+            E::MissingFields { .. } => Self::MissingFields { message },
+            E::UnknownView { .. } => Self::UnknownView { message },
+            E::InvalidView(_) => Self::InvalidView { message },
+            E::UnknownVideo { .. } => Self::UnknownVideo { message },
+            E::WrongFrameSize { .. } => Self::WrongFrameSize { message },
+            E::InvalidFrameDimensions { .. } => Self::InvalidFrameDimensions { message },
+            E::WrongRole(_) => Self::WrongRole { message },
+            E::DtypeMismatch { .. } => Self::DtypeMismatch { message },
+            E::InvalidKeypoint(_) => Self::InvalidKeypoint { message },
+            E::RpcAfterConnect => Self::RpcAfterConnect { message },
+            E::InvalidRpc(_) => Self::InvalidRpc { message },
+            E::Rpc(core::RpcError { code, message, data }) => Self::Rpc { code, message, data },
+            E::TimeSyncTimeout(_) => Self::TimeSyncTimeout { message },
+        }
     }
-    own { InvalidKeypoint }
 }
 
 pub type PortalResult<T> = Result<T, PortalError>;
@@ -558,8 +619,8 @@ impl From<core::RpcInvocationData> for RpcInvocationData {
     }
 }
 
-/// Raised by an RPC handler, or by `perform_rpc`. One variant, because a
-/// UniFFI error must be an enum.
+/// What an RPC handler raises to answer with an error. One variant, because a UniFFI error
+/// must be an enum.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum RpcError {
     #[error("rpc error {code}: {message}")]
@@ -574,12 +635,13 @@ impl From<RpcError> for core::RpcError {
     }
 }
 
-/// What `perform_rpc` got: the reply, or the error the call was answered with,
-/// with its fields, which a flat `PortalError` would lose.
-#[derive(Debug, uniffi::Enum)]
-pub enum RpcReply {
-    Payload { payload: String },
-    Error { code: u32, message: String, data: Option<String> },
+/// A handler that raised something other than `RpcError`: the caller gets an application
+/// error instead of the process panicking.
+impl From<uniffi::UnexpectedUniFFICallbackError> for RpcError {
+    fn from(e: uniffi::UnexpectedUniFFICallbackError) -> Self {
+        let message = format!("the handler failed: {}", e.reason);
+        RpcError::Error { code: core::RPC_APPLICATION_ERROR, message, data: None }
+    }
 }
 
 /// An RPC this peer declares, as listed in the schema it stores unless hidden.
@@ -606,9 +668,10 @@ pub trait RpcHandler: Send + Sync {
 pub trait PortalCallbacks: Send + Sync {
     fn on_action(&self, action: Action);
     fn on_state(&self, state: State);
+    /// Only once `Portal::watch_observations` was called.
     fn on_observation(&self, observation: Observation);
-    /// Only for tracks asked for with `Portal::watch_video`.
-    fn on_video_frame(&self, track_name: String, frame: VideoFrame);
+    /// Only for videos asked for with `Portal::watch_video`.
+    fn on_video_frame(&self, video: String, frame: VideoFrame);
     /// Every operator and observer, as `get_participants` lists them: when one joins (once its
     /// schema has arrived), leaves, or comes back with another schema.
     fn on_participants_changed(&self, participants: Vec<ParticipantInfo>);
@@ -619,7 +682,10 @@ pub trait PortalCallbacks: Send + Sync {
     fn on_telemetry(&self, telemetry: Telemetry);
     /// Operator or observer: the robot's schema arrived or changed, or the
     /// robot left (`None`).
-    fn on_robot_changed(&self, robot: Option<RobotInfo>);
+    fn on_robot_changed(&self, robot: Option<RobotParticipantInfo>);
+    /// The server or the network ended the connection, with LiveKit's name for the reason, such
+    /// as `PARTICIPANT_REMOVED`. The peer can connect again. Not called by `disconnect`.
+    fn on_disconnected(&self, reason: String);
 }
 
 /// The parsed schema as one JSON document, defaults filled in.
@@ -627,14 +693,6 @@ pub trait PortalCallbacks: Send + Sync {
 pub fn schema_to_json(yaml: String) -> PortalResult<String> {
     let schema = core::RobotSchema::parse(&yaml).map_err(core::PortalError::from)?;
     Ok(schema.to_json().to_string())
-}
-
-/// Every RPC of a schema as a JSON list of tool definitions: `name`,
-/// `description`, `parameters` (JSON Schema).
-#[uniffi::export]
-pub fn schema_rpc_tools(yaml: String) -> PortalResult<String> {
-    let schema = core::RobotSchema::parse(&yaml).map_err(core::PortalError::from)?;
-    Ok(schema.rpc_tools().to_string())
 }
 
 /// Values the bindings take from the core rather than repeat.
@@ -656,16 +714,160 @@ pub fn constants() -> Constants {
     }
 }
 
-/// The name a schema is stored under: `portal/` and a hash of the text.
+/// A view over recorded streams, for `as_of`.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct AsOf {
+    /// The robot's schema as stored.
+    pub schema_yaml: String,
+    pub view: View,
+    /// Per state group or video of the view, the timestamps of its samples, ascending. A stream
+    /// left out never sent a sample.
+    pub timestamps: HashMap<String, Vec<u64>>,
+}
+
+/// One observation of the view.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct AsOfRow {
+    pub timestamp_us: u64,
+    /// In the view's `include` order.
+    pub samples: Vec<AsOfSample>,
+}
+
+/// Which sample of a stream an observation takes, by its index in `AsOf.timestamps`.
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Enum)]
+pub enum AsOfSample {
+    Live {
+        index: u64,
+    },
+    /// Older than its `max_age`, under `stall_behavior: hold`.
+    Held {
+        index: u64,
+    },
+    /// A stand-in, under `stall_behavior: omit`.
+    Omitted,
+}
+
+impl From<core::AsOfSample> for AsOfSample {
+    fn from(sample: core::AsOfSample) -> Self {
+        match sample {
+            core::AsOfSample::Live(index) => Self::Live { index: index as u64 },
+            core::AsOfSample::Held(index) => Self::Held { index: index as u64 },
+            core::AsOfSample::Omitted => Self::Omitted,
+        }
+    }
+}
+
+/// The observations a peer would have built live from recorded streams, by sample index. A
+/// tick dropped under `stall_behavior: drop` has no row.
 #[uniffi::export]
-pub fn schema_name(yaml: String) -> String {
-    core::wire::schema_name(&yaml)
+pub fn as_of(input: AsOf) -> PortalResult<Vec<AsOfRow>> {
+    let AsOf { schema_yaml, view, timestamps } = input;
+    let schema = core::RobotSchema::parse(&schema_yaml).map_err(core::PortalError::from)?;
+    let view = view.into();
+    let rows = core::as_of(core::AsOf { schema: &schema, view: &view, timestamps: &timestamps })?;
+    let row = |row: core::AsOfRow| AsOfRow {
+        timestamp_us: row.timestamp_us,
+        samples: row.samples.into_iter().map(Into::into).collect(),
+    };
+    Ok(rows.into_iter().map(row).collect())
+}
+
+/// What a `Portal` is made as.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct PortalInit {
+    pub role: Role,
+    /// The robot's own schema; only a robot passes it. An operator or observer describes itself
+    /// with `options.meta_json`.
+    #[uniffi(default = None)]
+    pub robot_schema_yaml: Option<String>,
+    pub options: Options,
+}
+
+/// `values` may span several groups; each group whose fields are all present is sent, or only
+/// `group`. `timestamp_us` defaults to `get_time_us()`.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SendState {
+    pub values: HashMap<String, Value>,
+    #[uniffi(default = None)]
+    pub group: Option<String>,
+    #[uniffi(default = None)]
+    pub timestamp_us: Option<u64>,
+}
+
+/// As `SendState`; `in_reply_to_ts_us` is the timestamp of the observation the action answers.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SendAction {
+    pub values: HashMap<String, Value>,
+    #[uniffi(default = None)]
+    pub group: Option<String>,
+    #[uniffi(default = None)]
+    pub timestamp_us: Option<u64>,
+    #[uniffi(default = None)]
+    pub in_reply_to_ts_us: Option<u64>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SendTelemetry {
+    pub values: HashMap<String, Value>,
+    #[uniffi(default = None)]
+    pub timestamp_us: Option<u64>,
+}
+
+/// One frame of a video: `rgb` is packed RGB24, `width * height * 3` bytes.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SendVideoFrame {
+    pub video: String,
+    pub rgb: FrameBytes,
+    pub width: u32,
+    pub height: u32,
+    #[uniffi(default = None)]
+    pub timestamp_us: Option<u64>,
+}
+
+/// `payload_json` is a JSON object.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SendKeypoint {
+    pub kind: String,
+    #[uniffi(default = "{}")]
+    pub payload_json: String,
+    #[uniffi(default = None)]
+    pub timestamp_us: Option<u64>,
+}
+
+/// Without `destination` the call goes to the robot from an operator or observer, the active
+/// operator from the robot, else the only other Portal peer. Without `timeout_ms` it waits the
+/// timeout the destination declared for `method`.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct PerformRpc {
+    pub method: String,
+    #[uniffi(default = "")]
+    pub payload: String,
+    #[uniffi(default = None)]
+    pub destination: Option<String>,
+    #[uniffi(default = None)]
+    pub timeout_ms: Option<u64>,
+}
+
+/// A call to one of the RPCs of the robot or of an operator or observer: the arguments as a
+/// JSON object.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct CallPeer {
+    pub identity: String,
+    pub method: String,
+    #[uniffi(default = "{}")]
+    pub arguments_json: String,
 }
 
 enum Inner {
     Robot(core::Robot),
     Operator(core::Operator),
     Observer(core::Observer),
+}
+
+/// A peer whose RPCs this one can call.
+enum Callee {
+    Robot(core::RobotParticipant),
+    Participant(core::Participant),
 }
 
 impl Inner {
@@ -691,6 +893,17 @@ impl Inner {
             Inner::Robot(_) => Err(wrong_role(core::Role::Robot)),
         }
     }
+
+    fn callee(&self, identity: &str) -> PortalResult<Callee> {
+        let robot = self.remote().ok().and_then(core::Remote::get_robot_participant);
+        if let Some(robot) = robot.filter(|robot| robot.identity() == identity) {
+            return Ok(Callee::Robot(robot));
+        }
+        let participants = self.peer().get_participants();
+        let participant = participants.into_iter().find(|p| p.identity() == identity);
+        let participant = participant.ok_or(core::PortalError::NoParticipant(identity.into()))?;
+        Ok(Callee::Participant(participant))
+    }
 }
 
 /// One participant of a Portal session, of any role.
@@ -702,25 +915,16 @@ pub struct Portal {
 
 #[uniffi::export(async_runtime = "tokio")]
 impl Portal {
-    /// `robot_schema_yaml` is the robot's own schema, and only a robot passes it. An
-    /// operator or observer describes itself with `options.meta_json`. RPCs are declared
-    /// with `register_rpc`.
+    /// RPCs are declared with `register_rpc`.
     #[uniffi::constructor]
-    pub fn new(
-        role: Role,
-        robot_schema_yaml: Option<String>,
-        options: Options,
-        callbacks: Arc<dyn PortalCallbacks>,
-    ) -> PortalResult<Arc<Self>> {
+    pub fn new(init: PortalInit, callbacks: Arc<dyn PortalCallbacks>) -> PortalResult<Arc<Self>> {
+        let PortalInit { role, robot_schema_yaml, options } = init;
         let options = core::Options::try_from(options)?;
+        let schema_error = |message: &str| PortalError::Schema { message: message.into() };
         let inner = match (role, robot_schema_yaml) {
             (Role::Robot, Some(yaml)) => Inner::Robot(core::Robot::new(yaml, options)?),
-            (Role::Robot, None) => {
-                return Err(PortalError::Schema("a robot needs a schema".into()));
-            }
-            (_, Some(_)) => {
-                return Err(PortalError::Schema("only a robot takes a schema".into()));
-            }
+            (Role::Robot, None) => return Err(schema_error("a robot needs a schema")),
+            (_, Some(_)) => return Err(schema_error("only a robot takes a schema")),
             (Role::Operator, None) => Inner::Operator(core::Operator::new(options)?),
             (Role::Observer, None) => Inner::Observer(core::Observer::new(options)?),
         };
@@ -740,9 +944,9 @@ impl Portal {
         peer.on_active_operator_changed(move |id| {
             cb.on_active_operator_changed(id.map(str::to_string))
         });
+        let cb = callbacks.clone();
+        peer.on_disconnected(move |reason| cb.on_disconnected(reason.to_string()));
         if let Ok(remote) = inner.remote() {
-            let cb = callbacks.clone();
-            remote.on_observation(None, move |observation| cb.on_observation(observation.into()));
             let cb = callbacks.clone();
             remote.on_state(move |state| cb.on_state(state.into()));
             let cb = callbacks.clone();
@@ -763,38 +967,35 @@ impl Portal {
         self.inner.peer().role().into()
     }
 
-    pub fn send_state(
-        &self,
-        values: HashMap<String, Value>,
-        group: Option<String>,
-        timestamp_us: Option<u64>,
-    ) -> PortalResult<()> {
+    pub fn send_state(&self, state: SendState) -> PortalResult<()> {
+        let SendState { values, group, timestamp_us } = state;
         let values = core_values(values);
         let state = core::SendState { values: &values, group: group.as_deref(), timestamp_us };
         Ok(self.inner.robot()?.send_state(state)?)
     }
 
-    pub fn send_video_frame(
-        &self,
-        track_name: String,
-        rgb_data: Vec<u8>,
-        width: u32,
-        height: u32,
-        timestamp_us: Option<u64>,
-    ) -> PortalResult<()> {
+    /// Frames beyond the video's declared rate are skipped.
+    pub fn send_video_frame(&self, frame: SendVideoFrame) -> PortalResult<()> {
+        let SendVideoFrame { video, rgb, width, height, timestamp_us } = frame;
         let robot = self.inner.robot()?;
-        let frame = core::SendVideoFrame {
-            video: &track_name,
-            rgb: &rgb_data,
-            width,
-            height,
-            timestamp_us,
-        };
+        let frame =
+            core::SendVideoFrame { video: &video, rgb: &rgb.0, width, height, timestamp_us };
         Ok(robot.send_video_frame(frame)?)
     }
 
-    /// The newest action of each group. On the robot, a group older than
-    /// its `max_age` is left out.
+    /// The newest action of a group. On the robot, `None` once it is older than the group's
+    /// `max_age`.
+    pub fn get_action(&self, group: String) -> Option<Action> {
+        let action = match &self.inner {
+            Inner::Robot(robot) => robot.get_action(&group),
+            Inner::Operator(operator) => operator.get_action(&group),
+            Inner::Observer(observer) => observer.get_action(&group),
+        };
+        action.as_deref().map(Into::into)
+    }
+
+    /// The newest action of each group. On the robot, a group older than its `max_age` is left
+    /// out.
     pub fn get_actions(&self) -> HashMap<String, Action> {
         let actions = match &self.inner {
             Inner::Robot(robot) => robot.get_actions(),
@@ -804,13 +1005,8 @@ impl Portal {
         actions.iter().map(|(group, action)| (group.clone(), action.as_ref().into())).collect()
     }
 
-    pub fn send_action(
-        &self,
-        values: HashMap<String, Value>,
-        group: Option<String>,
-        timestamp_us: Option<u64>,
-        in_reply_to_ts_us: Option<u64>,
-    ) -> PortalResult<()> {
+    pub fn send_action(&self, action: SendAction) -> PortalResult<()> {
+        let SendAction { values, group, timestamp_us, in_reply_to_ts_us } = action;
         let values = core_values(values);
         let Inner::Operator(operator) = &self.inner else {
             return Err(wrong_role(self.inner.peer().role()));
@@ -825,19 +1021,21 @@ impl Portal {
     }
 
     /// Wait for the robot, its schema, and the first sync with its clock.
-    pub async fn find_robot(&self, timeout_ms: u64) -> PortalResult<RobotInfo> {
+    pub async fn find_robot_participant(
+        &self,
+        timeout_ms: u64,
+    ) -> PortalResult<RobotParticipantInfo> {
         let timeout = Duration::from_millis(timeout_ms);
         Ok((&self.inner.remote()?.find_robot_participant(timeout).await?).into())
     }
 
     /// The robot, if it is in the room and its schema has arrived.
-    pub fn get_robot_participant(&self) -> Option<RobotInfo> {
-        self.inner.remote().ok()?.get_robot_participant().as_ref().map(Into::into)
+    pub fn get_robot_participant(&self) -> PortalResult<Option<RobotParticipantInfo>> {
+        Ok(self.inner.remote()?.get_robot_participant().as_ref().map(Into::into))
     }
 
-    pub fn get_views(&self) -> Vec<View> {
-        let views = self.inner.remote().map(|remote| remote.get_views()).unwrap_or_default();
-        views.into_iter().map(Into::into).collect()
+    pub fn get_views(&self) -> PortalResult<Vec<View>> {
+        Ok(self.inner.remote()?.get_views().into_iter().map(Into::into).collect())
     }
 
     pub fn add_view(&self, view: View) -> PortalResult<()> {
@@ -854,6 +1052,15 @@ impl Portal {
         Ok(observation.as_ref().map(Into::into))
     }
 
+    /// Deliver every view's observations on `on_observation`. Until then none is copied out.
+    pub fn watch_observations(&self) -> PortalResult<()> {
+        let cb = self.callbacks.clone();
+        self.inner
+            .remote()?
+            .on_observation(None, move |observation| cb.on_observation(observation.into()));
+        Ok(())
+    }
+
     /// Receive every state group on `on_state`, not only those a view reads.
     pub fn set_raw_state(&self, raw_state: bool) -> PortalResult<()> {
         self.inner.remote()?.set_raw_state(raw_state);
@@ -864,34 +1071,42 @@ impl Portal {
         Ok(self.inner.remote()?.get_state(&group).as_ref().map(Into::into))
     }
 
-    /// Deliver a camera's frames on `on_video_frame`.
-    pub fn watch_video(&self, track_name: String) -> PortalResult<()> {
-        let (cb, name) = (self.callbacks.clone(), track_name.clone());
-        self.inner.remote()?.on_video_frame(&track_name, move |frame| {
-            cb.on_video_frame(name.clone(), frame.into())
-        });
+    /// Deliver a video's frames on `on_video_frame`.
+    pub fn watch_video(&self, video: String) -> PortalResult<()> {
+        let (cb, name) = (self.callbacks.clone(), video.clone());
+        self.inner
+            .remote()?
+            .on_video_frame(&video, move |frame| cb.on_video_frame(name.clone(), frame.into()));
         Ok(())
     }
 
-    pub fn get_video_frame(&self, track_name: String) -> PortalResult<Option<VideoFrame>> {
-        Ok(self.inner.remote()?.get_video_frame(&track_name).as_ref().map(Into::into))
+    pub fn get_video_frame(&self, video: String) -> PortalResult<Option<VideoFrame>> {
+        Ok(self.inner.remote()?.get_video_frame(&video).as_ref().map(Into::into))
     }
 
-    /// This peer's own schema, with the RPCs declared so far.
-    pub fn get_own_schema(&self) -> OwnSchema {
-        let (yaml, schema_json) = match &self.inner {
-            Inner::Robot(robot) => (robot.get_raw_schema(), robot.get_schema().to_json()),
-            Inner::Operator(remote) => (remote.get_raw_schema(), remote.get_schema().to_json()),
-            Inner::Observer(remote) => (remote.get_raw_schema(), remote.get_schema().to_json()),
+    /// This peer's own schema, parsed, with the RPCs declared so far, as JSON.
+    pub fn get_schema_json(&self) -> String {
+        let schema = match &self.inner {
+            Inner::Robot(robot) => robot.get_schema().to_json(),
+            Inner::Operator(remote) => remote.get_schema().to_json(),
+            Inner::Observer(remote) => remote.get_schema().to_json(),
         };
-        OwnSchema { yaml: yaml.to_string(), schema_json: schema_json.to_string() }
+        schema.to_string()
     }
 
-    pub fn send_telemetry(
-        &self,
-        values: HashMap<String, Value>,
-        timestamp_us: Option<u64>,
-    ) -> PortalResult<()> {
+    /// This peer's own schema as stored: as written, comments included, with the RPCs declared
+    /// so far.
+    pub fn get_raw_schema(&self) -> String {
+        let yaml = match &self.inner {
+            Inner::Robot(robot) => robot.get_raw_schema(),
+            Inner::Operator(remote) => remote.get_raw_schema(),
+            Inner::Observer(remote) => remote.get_raw_schema(),
+        };
+        yaml.to_string()
+    }
+
+    pub fn send_telemetry(&self, telemetry: SendTelemetry) -> PortalResult<()> {
+        let SendTelemetry { values, timestamp_us } = telemetry;
         let values = core_values(values);
         let telemetry = core::SendTelemetry { values: &values, timestamp_us };
         Ok(self.inner.peer().send_telemetry(telemetry)?)
@@ -902,18 +1117,9 @@ impl Portal {
     }
 
     /// Returns the observers that were present.
-    pub async fn send_keypoint(
-        &self,
-        kind: String,
-        payload_json: String,
-        timestamp_us: Option<u64>,
-    ) -> PortalResult<Vec<String>> {
-        let invalid = |message: String| PortalError::InvalidKeypoint(message);
-        let payload = match serde_json::from_str(&payload_json) {
-            Ok(serde_json::Value::Object(map)) => map,
-            Ok(_) => return Err(invalid("payload must be a JSON object".into())),
-            Err(e) => return Err(invalid(format!("payload is not valid JSON: {e}"))),
-        };
+    pub async fn send_keypoint(&self, keypoint: SendKeypoint) -> PortalResult<Vec<String>> {
+        let SendKeypoint { kind, payload_json, timestamp_us } = keypoint;
+        let payload = core::keypoint::payload_from_json(&payload_json)?;
         let keypoint = core::SendKeypoint { kind: &kind, payload, timestamp_us };
         Ok(self.inner.peer().send_keypoint(keypoint).await?)
     }
@@ -973,8 +1179,8 @@ impl Portal {
         handler: Arc<dyn RpcHandler>,
     ) -> PortalResult<()> {
         let RpcMethod { name, description, params_json, timeout_ms, hidden } = method;
-        let params = serde_json::from_str(&params_json).map_err(|e| {
-            PortalError::InvalidRpc(format!("RPC `{name}`: `params` is not JSON: {e}"))
+        let params = serde_json::from_str(&params_json).map_err(|e| PortalError::InvalidRpc {
+            message: format!("RPC `{name}`: `params` is not JSON: {e}"),
         })?;
         let handler: core::RpcHandler = Arc::new(move |data: core::RpcInvocationData| {
             let handler = handler.clone();
@@ -991,28 +1197,31 @@ impl Portal {
         serde_json::Value::Array(rpcs).to_string()
     }
 
-    pub async fn perform_rpc(
-        &self,
-        destination: Option<String>,
-        method: String,
-        payload: String,
-        response_timeout_ms: Option<u64>,
-    ) -> PortalResult<RpcReply> {
-        let timeout = response_timeout_ms.map(Duration::from_millis);
-        let peer = self.inner.peer();
+    /// The reply as sent. An error the call is answered with is `PortalError::Rpc`.
+    pub async fn perform_rpc(&self, call: PerformRpc) -> PortalResult<String> {
+        let PerformRpc { method, payload, destination, timeout_ms } = call;
         let call = core::PerformRpc {
             destination: destination.as_deref(),
             method: &method,
             payload,
-            timeout,
+            timeout: timeout_ms.map(Duration::from_millis),
         };
-        match peer.perform_rpc(call).await {
-            Ok(payload) => Ok(RpcReply::Payload { payload }),
-            Err(core::PortalError::Rpc(core::RpcError { code, message, data })) => {
-                Ok(RpcReply::Error { code, message, data })
-            }
-            Err(e) => Err(e.into()),
-        }
+        Ok(self.inner.peer().perform_rpc(call).await?)
+    }
+
+    /// The reply parsed from JSON, as JSON text: `null` for an empty reply. Waits the RPC's
+    /// declared timeout.
+    pub async fn call_peer(&self, call: CallPeer) -> PortalResult<String> {
+        let CallPeer { identity, method, arguments_json } = call;
+        let arguments =
+            serde_json::from_str(&arguments_json).map_err(|e| PortalError::InvalidRpc {
+                message: format!("the arguments of {method} are not JSON: {e}"),
+            })?;
+        let reply = match self.inner.callee(&identity)? {
+            Callee::Robot(robot) => robot.call(&method, arguments).await,
+            Callee::Participant(participant) => participant.call(&method, arguments).await,
+        };
+        Ok(reply?.to_string())
     }
 }
 
@@ -1034,6 +1243,21 @@ mod tests {
         let back = <FrameBytes as Lift<UniFfiTag>>::try_read(&mut rest).unwrap();
         assert_eq!(back.0.as_ref(), pixels.as_slice());
         assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn a_handler_raising_something_else_answers_with_an_application_error() {
+        use uniffi::{LiftReturn, UnexpectedUniFFICallbackError};
+        let raised = UnexpectedUniFFICallbackError::new("ValueError: boom");
+        let answer =
+            <Result<String, RpcError> as LiftReturn<UniFfiTag>>::handle_callback_unexpected_error(
+                raised,
+            );
+        let Err(RpcError::Error { code, message, .. }) = answer else {
+            panic!("expected an error");
+        };
+        assert_eq!(code, core::RPC_APPLICATION_ERROR);
+        assert!(message.contains("boom"), "{message}");
     }
 
     #[test]

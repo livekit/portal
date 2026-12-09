@@ -91,6 +91,9 @@ pub enum PortalError {
     #[error("field '{field}' is declared {} but was sent {got}", expected.name())]
     DtypeMismatch { field: String, expected: DType, got: String },
 
+    #[error("invalid keypoint: {0}")]
+    InvalidKeypoint(String),
+
     #[error("RPCs are declared before connect")]
     RpcAfterConnect,
 

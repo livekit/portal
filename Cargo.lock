@@ -1629,10 +1629,8 @@ dependencies = [
  "ctor",
  "env_logger",
  "livekit-portal",
- "log",
  "serde_json",
  "thiserror 2.0.21",
- "tokio",
  "uniffi",
 ]
 

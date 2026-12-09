@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import types
 
 import pytest
 
@@ -116,12 +117,6 @@ async def test_the_robots_rpcs_are_functions(env):
     described = await env.run_code("print(robot.move_to.__doc__)\nprint(dir(robot))")
     assert described.outputs[0].value == "Move the end effector to (x, y), metres."
     assert described.outputs[-1].value == "['hasty', 'home', 'move_to', 'patient']"
-
-
-async def test_an_rpc_waits_its_declared_timeout(env):
-    assert _values(await env.run_code("print(await robot.patient(seconds=1.5))")) == [("text", "awake")]
-    (timed_out,) = (await env.run_code("await robot.hasty(seconds=1.5)")).outputs
-    assert timed_out.type == "error" and "timeout" in timed_out.value.lower()
 
 
 async def test_another_operators_rpcs_are_functions(env, pair):
@@ -244,8 +239,11 @@ async def test_an_interrupt_stops_what_a_run_left_going(env):
     )
     assert not (await env.run_code(code)).running
     await env.interrupt()
-    await asyncio.sleep(0.2)
-    assert _values(await env.run_code("print(driving.cancelled())")) == [("text", "True")]
+    # The cancel lands on the worker's loop a moment later.
+    for _ in range(100):
+        if _values(await env.run_code("print(driving.cancelled())")) == [("text", "True")]:
+            return
+    pytest.fail("the task a run left going was not cancelled")
 
 
 async def test_an_output_too_large_to_read_ends_the_environment(pair, monkeypatch):
@@ -282,14 +280,86 @@ async def test_outputs_go_once_to_whoever_asked_first(env):
     assert _values(first) == [("text", "b")] and second.outputs == [] and not second.running
 
 
+def _context(agent, updates: list):
+    """What an agent session hands a tool: its agent, and `update` recorded."""
+    from livekit.agents import RunContext
+
+    class Recorded(RunContext):
+        async def update(self, message, **_):
+            updates.append(message)
+
+    context = object.__new__(Recorded)
+    context._session = types.SimpleNamespace(current_agent=agent)
+    return context
+
+
+async def _call(tool, arguments: dict, context) -> dict:
+    from livekit.agents.llm.utils import _prepare_function_arguments
+
+    args, kwargs = _prepare_function_arguments(fnc=tool, args_dict=arguments, call_ctx=context)
+    return json.loads(await tool(*args, **kwargs))
+
+
+def _agent_tools(env):
+    from livekit.agents import Agent
+
+    tools = {tool.info.name: tool for tool in env.get_tools()}
+    updates: list = []
+    agent = Agent(instructions="x", tools=list(tools.values()))
+    return tools, agent, updates, _context(agent, updates)
+
+
 async def test_the_tools_are_livekit_agents_tools(env):
     pytest.importorskip("livekit.agents")
+    from livekit.agents.llm import ImageContent
+
     tools = {tool.info.name: tool for tool in env.get_tools()}
     assert list(tools) == ["get_robot_schema", "run_code", "get_outputs", "interrupt"]
     ran = json.loads(await tools["run_code"](raw_arguments={"code": "print(double(21))"}))
     assert ran == {"outputs": [{"type": "text", "value": "42"}], "running": False}
     schema = json.loads(await tools["get_robot_schema"](raw_arguments={}))
     assert "rpcs" in schema["outputs"][0]["value"]
+
+    # Called by an agent session: an image goes into the chat, the result names it.
+    tools, agent, updates, context = _agent_tools(env)
+    code = 'import numpy as np\nsend_output(np.full((4, 6, 3), 200, dtype=np.uint8), name="front")\nprint("ok")'
+    shown = await _call(tools["run_code"], {"code": code}, context)
+    assert updates == [], "a quick run keeps the agent waiting for it"
+    assert shown["outputs"] == [
+        {"type": "image", "name": "front", "ts": None, "shown": "image 1: front ts=None"},
+        {"type": "text", "value": "ok"},
+    ]
+    (message,) = [item for item in agent.chat_ctx.items if item.type == "message"]
+    (image,) = [c for c in message.content if isinstance(c, ImageContent)]
+    assert message.role == "user" and image.image.startswith("data:image/")
+    assert "image 1: front" in message.text_content
+
+
+async def test_a_long_run_frees_the_agent_and_its_outputs_come_back(env):
+    pytest.importorskip("livekit.agents")
+    tools, _, updates, context = _agent_tools(env)
+    code = 'import asyncio\nprint("start")\nawait asyncio.sleep(4)\nprint("end")'
+    call = asyncio.ensure_future(_call(tools["run_code"], {"code": code}, context))
+    assert await wait_for(lambda: updates or call.done(), timeout_s=10)
+    # Freed while the run goes on: the run sleeps 4 s, the release comes at 2 s.
+    assert updates and not call.done(), "the agent was released before the run ended"
+    released = json.loads(updates[0].split("\nStill running")[0])
+    assert released == {"outputs": [{"type": "text", "value": "start"}], "running": True}
+
+    peek = await asyncio.wait_for(_call(tools["get_outputs"], {"wait_s": 0}, context), 5)
+    assert peek == {"outputs": [], "running": True}, "a read while it runs does not wait for the end"
+    ended = await asyncio.wait_for(call, 15)
+    assert ended == {"outputs": [{"type": "text", "value": "end"}], "running": False}
+
+
+async def test_an_interrupt_ends_a_released_run(env):
+    pytest.importorskip("livekit.agents")
+    tools, _, updates, context = _agent_tools(env)
+    code = "import asyncio\nawait asyncio.sleep(60)"
+    call = asyncio.ensure_future(_call(tools["run_code"], {"code": code}, context))
+    assert await wait_for(lambda: updates, timeout_s=10)
+    await _call(tools["interrupt"], {}, context)
+    assert (await asyncio.wait_for(call, 10))["running"] is False
 
 
 async def test_the_tools_are_served_over_mcp(env):

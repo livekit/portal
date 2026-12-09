@@ -128,6 +128,15 @@ struct Room {
     handled: Vec<Handled>,
     /// Schema fetches asked for, per peer fetched.
     fetches: HashMap<String, usize>,
+    /// Per peer, how far its clock runs ahead of the room's.
+    skews: HashMap<String, i64>,
+}
+
+struct Joining<'a> {
+    id: &'a str,
+    core: Core,
+    /// The robot's pointer, as its token seeds it.
+    active_operator: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -186,15 +195,24 @@ impl Room {
         self.join(id, Core::Remote(RemoteCore::new(init).unwrap()));
     }
 
-    fn join(&mut self, id: &str, mut core: Core) {
+    fn join(&mut self, id: &str, core: Core) {
+        self.enter(Joining { id, core, active_operator: None });
+    }
+
+    fn enter(&mut self, joining: Joining<'_>) {
+        let Joining { id, mut core, active_operator } = joining;
         if matches!(core, Core::Robot(_)) {
             self.robot_pointer = None;
         }
-        let presence = core.local_presence();
         let peers = self.peers.iter().map(|(p, peer)| (p.clone(), peer.presence.clone())).collect();
-        let connect =
-            Connect { local_peer: id.into(), active_operator: None, peers, now_us: self.now_us };
+        let connect = Connect {
+            local_peer: id.into(),
+            active_operator: active_operator.map(str::to_string),
+            peers,
+            now_us: self.local_us(id),
+        };
         let out = core.connect(connect).unwrap();
+        let presence = core.local_presence();
         let others: Vec<String> = self.peers.keys().cloned().collect();
         for other in &others {
             self.send(other, Delivery::Presence(id.into(), presence.clone()));
@@ -271,6 +289,11 @@ impl Room {
         }
         self.seq += 1;
         self.queue.push((at, self.seq, to.into(), delivery));
+    }
+
+    /// Now on `id`'s own clock.
+    fn local_us(&self, id: &str) -> u64 {
+        self.now_us.saturating_add_signed(self.skews.get(id).copied().unwrap_or(0))
     }
 
     fn core(&mut self, id: &str) -> &mut Core {
@@ -384,7 +407,11 @@ impl Room {
                     }
                     peer.events.push(event)
                 }
-                Output::ScheduleWake { at_us } => self.peers.get_mut(from).unwrap().wake_us = at_us,
+                Output::ScheduleWake { at_us } => {
+                    let skew = self.skews.get(from).copied().unwrap_or(0);
+                    let at_us = at_us.map(|at| at.saturating_add_signed(-skew));
+                    self.peers.get_mut(from).unwrap().wake_us = at_us;
+                }
             }
         }
     }
@@ -428,7 +455,7 @@ impl Room {
     }
 
     fn step(&mut self, id: &str, input: Input<'_, Frame>) {
-        let now_us = self.now_us;
+        let now_us = self.local_us(id);
         let Some(peer) = self.peers.get_mut(id) else {
             return;
         };
@@ -501,14 +528,14 @@ impl Room {
     }
 
     fn send_state(&mut self, robot: &str, values: &Values) {
-        let now_us = self.now_us;
+        let now_us = self.local_us(robot);
         let input = SendState { values, group: None, timestamp_us: None, now_us };
         let out = self.core(robot).robot().unwrap().send_state(input).unwrap();
         self.execute(robot, out);
     }
 
     fn send_video(&mut self, robot: &str, track: &str) {
-        let now_us = self.now_us;
+        let now_us = self.local_us(robot);
         let input = SendVideoFrame { track, timestamp_us: None, now_us };
         let Some(timestamp_us) = self.core(robot).robot().unwrap().send_video_frame(input).unwrap()
         else {
@@ -522,7 +549,7 @@ impl Room {
     }
 
     fn send_action(&mut self, operator: &str, values: &Values) -> Result<(), PortalError> {
-        let now_us = self.now_us;
+        let now_us = self.local_us(operator);
         let input =
             SendAction { values, group: None, timestamp_us: None, in_reply_to_ts_us: None, now_us };
         let out = self.core(operator).remote().unwrap().send_action(input)?;
@@ -531,8 +558,13 @@ impl Room {
     }
 
     fn set_active_operator(&mut self, from: &str, identity: &str) {
-        let now_us = self.now_us;
-        let identity = Some(identity.to_string());
+        self.point(from, Some(identity));
+    }
+
+    /// `from` moves the robot's pointer to `identity`.
+    fn point(&mut self, from: &str, identity: Option<&str>) {
+        let now_us = self.local_us(from);
+        let identity = identity.map(str::to_string);
         let out = match self.core(from) {
             Core::Robot(robot) => robot.set_active_operator(identity, now_us).unwrap().1,
             Core::Remote(remote) => remote.set_active_operator(identity, now_us).unwrap().1,
@@ -1630,14 +1662,10 @@ fn rpcs_declared_in_code_are_added_to_the_stored_schema() {
 
 #[test]
 fn rpc_names_are_checked_when_declared() {
+    // The rule itself is the wire's: `rpc_names_are_tool_names`.
     let mut robot = robot_core(YAML);
-    for bad in ["", &"x".repeat(65), "arm.move_to", "move to", "bewegung_ü"] {
-        let error = robot.declare_rpc(rpc(bad)).unwrap_err().to_string();
-        assert_eq!(
-            error,
-            format!("RPC name `{bad}`: use letters, digits, `_` and `-`, at most 64")
-        );
-    }
+    let error = robot.declare_rpc(rpc("arm.move_to")).unwrap_err().to_string();
+    assert_eq!(error, "RPC name `arm.move_to`: use letters, digits, `_` and `-`, at most 64");
     robot.declare_rpc(rpc(&"x".repeat(64))).unwrap();
     robot.declare_rpc(rpc("A-b_9")).unwrap();
     let error = robot.declare_rpc(Rpc { params: serde_json::json!([]), ..rpc("go") });
@@ -1719,4 +1747,552 @@ fn a_call_waits_the_timeout_its_destination_declared() {
     assert_eq!(timeout_of("op", None, "undeclared", None), None);
     assert_eq!(timeout_of("op", Some("policy"), "run_task", None), Some(10_000));
     assert_eq!(timeout_of("robot", Some("policy"), "run_task", None), Some(10_000));
+}
+
+fn active_changes(events: &[Event<Frame>]) -> Vec<Option<String>> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ActiveOperatorChanged(id) => Some(id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The robot, two operators and an observer.
+fn full_room() -> Room {
+    let mut room = pair(Options::default());
+    room.remote("shadow", Role::Operator, Options::default());
+    room.remote("recorder", Role::Observer, Options::default());
+    room.run_for(100 * MS);
+    room
+}
+
+#[test]
+fn any_peer_with_a_role_moves_the_pointer() {
+    let everyone = ["robot", "op", "shadow", "recorder"];
+    for mover in everyone {
+        let mut room = full_room();
+        for target in [Some("shadow"), None] {
+            room.point(mover, target);
+            room.run_for(100 * MS);
+            for peer in everyone {
+                let seen = room.core(peer).get_active_operator();
+                assert_eq!(seen.as_deref(), target, "{mover} moved it, {peer} disagrees");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_pointer_change_is_announced_once_to_every_peer() {
+    let mut room = full_room();
+    for peer in ["robot", "op", "recorder"] {
+        room.events(peer);
+    }
+    room.point("recorder", Some("op"));
+    room.run_for(100 * MS);
+    for _ in 0..2 {
+        room.point("robot", None);
+        room.run_for(100 * MS);
+    }
+    for peer in ["robot", "op", "recorder"] {
+        let changes = active_changes(&room.events(peer));
+        assert_eq!(changes, [Some("op".to_string()), None], "as {peer} heard it");
+    }
+}
+
+#[test]
+fn the_pointer_survives_its_operator_leaving() {
+    let mut room = pair(Options::default());
+    room.set_active_operator("robot", "op");
+    room.run_for(50 * MS);
+    room.leave("op");
+    room.run_for(100 * MS);
+    assert_eq!(room.core("robot").get_active_operator().as_deref(), Some("op"));
+
+    room.remote("op", Role::Operator, Options::default());
+    room.run_for(100 * MS);
+    assert_eq!(room.core("op").get_active_operator().as_deref(), Some("op"));
+    room.events("robot");
+    room.send_action("op", &action(7.0)).unwrap();
+    room.run_for(20 * MS);
+    let got = actions(&room.events("robot"));
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].values["j1_cmd"], TypedValue::F32(7.0));
+}
+
+#[test]
+fn a_token_seeds_the_robots_pointer() {
+    let mut room = Room::new();
+    room.enter(Joining { id: "robot", core: robot_core(YAML), active_operator: Some("op") });
+    assert_eq!(room.core("robot").get_active_operator().as_deref(), Some("op"));
+    room.remote("op", Role::Operator, Options::default());
+    room.run_for(100 * MS);
+    assert_eq!(room.core("op").get_active_operator().as_deref(), Some("op"));
+    room.send_action("op", &action(1.0)).unwrap();
+    room.run_for(20 * MS);
+    assert_eq!(actions(&room.events("robot")).len(), 1);
+}
+
+/// Before its `max_age`: the action goes because of who sent it, not because it aged.
+#[test]
+fn an_action_goes_when_its_sender_leaves_or_loses_control() {
+    for leaves in [true, false] {
+        let mut room = full_room();
+        room.set_active_operator("robot", "op");
+        room.run_for(20 * MS);
+        room.send_action("op", &action(1.0)).unwrap();
+        room.run_for(20 * MS);
+        let now_us = room.now_us;
+        assert!(!room.core("robot").robot().unwrap().get_action(now_us).is_empty());
+        match leaves {
+            true => room.leave("op"),
+            false => room.set_active_operator("robot", "shadow"),
+        }
+        room.run_for(20 * MS);
+        let now_us = room.now_us;
+        let left = room.core("robot").robot().unwrap().get_action(now_us);
+        assert!(left.is_empty(), "the sender left: {leaves}");
+    }
+}
+
+#[test]
+fn an_action_already_too_old_on_arrival_is_dropped() {
+    let mut room = pair(Options::default());
+    room.set_active_operator("robot", "op");
+    room.run_for(20 * MS);
+    room.events("robot");
+    let (now_us, values) = (room.now_us, action(1.0));
+    let input = SendAction {
+        values: &values,
+        group: None,
+        // arm's max_age is 100 ms.
+        timestamp_us: Some(now_us - 200 * MS),
+        in_reply_to_ts_us: None,
+        now_us,
+    };
+    let out = room.core("op").remote().unwrap().send_action(input).unwrap();
+    room.execute("op", out);
+    room.run_for(20 * MS);
+    assert!(actions(&room.events("robot")).is_empty());
+    let now_us = room.now_us;
+    assert!(room.core("robot").robot().unwrap().get_action(now_us).is_empty());
+    assert_eq!(room.core("robot").get_metrics().transport.actions_dropped_stale, 1);
+}
+
+/// From the robot: to `to`, else the active operator, else the only other peer.
+#[test]
+fn a_call_without_a_destination_goes_to_the_obvious_peer() {
+    /// Operators in the room, the pointer, and where the call goes or why it cannot.
+    type Case<'a> = (&'a [&'a str], Option<&'a str>, Result<&'a str, &'a str>);
+    let cases: [Case; 4] = [
+        (&[], None, Err("NoPeer")),
+        (&["op1"], None, Ok("op1")),
+        (&["op1", "op2"], None, Err("AmbiguousPeer")),
+        (&["op1", "op2"], Some("op2"), Ok("op2")),
+    ];
+    for (operators, pointer, expected) in cases {
+        let mut room = Room::new();
+        room.robot("robot", YAML);
+        for op in operators {
+            room.remote(op, Role::Operator, Options::default());
+        }
+        room.run_for(100 * MS);
+        if let Some(pointer) = pointer {
+            room.set_active_operator("robot", pointer);
+            room.run_for(20 * MS);
+        }
+        let now_us = room.now_us;
+        let rpc = PerformRpc {
+            to: None,
+            method: "go".into(),
+            payload: "".into(),
+            timeout_ms: None,
+            now_us,
+        };
+        let to = room.core("robot").perform_rpc(rpc).map(|(_, out)| {
+            out.into_iter()
+                .find_map(|o| match o {
+                    Output::Rpc { to, .. } => Some(to),
+                    _ => None,
+                })
+                .expect("an rpc")
+        });
+        let to = to.map_err(|e| format!("{e:?}"));
+        let expected = expected.map(str::to_string).map_err(str::to_string);
+        assert_eq!(to, expected, "with {operators:?} and the pointer on {pointer:?}");
+    }
+}
+
+fn keypoints(events: &[Event<Frame>]) -> Vec<livekit_portal_core::Keypoint> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Keypoint(k) => Some(k.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_keypoint_reaches_every_peer_and_its_sender() {
+    let mut room = full_room();
+    let everyone = ["robot", "op", "shadow", "recorder"];
+    for peer in everyone {
+        room.events(peer);
+    }
+    assert_eq!(room.core("op").observers(), ["recorder"]);
+    let payload = serde_json::json!({ "task": "pick" }).as_object().unwrap().clone();
+    let now_us = room.now_us;
+    let mark = SendKeypoint {
+        kind: "recording",
+        payload: payload.clone(),
+        timestamp_us: Some(1234),
+        now_us,
+    };
+    let out = room.core("op").send_keypoint(mark).unwrap();
+    room.execute("op", out);
+    room.run_for(20 * MS);
+    for peer in everyone {
+        let heard: Vec<_> = keypoints(&room.events(peer))
+            .into_iter()
+            .map(|k| (k.kind, k.payload, k.timestamp_us, k.sender))
+            .collect();
+        let sent = ("recording".to_string(), payload.clone(), 1234, "op".to_string());
+        assert_eq!(heard, [sent], "as {peer} heard it");
+    }
+}
+
+#[test]
+fn a_keypoint_or_telemetry_from_a_stranger_is_ignored() {
+    let mut room = pair(Options::default());
+    room.events("robot");
+    room.events("op");
+    for peer in ["stranger", "robot"] {
+        let (track, payload) = (TELEMETRY_TRACK.to_string(), 1.0f32.to_le_bytes().to_vec());
+        let frame = Delivery::Frame { peer: peer.into(), track, timestamp_us: 1, payload };
+        room.send("op", frame);
+    }
+    room.run_for(20 * MS);
+    let telemetry: Vec<_> = room
+        .events("op")
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::Telemetry(t) => Some(t.sender),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(telemetry, ["robot"]);
+
+    let payload = livekit_portal_core::keypoint::encode("idle", &Default::default(), 1);
+    for from in ["stranger", "op"] {
+        let kind = livekit_portal_core::Packet::Keypoint;
+        let packet = Delivery::Packet { kind, from: from.into(), payload: payload.clone() };
+        room.send("robot", packet);
+    }
+    room.run_for(20 * MS);
+    let senders: Vec<_> = keypoints(&room.events("robot")).into_iter().map(|k| k.sender).collect();
+    assert_eq!(senders, ["op"]);
+}
+
+#[test]
+fn telemetry_fields_left_out_keep_their_last_value() {
+    let two = "{ name: volts, dtype: f32 }\n  - { name: amps, dtype: f32 }";
+    let yaml = YAML.replace("{ name: volts, dtype: f32 }", two);
+    let mut room = Room::new();
+    room.robot("robot", &yaml);
+    room.remote("op", Role::Operator, Options::default());
+    room.run_for(100 * MS);
+    let send = |room: &mut Room, pairs: &[(&str, f32)]| {
+        let (now_us, values) = (room.now_us, values(pairs));
+        let input = SendTelemetry { values: &values, timestamp_us: None, now_us };
+        let out = room.core("robot").send_telemetry(input)?;
+        room.execute("robot", out);
+        room.run_for(20 * MS);
+        Ok::<_, PortalError>(())
+    };
+    let first = send(&mut room, &[("volts", 12.0)]);
+    assert!(matches!(first, Err(PortalError::MissingFields { .. })), "{first:?}");
+    send(&mut room, &[("volts", 12.0), ("amps", 2.0)]).unwrap();
+    send(&mut room, &[("volts", 11.0)]).unwrap();
+    let heard: Vec<Values> = room
+        .events("op")
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::Telemetry(t) => Some(t.values),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        heard,
+        [values(&[("volts", 12.0), ("amps", 2.0)]), values(&[("volts", 11.0), ("amps", 2.0)])]
+    );
+}
+
+/// Each listener hears what its subscription asks for, its own actions included.
+#[test]
+fn each_action_subscription_hears_its_share() {
+    use ActionSubscription::{Active, All, None as Nothing};
+    let mut room = full_room();
+    let modes = [("none", Nothing), ("active", Active), ("all", All)];
+    for (name, mode) in modes {
+        let options = || Options { action_subscription: mode, ..Options::default() };
+        room.remote(&format!("obs-{name}"), Role::Observer, options());
+        room.remote(&format!("op-{name}"), Role::Operator, options());
+    }
+    room.run_for(100 * MS);
+    room.set_active_operator("robot", "op");
+    room.run_for(50 * MS);
+    let listeners: Vec<String> = room.peers.keys().cloned().collect();
+    for peer in &listeners {
+        room.events(peer);
+    }
+    let senders = ["op", "shadow", "op-none", "op-active", "op-all"];
+    for sender in senders {
+        room.send_action(sender, &action(1.0)).unwrap();
+    }
+    room.run_for(20 * MS);
+
+    let everything: Vec<(String, bool)> =
+        senders.iter().map(|s| (s.to_string(), *s == "op")).collect();
+    for (name, _) in modes {
+        let expected = match name {
+            "none" => vec![],
+            "active" => vec![("op".to_string(), true)],
+            _ => everything.clone(),
+        };
+        for listener in [format!("obs-{name}"), format!("op-{name}")] {
+            let mut heard: Vec<(String, bool)> = actions(&room.events(&listener))
+                .into_iter()
+                .map(|a| (a.sender, a.active))
+                .collect();
+            heard.sort();
+            let mut expected = expected.clone();
+            expected.sort();
+            assert_eq!(heard, expected, "as {listener} heard it");
+        }
+    }
+}
+
+#[test]
+fn an_echo_carries_what_went_on_the_wire() {
+    let yaml =
+        "version: 2\naction:\n  - { group: io, rate: 100, fields: [{ name: led, dtype: u8 }] }\n";
+    let mut room = Room::new();
+    room.robot("robot", yaml);
+    let options = Options { action_subscription: ActionSubscription::All, ..Options::default() };
+    room.remote("op", Role::Operator, options);
+    room.run_for(100 * MS);
+    room.set_active_operator("robot", "op");
+    room.run_for(50 * MS);
+    room.events("op");
+    let (now_us, led) = (room.now_us, [("led".to_string(), TypedValue::F64(300.0))].into());
+    let input = SendAction {
+        values: &led,
+        group: None,
+        timestamp_us: Some(now_us),
+        in_reply_to_ts_us: Some(now_us - 5),
+        now_us,
+    };
+    let out = room.core("op").remote().unwrap().send_action(input).unwrap();
+    room.execute("op", out);
+    let echo = actions(&room.events("op"));
+    assert_eq!(echo.len(), 1);
+    let echo = &echo[0];
+    assert_eq!(echo.values["led"], TypedValue::U8(255));
+    assert_eq!((echo.timestamp_us, echo.in_reply_to_ts_us), (now_us, Some(now_us - 5)));
+    assert_eq!((echo.group.as_str(), echo.sender.as_str(), echo.active), ("io", "op", true));
+}
+
+#[test]
+fn a_peers_own_views_are_checked_and_replace_the_robots_until_removed() {
+    let mut room = Room::new();
+    room.remote("op", Role::Operator, Options::default());
+    room.run_for(10 * MS);
+    let view = |name: &str, include: &str| View {
+        name: name.into(),
+        rate: 5.0,
+        include: vec![include.into()],
+        tick: None,
+    };
+    let early = room.core("op").remote().unwrap().add_view(view("mine", "base"));
+    assert!(matches!(early, Err(PortalError::NoRobot)));
+    room.robot("robot", YAML);
+    room.run_for(100 * MS);
+    let names = |room: &mut Room| -> Vec<(String, Vec<String>)> {
+        let views = room.core("op").remote().unwrap().get_views();
+        views.into_iter().map(|v| (v.name, v.include)).collect()
+    };
+    let mut robots = names(&mut room);
+    robots.sort();
+
+    let op = room.core("op").remote().unwrap();
+    assert!(matches!(op.add_view(view("bad", "leg")), Err(PortalError::InvalidView(_))));
+    op.add_view(view("policy", "base")).unwrap();
+    let replaced =
+        [("nav".to_string(), vec!["base".to_string()]), ("policy".into(), vec!["base".into()])];
+    assert_eq!(names(&mut room), replaced);
+    let op = room.core("op").remote().unwrap();
+    op.remove_view("policy").unwrap();
+    assert!(matches!(op.remove_view("nav"), Err(PortalError::UnknownView { .. })));
+    let mut back = names(&mut room);
+    back.sort();
+    assert_eq!(back, robots, "the robot's own views are back");
+}
+
+#[test]
+fn frames_beyond_a_cameras_rate_are_skipped() {
+    let mut room = pair(Options::default());
+    let mut sent = Vec::new();
+    for _ in 0..100 {
+        let now_us = room.now_us;
+        let input = SendVideoFrame { track: "front", timestamp_us: None, now_us };
+        sent.extend(room.core("robot").robot().unwrap().send_video_frame(input).unwrap());
+        room.run_for(10 * MS);
+    }
+    // 30 Hz, thinned to at least 80% of a period apart.
+    assert!((30..=38).contains(&sent.len()), "{}", sent.len());
+    assert!(sent.windows(2).all(|w| w[1] - w[0] >= 26_666), "{sent:?}");
+}
+
+/// The robot's clock runs `ROBOT_SKEW_US` ahead of the operator's.
+const ROBOT_SKEW_US: i64 = 5_000_000;
+
+fn skewed_pair() -> Room {
+    let mut room = Room::new();
+    room.skews.insert("robot".into(), ROBOT_SKEW_US);
+    room.robot("robot", YAML);
+    room.remote("op", Role::Operator, Options::default());
+    room.run_for(3_000 * MS);
+    assert!(room.core("op").is_time_synced());
+    room.set_active_operator("robot", "op");
+    room.run_for(50 * MS);
+    for peer in ["robot", "op"] {
+        room.events(peer);
+    }
+    room
+}
+
+#[test]
+fn a_default_timestamp_is_the_robots_clock_now() {
+    let mut room = skewed_pair();
+    let robot_now = room.local_us("robot");
+    room.send_state("robot", &state(1.0));
+    room.send_action("op", &action(1.0)).unwrap();
+    let op_now = room.local_us("op");
+    let mark = SendKeypoint {
+        kind: "mark",
+        payload: Default::default(),
+        timestamp_us: None,
+        now_us: op_now,
+    };
+    let out = room.core("op").send_keypoint(mark).unwrap();
+    room.execute("op", out);
+    room.run_for(20 * MS);
+
+    let states: Vec<u64> = room
+        .events("op")
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::State(s) => Some(s.timestamp_us),
+            _ => None,
+        })
+        .collect();
+    let events = room.events("robot");
+    let stamps = [
+        ("state", states[0]),
+        ("action", actions(&events)[0].timestamp_us),
+        ("keypoint", keypoints(&events)[0].timestamp_us),
+    ];
+    for (what, stamp) in stamps {
+        assert!(stamp.abs_diff(robot_now) < MS, "{what} at {stamp}, the robot at {robot_now}");
+    }
+}
+
+#[test]
+fn an_explicit_timestamp_is_the_samples_own() {
+    let mut room = skewed_pair();
+    let at = EPOCH_US + 42;
+    let now_us = room.local_us("robot");
+    let state = state(1.0);
+    let input = SendState { values: &state, group: None, timestamp_us: Some(at), now_us };
+    let out = room.core("robot").robot().unwrap().send_state(input).unwrap();
+    room.execute("robot", out);
+    let now_us = room.local_us("op");
+    let action = action(1.0);
+    let input = SendAction {
+        values: &action,
+        group: None,
+        timestamp_us: Some(at),
+        in_reply_to_ts_us: None,
+        now_us,
+    };
+    let out = room.core("op").remote().unwrap().send_action(input).unwrap();
+    room.execute("op", out);
+    room.run_for(20 * MS);
+    let state_at = room.events("op").into_iter().find_map(|e| match e {
+        Event::State(s) => Some(s.timestamp_us),
+        _ => None,
+    });
+    assert_eq!(state_at, Some(at));
+    // Too old to execute: the metric says it arrived with its own timestamp.
+    assert_eq!(room.core("robot").get_metrics().transport.actions_dropped_stale, 1);
+}
+
+#[test]
+fn a_clock_correction_is_not_jitter() {
+    let mut room = Room::new();
+    room.skews.insert("robot".into(), -ROBOT_SKEW_US);
+    room.robot("robot", YAML);
+    room.remote("op", Role::Operator, Options::default());
+    room.stream("robot", 3_000 * MS);
+    let metrics = room.core("op").get_metrics();
+    assert!(room.core("op").is_time_synced());
+    assert!(metrics.transport.states_received > 100);
+    assert!(metrics.transport.state_jitter_us < MS, "{}", metrics.transport.state_jitter_us);
+}
+
+#[test]
+fn an_answer_to_an_observation_measures_the_policys_latency() {
+    let mut room = pair(Options::default());
+    room.set_active_operator("robot", "op");
+    room.run_for(50 * MS);
+    for _ in 0..50 {
+        let t = (room.now_us - EPOCH_US) as f32 / 1e6;
+        room.send_state("robot", &state(t));
+        room.run_for(10 * MS);
+        for o in observations(&room.events("op"), "nav") {
+            let (now_us, values) = (room.now_us, action(1.0));
+            let input = SendAction {
+                values: &values,
+                group: None,
+                timestamp_us: None,
+                in_reply_to_ts_us: Some(o.timestamp_us),
+                now_us,
+            };
+            let out = room.core("op").remote().unwrap().send_action(input).unwrap();
+            room.execute("op", out);
+        }
+    }
+    let policy = room.core("robot").get_metrics().policy;
+    assert!(policy.correlated_received > 0);
+    let p50 = policy.e2e_us_p50.expect("a latency");
+    // A state's trip, the wait for the view's tick, an action's trip.
+    assert!((2 * LATENCY_US..200 * MS).contains(&p50), "{p50}");
+}
+
+/// A peer announcing no schema is listed at once, with an empty one.
+#[test]
+fn a_peer_with_no_schema_is_listed_at_once() {
+    let mut room = Room::new();
+    room.remote("reader", Role::Observer, Options::default());
+    room.run_for(10 * MS);
+    room.events("reader");
+    let bare = Presence { schema: None, ..Presence::local(Role::Observer) };
+    room.step("reader", Input::PresenceChanged { peer: "bare", presence: bare });
+    assert_eq!(participants_changed(&room.events("reader")), [["bare"]]);
+    let listed = room.core("reader").get_participants()[0].clone();
+    assert_eq!((listed.role, &*listed.yaml), (Role::Observer, ""));
+    assert_eq!(*listed.schema, ParticipantSchema::default());
 }

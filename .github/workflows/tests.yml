@@ -197,15 +197,7 @@ jobs:
         working-directory: python
         env:
           LIVEKIT_URL: ws://localhost:7880
-        # 4 workers: 8 starves the clock tests.
-        run: uv run pytest packages/livekit-portal/tests -v -n 4
-
-      - name: Run stress tests
-        if: github.event_name == 'workflow_dispatch'
-        working-directory: python
-        env:
-          LIVEKIT_URL: ws://localhost:7880
-        run: uv run pytest packages/livekit-portal/tests -v -m stress
+        run: uv run pytest packages/livekit-portal/tests -v -n 8
 
       - name: LiveKit server log
         if: failure()

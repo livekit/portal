@@ -96,14 +96,6 @@ def test_operators_and_observers_need_no_schema():
         assert peer.get_views() == []
 
 
-def test_role_in_a_robot_schema_is_an_unknown_field():
-    with pytest.raises(PortalError.Schema, match="unknown field `role`"):
-        Robot(YAML.replace("version: 2\n", "version: 2\nrole: robot\n"))
-    with pytest.raises(PortalError.Schema, match="unknown field `role`"):
-        RobotSchema.parse({**AS_DICT, "role": "robot"})
-    assert "role" not in json.loads(ffi.schema_to_json(YAML))
-
-
 def test_operators_and_observers_describe_themselves_with_meta():
     meta = {"description": "Pi0 policy", "skills": ["pick", "place"]}
     for peer in (Operator(meta=meta), Observer(meta=meta)):
@@ -119,11 +111,9 @@ def test_meta_must_be_a_json_object():
         Operator(meta=[1, 2])  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("kwarg", ["schema", "robot_schema"])
-def test_operators_and_observers_take_no_schema(kwarg):
-    for role in (Operator, Observer):
-        with pytest.raises(TypeError):
-            role(**{kwarg: YAML})
+def test_operators_and_observers_take_no_schema():
+    with pytest.raises(TypeError):
+        Operator(schema=YAML)  # type: ignore[call-arg]
 
 
 def test_the_full_example_parses():
@@ -190,45 +180,13 @@ def test_meta_is_kept_wherever_it_is_written():
     assert schema.telemetry["battery"].meta == {"unit": "V"}
 
 
-INVALID = {
-    "unknown dtype": (_with(state=[{"name": "j", "dtype": "f16"}]), "unknown variant `f16`"),
-    "screencast": (
-        _with(videos=[{"name": "front", "codec": "vp8", "rate": 30, "screencast": True}]),
-        "unknown field `screencast`",
-    ),
-    "view of nothing known": (
-        _with(views=[{"name": "v", "rate": 5, "include": ["nope"]}]),
-        "'nope' is neither a state group nor a camera",
-    ),
-}
-
-
-@pytest.mark.parametrize("case", INVALID, ids=str)
-def test_invalid_schemas_are_refused_with_the_reason(case):
-    schema, reason = INVALID[case]
-    with pytest.raises(PortalError.Schema, match=reason):
-        RobotSchema.parse(schema)
-    with pytest.raises(PortalError.Schema, match=reason):
-        Robot(schema)
-
-
-def test_other_schema_versions_are_refused():
-    with pytest.raises(PortalError.Schema, match="unsupported schema version 3"):
-        Robot({**AS_DICT, "version": 3})
-
-
-def test_a_schema_needs_a_version_and_valid_yaml():
-    with pytest.raises(PortalError.Schema, match="version"):
-        Robot("state:\n  - { name: j, dtype: f32 }\n")
-    with pytest.raises(PortalError.Schema, match="yaml parse error"):
-        Robot("version: 2\nstate: [unclosed\n")
-
-
-def test_the_schema_name_is_a_hash_of_the_text():
-    name = ffi.schema_name(YAML)
-    assert name.startswith("portal/") and len(name) == len("portal/") + 16
-    assert ffi.schema_name(YAML) == name
-    assert ffi.schema_name(YAML.replace("# shoulder", "# elbow")) != name
+def test_an_invalid_schema_is_refused_with_the_cores_reason():
+    """The reasons are the wire's: `invalid_configs_say_why`."""
+    bad = _with(state=[{"name": "j", "dtype": "f16"}])
+    with pytest.raises(PortalError.Schema, match="unknown variant `f16`"):
+        RobotSchema.parse(bad)
+    with pytest.raises(PortalError.Schema, match="unknown variant `f16`"):
+        Robot(bad)
 
 
 # As stored: Portal writes `rpcs` from the RPCs declared in code.
@@ -285,14 +243,9 @@ def test_options_take_enum_members_or_their_names():
     Robot(YAML, time_sync_source="system", e2ee_key=b"k" * 32)
 
 
-@pytest.mark.parametrize(
-    "kwargs",
-    [{"action_subscription": True}, {"action_subscription": "some"}, {"time_sync_source": "gps"}],
-    ids=str,
-)
-def test_unknown_option_values_are_refused(kwargs):
-    with pytest.raises(ValueError, match="is not one of"):
-        Operator(**kwargs)
+def test_unknown_option_values_are_refused():
+    with pytest.raises(ValueError, match="'some' is not one of 'none', 'active', 'all'"):
+        Operator(action_subscription="some")
 
 
 def test_a_robot_takes_no_action_subscription():

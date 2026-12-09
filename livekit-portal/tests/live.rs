@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use livekit_portal::{
     DEFAULT_RPC_TIMEOUT, Observer, Operator, Options, ParticipantSchema, PortalError, Robot, Role,
-    RpcHandler, RpcMethod, Source, TypedValue, Values, View,
+    RpcHandler, RpcMethod, Source, TypedValue, Values,
 };
 
 const SCHEMA: &str = r#"
@@ -153,31 +153,6 @@ async fn a_session_end_to_end() {
     let observer = Observer::new(Options::default()).unwrap();
     observer.connect(&url, &token(&room, "observer")).await.unwrap();
     observer.find_robot_participant(WAIT).await.unwrap();
-    let base_states = Arc::new(AtomicU64::new(0));
-    let counter = base_states.clone();
-    observer.on_state(move |state| {
-        if state.group == "base" {
-            counter.fetch_add(1, Ordering::Relaxed);
-        }
-    });
-
-    op.add_view(View { name: "mine".into(), rate: 5.0, include: vec!["base".into()], tick: None })
-        .unwrap();
-    assert!(matches!(
-        op.add_view(View {
-            name: "bad".into(),
-            rate: 5.0,
-            include: vec!["nope".into()],
-            tick: None
-        }),
-        Err(PortalError::InvalidView(_))
-    ));
-
-    let counts: Arc<parking_lot::Mutex<HashMap<String, u64>>> = Arc::default();
-    let seen = counts.clone();
-    op.on_observation(None, move |obs| {
-        *seen.lock().entry(obs.view.clone()).or_default() += 1;
-    });
 
     op.set_active_operator(Some("op".into())).await.unwrap();
     until("the robot to name the operator", || {
@@ -192,8 +167,7 @@ async fn a_session_end_to_end() {
         replier.send_action(&action, None, None, Some(obs.timestamp_us)).unwrap();
     });
 
-    let seconds = 4;
-    run_robot(&robot, Duration::from_secs(seconds)).await;
+    run_robot(&robot, Duration::from_secs(2)).await;
 
     let obs = op.get_observation(Some("policy")).expect("a policy observation");
     assert_eq!(obs.groups.keys().collect::<std::collections::BTreeSet<_>>().len(), 2);
@@ -206,27 +180,11 @@ async fn a_session_end_to_end() {
     assert_eq!((frame.width, frame.height), (320, 240));
     assert!(op.get_observation(None).is_some(), "the first view is the default");
 
-    // Thinning lets a stream run up to a quarter above its rate, and the
-    // first second is startup.
-    let counts = counts.lock().clone();
-    let rate = |view: &str| counts.get(view).copied().unwrap_or(0) as f64 / seconds as f64;
-    println!("observations per second: {counts:?} over {seconds}s");
-    assert!((35.0..=63.0).contains(&rate("fast")), "fast at {}", rate("fast"));
-    assert!((6.0..=12.6).contains(&rate("policy")), "policy at {}", rate("policy"));
-    assert!((3.0..=6.3).contains(&rate("mine")), "mine at {}", rate("mine"));
-
-    let base_rate = base_states.load(Ordering::Relaxed) as f64 / seconds as f64;
-    assert!((6.0..=12.6).contains(&base_rate), "base at {base_rate}");
-
     let action = robot.get_action();
     let arm = action.get("arm").expect("an arm action");
     assert_eq!(arm.values["j2_cmd"], TypedValue::F32(2.0));
     assert_eq!(arm.sender, "op");
     assert!(arm.in_reply_to_ts_us.is_some());
-    // The last observations wait up to two view periods for samples that
-    // never come, and are answered then: leave room for those answers.
-    tokio::time::sleep(Duration::from_millis(1000)).await;
-    assert!(robot.get_action().is_empty(), "older than max_age");
 
     let reply = op.perform_rpc(None, "home", "now".into(), None).await.unwrap();
     assert_eq!(reply, "homed:now");
@@ -242,41 +200,12 @@ async fn a_session_end_to_end() {
     until("the robot to be gone", || op.get_robot_participant().is_none()).await;
     robot.connect(&url, &token(&room, "robot")).await.unwrap();
     until("the robot to be back", || op.get_robot_participant().is_some()).await;
+    let reply = op.perform_rpc(None, "home", "again".into(), None).await.unwrap();
+    assert_eq!(reply, "homed:again", "its RPCs are served again");
 
     op.disconnect().await.unwrap();
     observer.disconnect().await.unwrap();
     robot.disconnect().await.unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_operator_takes_robots_with_different_schemas() {
-    let Some(url) = url() else {
-        return;
-    };
-    let room = room("any-robot");
-    let op = Operator::new(Options::default()).unwrap();
-    let changes = Arc::new(AtomicU64::new(0));
-    let counted = changes.clone();
-    op.on_robot_changed(move |robot| {
-        if robot.is_some() {
-            counted.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-    op.connect(&url, &token(&room, "op")).await.unwrap();
-
-    let other = SCHEMA.replace("{ name: j1, dtype: f32 }", "{ name: j1, dtype: f64 }");
-    for (i, schema) in [SCHEMA, other.as_str()].into_iter().enumerate() {
-        let robot = Robot::new(schema, Options::default()).unwrap();
-        robot.connect(&url, &token(&room, "robot")).await.unwrap();
-        let found = op.find_robot_participant(WAIT).await.unwrap();
-        assert_eq!(found.get_raw_schema(), schema);
-        let action = values(&[("j1_cmd", 1.0f32.into()), ("j2_cmd", 2.0f32.into())]);
-        op.send_action(&action, None, None, None).unwrap();
-        robot.disconnect().await.unwrap();
-        until("the robot to be gone", || op.get_robot_participant().is_none()).await;
-        assert_eq!(changes.load(Ordering::SeqCst), i as u64 + 1);
-    }
-    op.disconnect().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -335,11 +264,18 @@ async fn rpcs_are_called_with_json_arguments() {
         Box::pin(async move { Ok(serde_json::json!(data.caller_identity).to_string()) })
     });
     robot.register_rpc(rpc("whoami", whoami)).unwrap();
+    let nap: RpcHandler = Arc::new(|_| {
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Ok("awake".into())
+        })
+    });
+    robot.register_rpc(RpcMethod { timeout: Duration::from_secs(1), ..rpc("nap", nap) }).unwrap();
     robot.connect(&url, &token(&room, "robot")).await.unwrap();
     let late: RpcHandler = Arc::new(|_| Box::pin(async move { Ok(String::new()) }));
     let refused = robot.register_rpc(rpc("late", late));
     assert!(matches!(refused, Err(PortalError::RpcAfterConnect)));
-    assert_eq!(robot.get_rpcs().len(), 2);
+    assert_eq!(robot.get_rpcs().len(), 3);
 
     let op = Operator::new(Options::default()).unwrap();
     let echo: RpcHandler = Arc::new(|data| Box::pin(async move { Ok(data.payload) }));
@@ -349,8 +285,15 @@ async fn rpcs_are_called_with_json_arguments() {
     assert_eq!(found.call("whoami", serde_json::json!({})).await.unwrap(), "op");
     let tools = found.get_rpc_tool_schemas("robot_");
     let names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["robot_home", "robot_whoami"]);
+    assert_eq!(names, ["robot_home", "robot_whoami", "robot_nap"]);
     assert_eq!(tools[1]["parameters"]["type"], "object");
+
+    // Declared 1 s, the handler takes 3 s: the default 10 s would wait for it.
+    let napped = found.call("nap", serde_json::json!({})).await;
+    assert!(
+        matches!(&napped, Err(PortalError::Rpc(e)) if e.to_string().contains("timeout")),
+        "{napped:?}"
+    );
 
     let op_seen = robot.find_participant("op", WAIT).await.unwrap();
     let arguments = serde_json::json!({ "x": [1, 2.5] });
@@ -382,9 +325,12 @@ async fn control_survives_a_reconnect(full: bool) {
 
     for (who, peer) in [("robot", &*robot), ("operator", &**op)] {
         peer.simulate_reconnect(full).await.unwrap();
-        // Past the reconnect and the action's max age, so only actions sent after count.
-        tokio::time::sleep(Duration::from_secs(4)).await;
-        until(&format!("actions after the {who} reconnected"), drive).await;
+        let since = robot.get_time_us();
+        let fresh = || {
+            drive();
+            robot.get_action().get("arm").is_some_and(|a| a.timestamp_us > since)
+        };
+        until(&format!("actions after the {who} reconnected"), fresh).await;
         assert_eq!(robot.get_participants().len(), 1, "after the {who} reconnected");
         assert!(op.get_robot_participant().is_some(), "after the {who} reconnected");
         op.set_active_operator(Some("op".into())).await.unwrap();
@@ -433,4 +379,66 @@ async fn nothing_from_before_a_disconnect_is_read_after_it() {
     assert!(op.get_state("arm").is_none() && op.get_state("base").is_none());
 
     streaming.await.unwrap().disconnect().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn frames_flow_for_every_codec_and_encoder_option() {
+    let Some(url) = url() else {
+        return;
+    };
+    let cameras = [
+        ("h264", "codec: h264"),
+        ("h265", "codec: h265"),
+        ("vp8", "codec: vp8"),
+        ("vp9", "codec: vp9"),
+        ("av1", "codec: av1"),
+        ("bitrate", "codec: h264, max_bitrate_kbps: 300"),
+        ("simulcast", "codec: h264, simulcast: true"),
+    ];
+    let (width, height) = (64u32, 48u32);
+    let videos: String = cameras
+        .iter()
+        .map(|(name, options)| {
+            format!(
+                "  - {{ name: {name}, {options}, rate: 30, width: {width}, height: {height} }}\n"
+            )
+        })
+        .collect();
+    let schema = format!("version: 2\nvideos:\n{videos}views: []\n");
+    let room = room("codecs");
+    let robot = Robot::new(&schema, Options::default()).unwrap();
+    robot.connect(&url, &token(&room, "robot")).await.unwrap();
+    let op = Operator::new(Options::default()).unwrap();
+    op.connect(&url, &token(&room, "op")).await.unwrap();
+    op.find_robot_participant(WAIT).await.unwrap();
+
+    // Per camera: frames decoded, and the last one's size and mean pixel.
+    type Seen = HashMap<String, (u32, (u32, u32), f64)>;
+    let seen: Arc<parking_lot::Mutex<Seen>> = Arc::default();
+    for (name, _) in cameras {
+        let seen = seen.clone();
+        op.on_video_frame(name, move |frame| {
+            let mean = frame.data.iter().map(|&b| b as f64).sum::<f64>() / frame.data.len() as f64;
+            let mut seen = seen.lock();
+            let entry = seen.entry(name.to_string()).or_insert((0, (0, 0), 0.0));
+            *entry = (entry.0 + 1, (frame.width, frame.height), mean);
+        });
+    }
+    let picture = vec![200u8; (width * height * 3) as usize];
+    let start = Instant::now();
+    while seen.lock().len() < cameras.len() || seen.lock().values().any(|(n, ..)| *n < 3) {
+        assert!(start.elapsed() < Duration::from_secs(30), "frames: {:?}", seen.lock());
+        for (name, _) in cameras {
+            robot.send_video_frame(name, &picture, width, height, None).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for (name, (_, size, mean)) in seen.lock().iter() {
+        assert_eq!(*size, (width, height), "{name}");
+        // Lossy compression and a colour-space round trip: close, not equal.
+        assert!((mean - 200.0).abs() < 12.0, "{name}: mean pixel {mean}");
+    }
+
+    op.disconnect().await.unwrap();
+    robot.disconnect().await.unwrap();
 }

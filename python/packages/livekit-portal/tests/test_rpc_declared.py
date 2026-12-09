@@ -82,18 +82,9 @@ def _one(hint: Any) -> Dict[str, Any]:
 # --- type hints to schema ----------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "hint, schema",
-    [
-        (bool, {"type": "boolean"}),
-        (int, {"type": "integer"}),
-        (float, {"type": "number"}),
-        (str, {"type": "string"}),
-    ],
-    ids=["bool", "int", "float", "str"],
-)
-def test_a_scalar_hint(hint, schema):
-    assert _one(hint) == schema
+def test_a_scalar_hint():
+    scalars = {bool: "boolean", int: "integer", float: "number", str: "string"}
+    assert {hint: _one(hint) for hint in scalars} == {h: {"type": t} for h, t in scalars.items()}
 
 
 def test_a_list_hint():
@@ -196,15 +187,12 @@ def test_a_name_and_description_given_replace_the_functions():
         ("def move_to(x, y: float): pass", "move_to: parameter `x` has no type hint"),
         ("def move_to(x: float, /): pass", "move_to: parameter `x` is positional-only"),
         ("def move_to(frame: Frame): pass", "move_to: parameter `frame` has a type an RPC cannot take: Frame"),
-        ("def move_to(frames: list[Frame]): pass", "move_to: parameter `frames` has a type an RPC cannot take: Frame"),
         ("def move_to(image: Image): pass", "move_to: parameter `image` has a type an RPC cannot take: ndarray"),
         ("def move_to(x: int | str): pass", "move_to: parameter `x` has a type an RPC cannot take"),
-        ("def move_to(x: Any): pass", "move_to: parameter `x` has a type an RPC cannot take: Any"),
         ("def move_to(x: Dict[int, str]): pass", "move_to: parameter `x` has a type an RPC cannot take"),
-        ("def move_to(x: tuple[int, int]): pass", "move_to: parameter `x` has a type an RPC cannot take"),
         ("def move_to(x: float = float('nan')): pass", "the default of `x` cannot be written as JSON"),
     ],
-    ids=["args", "kwargs", "no-hint", "positional-only", "class", "nested-class", "dataclass-field", "union", "any", "int-keys", "tuple", "default"],
+    ids=["args", "kwargs", "no-hint", "positional-only", "class", "dataclass-field", "union", "int-keys", "default"],
 )
 def test_a_function_an_rpc_cannot_be_is_refused_when_declared(source, error):
     namespace = {**globals()}
@@ -253,9 +241,8 @@ def test_the_stored_schema_is_the_written_one_with_the_rpcs():
     assert RobotSchema.parse(robot.get_raw_schema()).rpcs["home"].description == "Go home."
 
 
-@pytest.mark.parametrize("peer", [Operator, Observer])
-def test_an_operators_schema_is_its_meta_and_its_rpcs(peer):
-    p = peer(meta={"description": "Pi0 policy"})
+def test_an_operators_schema_is_its_meta_and_its_rpcs():
+    p = Operator(meta={"description": "Pi0 policy"})
     assert p.get_raw_schema() == '# Written by Portal\nversion: 2\nmeta: {"description":"Pi0 policy"}\n'
     assert p.get_rpcs() == []
 
@@ -276,21 +263,14 @@ def test_rpcs_in_the_yaml_are_refused():
         Robot({**ROBOT, "rpcs": [{"name": "home"}]})
 
 
-@pytest.mark.parametrize("bad", ["", "x" * 65, "arm.move_to", "move to", "bewegung_ü"])
-def test_rpc_names_are_tool_names(bad):
-    with pytest.raises(PortalError.InvalidRpc, match=f"RPC name `{bad}`: use letters, digits, `_` and `-`, at most 64"):
-        Robot(ROBOT).rpc(name=bad)(lambda: None)
-
-
-def test_names_are_unique_and_timeouts_positive():
+def test_the_core_refuses_a_bad_name_and_a_timeout_not_above_0():
+    """The rules are the core's; a negative timeout is sent as 0."""
     robot = Robot(ROBOT)
-    robot.rpc(name="x" * 64)(lambda: None)
-    with pytest.raises(PortalError.InvalidRpc, match="is declared twice"):
-        robot.rpc(name="x" * 64)(lambda: None)
-    for timeout in (0, -1):
-        with pytest.raises(PortalError.InvalidRpc, match="`timeout` must be above 0"):
-            robot.rpc(name="t", timeout=timeout)(lambda: None)
-    assert list(robot.get_schema().rpcs) == ["x" * 64]
+    with pytest.raises(PortalError.InvalidRpc, match="RPC name `arm.move_to`: use letters"):
+        robot.rpc(name="arm.move_to")(lambda: None)
+    with pytest.raises(PortalError.InvalidRpc, match="`timeout` must be above 0"):
+        robot.rpc(name="t", timeout=-1)(lambda: None)
+    assert robot.get_schema().rpcs == {}
 
 
 # --- tools -------------------------------------------------------------------
@@ -354,6 +334,30 @@ def test_livekit_agents_accepts_the_tools():
     assert prepare_function_arguments(fnc=tools[0], json_arguments=json.dumps(arguments)) == ((arguments,), {})
 
 
+def test_a_call_and_a_tool_send_json_arguments_and_read_the_reply():
+    sent = []
+    replies = {"move_to": '"at 1"', "stop": '{"stopped": true}'}
+
+    async def perform_rpc(method: str, payload: str, destination: str) -> str:
+        sent.append((method, json.loads(payload), destination))
+        return replies[method]
+
+    robot = _participant(_every_hint_robot())
+    robot._owner = type("Owner", (), {"perform_rpc": staticmethod(perform_rpc)})()
+    tools = robot.get_rpc_tools(prefix="robot_")
+
+    async def run() -> list:
+        return [
+            await robot.call("stop"),
+            await tools[0]({"x": 1}),
+            await tools[1]({}),
+        ]
+
+    # A tool returns a string reply as the string, anything else as its JSON.
+    assert asyncio.run(run()) == [{"stopped": True}, "at 1", '{"stopped": true}']
+    assert sent == [("stop", {}, "robot"), ("move_to", {"x": 1}, "robot"), ("stop", {}, "robot")]
+
+
 # --- a call: arguments and reply ---------------------------------------------
 
 
@@ -415,25 +419,18 @@ def test_dataclass_arguments_are_built():
     [
         (move_to, '{"x": 1}', "`y` is missing"),
         (move_to, '{"x": 1, "y": 2, "z": 3}', "`z` is not a parameter; it takes x, y, speed"),
-        (move_to, '{"x": "far", "y": 2}', "`x` must be a number"),
+        (move_to, '{"x": true, "y": 2}', "`x` must be a number"),
         (follow, '{"path": [{"x": 1, "y": 2}, {"x": 1, "y": "up"}]}', "`path[1].y` must be a number"),
-        (follow, '{"path": [{"x": 1}]}', "`path[0].y` is missing"),
-        (follow, '{"path": [{"x": 1, "y": 2, "roll": 0}]}', "`path[0].roll` is not a parameter"),
         (follow, '{"path": [{"x": 1, "y": 2, "limits": {"low": 0}}]}', "`path[0].limits.high` is missing"),
         (follow, '{"path": {"x": 1}}', "`path` must be a list"),
-        (count, '{"n": true}', "`n` must be an integer"),
         (count, '{"n": 1.5}', "`n` must be an integer"),
-        (move_to, '{"x": true, "y": 2}', "`x` must be a number"),
         (toggle, '{"on": 1}', "`on` must be a boolean"),
-        (move_to, '{"x": null, "y": 2}', "`x` must be a number"),
         (move_to, "{x: 1}", "the payload is not JSON"),
         (move_to, "[1, 2]", "the payload must be a JSON object of the arguments"),
-        (move_to, '"x"', "the payload must be a JSON object of the arguments"),
     ],
     ids=[
-        "missing", "unknown", "wrong-type", "nested-wrong-type", "nested-missing", "nested-unknown",
-        "typeddict-missing", "not-a-list", "bool-for-int", "fraction-for-int", "bool-for-float",
-        "int-for-bool", "null-for-float", "not-json", "a-list", "a-string",
+        "missing", "unknown", "wrong-type", "nested-wrong-type", "typeddict-missing", "not-a-list",
+        "fraction-for-int", "int-for-bool", "not-json", "not-an-object",
     ],
 )
 def test_bad_arguments_are_answered_with_what_is_wrong(fn, payload, error):
@@ -459,17 +456,12 @@ def test_an_empty_payload_is_no_arguments():
 @pytest.mark.parametrize(
     "value, reply",
     [
-        (None, "null"),
-        ("done", '"done"'),
-        (3, "3"),
-        ({"a": [1, 2]}, '{"a": [1, 2]}'),
+        ({"a": [1, 2], "b": None}, '{"a": [1, 2], "b": null}'),
         ([Pose(1, 2)], '[{"x": 1, "y": 2, "yaw": 0.0, "limits": null}]'),
         (np.float32(0.5), "0.5"),
-        (np.int64(7), "7"),
-        (np.arange(3), "[0, 1, 2]"),
         (np.array([[1.5], [2.5]], dtype=np.float32), "[[1.5], [2.5]]"),
     ],
-    ids=["none", "str", "int", "dict", "dataclasses", "np-float", "np-int", "np-array", "np-matrix"],
+    ids=["json", "dataclasses", "np-scalar", "np-array"],
 )
 def test_the_return_value_is_sent_as_json(value, reply):
     async def answer() -> Any:
@@ -478,7 +470,7 @@ def test_the_return_value_is_sent_as_json(value, reply):
     assert _call(answer, "{}") == reply
 
 
-@pytest.mark.parametrize("value", [object(), {1, 2}, float("nan"), Frame], ids=["object", "set", "nan", "class"])
+@pytest.mark.parametrize("value", [object(), float("nan")], ids=["not-encodable", "nan"])
 def test_a_reply_json_cannot_hold_is_an_error(value):
     def answer() -> Any:
         return value

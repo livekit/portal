@@ -328,6 +328,20 @@ mod tests {
     }
 
     #[test]
+    fn a_clamp_is_reported_at_most_once_per_interval() {
+        let (mut sender, _) = sender();
+        let untyped = values(&[("vx", 300.0f64.into())]);
+        let warned_at = |sender: &mut GroupSender, at| {
+            pack(sender, &untyped, at).unwrap();
+            sender.slots[1].last_clamp_warn_us
+        };
+        assert_eq!(warned_at(&mut sender, 1_000_000), Some(1_000_000));
+        assert_eq!(warned_at(&mut sender, 2_000_000), Some(1_000_000));
+        let later = 1_000_000 + CLAMP_WARN_INTERVAL_US;
+        assert_eq!(warned_at(&mut sender, later), Some(later));
+    }
+
+    #[test]
     fn clamping_at_the_end_of_time_does_not_overflow() {
         let schema = RobotSchema::parse(YAML).unwrap();
         let mut sender = GroupSender::unthinned("telemetry", &schema.state[1].fields);

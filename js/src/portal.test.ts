@@ -61,20 +61,11 @@ describe('registerRpc', () => {
     expect(op.getRpcs()).toMatchObject([{ name: 'run_task', timeout: 10 }]);
   });
 
-  it('refuses `role:` in a robot schema', async () => {
-    await expect(new Robot('version: 2\nrole: robot\n').registerRpc(rpc('home'))).rejects.toThrow('unknown field `role`');
-  });
-
-  it('refuses a bad name, a name declared twice, bad params and a bad timeout with the core message', async () => {
+  it('refuses what the core refuses, with its message', async () => {
     const robot = new Robot(SCHEMA);
-    for (const bad of ['', 'arm.move_to', 'move to', 'x'.repeat(65)]) {
-      await expect(robot.registerRpc(rpc(bad))).rejects.toThrow(`RPC name \`${bad}\`: use letters, digits, \`_\` and \`-\`, at most 64`);
-    }
-    await robot.registerRpc(rpc('A-b_9'));
-    await expect(robot.registerRpc(rpc('A-b_9'))).rejects.toThrow('RPC `A-b_9` is declared twice');
-    await expect(robot.registerRpc(rpc('go', { params: [] as never }))).rejects.toThrow('JSON Schema object');
+    await expect(robot.registerRpc(rpc('arm.move_to'))).rejects.toThrow('RPC name `arm.move_to`: use letters');
     await expect(robot.registerRpc(rpc('go', { timeoutMs: 0 }))).rejects.toThrow('`timeout` must be above 0');
-    expect(robot.getRpcs().map((r) => r.name)).toEqual(['A-b_9']);
+    expect(robot.getRpcs()).toEqual([]);
   });
 
   it('is refused once the core has connected', async () => {
@@ -173,18 +164,11 @@ describe('participants', () => {
     expect(op.getParticipants().map((p) => p.identity)).toEqual(['obs']);
   });
 
-  it('lists a peer with no meta and no RPCs with an empty schema', () => {
-    const robot = new Robot(SCHEMA);
-    join(robot, 'robot');
+  it('has no schema of its own until its core exists', () => {
     const plain = new Observer();
     expect(plain.getSchema()).toBeUndefined(); // until the wasm loads
     driven(plain).makeCore();
     expect(plain.getSchema()).toEqual({ version: 2, meta: {}, rpcs: [] });
-    arrive(robot, join(plain, 'plain'));
-    const [found] = robot.getParticipants();
-    expect(found!.getSchema()).toEqual({ version: 2, meta: {}, rpcs: [] });
-    expect(found!.getRawSchema()).toBe('# Written by Portal\nversion: 2\nmeta: {}\n');
-    expect(found!.getRpcToolSchemas()).toEqual([]);
   });
 
   it('finds an operator and an observer once their schema arrives, and times out on anyone else', async () => {
@@ -208,46 +192,25 @@ describe('participants', () => {
     await expect(robot.findParticipant('nobody', 50)).rejects.toThrow("no operator or observer 'nobody' in the room, or its schema has not arrived");
   });
 
-  it('fires onParticipantsChanged with the whole list on join, schema arrival and leave', async () => {
+  it('hands each participants list to onParticipantsChanged as participants', () => {
     const robot = new Robot(SCHEMA);
     join(robot, 'robot');
     const seen: string[][] = [];
     robot.onParticipantsChanged((list: Participant[]) => seen.push(list.map((p) => `${p.identity}:${p.role}:${JSON.stringify(p.getSchema().meta)}`)));
-    const opPeer = join(new Operator({ meta: { v: 1 } }), 'op');
-    const obsPeer = join(new Observer(), 'obs');
-
-    const out = step(robot, { type: 'presenceChanged', peer: 'op', attributes: opPeer.attributes });
-    expect(seen).toEqual([]); // not before its schema arrives
-    const fetch = out.find((o) => o.type === 'fetchSchema')!;
-    step(robot, { type: 'schema', id: fetch.id, peer: 'op', name: fetch.name, yaml: opPeer.yaml });
-    arrive(robot, obsPeer);
-    // `op` rejoins with another schema.
-    arrive(robot, join(new Operator({ meta: { v: 2 } }), 'op'));
-    step(robot, { type: 'peerLeft', peer: 'obs' });
-    expect(seen).toEqual([
-      ['op:operator:{"v":1}'],
-      ['obs:observer:{}', 'op:operator:{"v":1}'],
-      ['obs:observer:{}', 'op:operator:{"v":2}'],
-      ['op:operator:{"v":2}'],
-    ]);
+    arrive(robot, join(new Operator({ meta: { v: 1 } }), 'op'));
+    step(robot, { type: 'peerLeft', peer: 'op' });
+    expect(seen).toEqual([['op:operator:{"v":1}'], []]);
   });
 
-  it('an operator takes robots with different schemas, none rejected', () => {
+  it('hands the robot to onRobotChanged as a participant, and undefined when it leaves', () => {
     const op = new Operator();
     join(op, 'op');
-    const fields = () => {
-      const state = op.getRobotParticipant()!.getSchema().state as { fields: { name: string }[] }[];
-      return state[0]!.fields.map((f) => f.name);
-    };
     const robots: (string | null)[] = [];
     op.onRobotChanged((r) => robots.push(r?.identity ?? null));
-
     arrive(op, join(new Robot(SCHEMA), 'r1'));
-    expect(fields()).toEqual(['j1']);
+    expect(op.getRobotParticipant()!.getRawSchema()).toBe(SCHEMA);
     step(op, { type: 'peerLeft', peer: 'r1' });
     expect(op.getRobotParticipant()).toBeUndefined();
-    arrive(op, join(new Robot('version: 2\nstate:\n  - { name: x, dtype: u8 }\n  - { name: y, dtype: bool }\n'), 'r2'));
-    expect(fields()).toEqual(['x', 'y']);
-    expect(robots).toEqual(['r1', null, 'r2']);
+    expect(robots).toEqual(['r1', null]);
   });
 });

@@ -143,18 +143,23 @@ def test_stuck_sink_drops_only_frames_and_never_blocks_the_receive_path():
     gate = threading.Event()
     sink = MemorySink(gate=gate)
     rec = _recorder(sink, max_queued_frames=4)
-    start = time.perf_counter()
-    for i in range(200):
-        rec.enqueue("frame", ("cam", SimpleNamespace(timestamp_us=i)))
-        rec.enqueue("state", i)
-        if i % 20 == 0:
-            rec.enqueue("keypoint", i)
-    elapsed = time.perf_counter() - start
+
+    def receive() -> None:
+        for i in range(200):
+            rec.enqueue("frame", ("cam", SimpleNamespace(timestamp_us=i)))
+            rec.enqueue("state", i)
+            if i % 20 == 0:
+                rec.enqueue("keypoint", i)
+
+    # The sink stays stuck until every record is in: a blocking enqueue never finishes.
+    receiving = threading.Thread(target=receive, daemon=True)
+    receiving.start()
+    receiving.join(timeout=30)
+    assert not receiving.is_alive(), "an enqueue waited for the sink"
     dropped = rec.get_metrics().frames_dropped
     gate.set()
     rec.stop()
 
-    assert elapsed < 0.5, f"200 enqueues took {elapsed * 1000:.0f} ms"
     assert dropped >= 200 - 4 - 1, "at most the queue and the frame in flight survive"
     names = sink.names()
     assert names.count("state") == 200
@@ -204,10 +209,12 @@ def test_a_failing_open_raises_and_starts_nothing():
 def test_metrics_are_written_on_the_interval():
     sink = MemorySink()
     rec = _recorder(sink, metrics_interval_s=0.05)
-    time.sleep(0.3)
+    deadline = time.monotonic() + 30
+    while sink.names(without_metrics=False).count("metrics") < 3:
+        assert time.monotonic() < deadline, "metrics stopped coming"
+        time.sleep(0.01)
     rec.stop()
-    n = sink.names(without_metrics=False).count("metrics")
-    assert 3 <= n <= 8, n
+    assert set(sink.names(without_metrics=False)) == {"open", "metrics", "close"}
 
 
 def test_nothing_is_accepted_after_stop():
@@ -240,6 +247,17 @@ def test_observer_records_one_sink_at_a_time():
         obs.stop_recording()
         obs.stop_recording()
         assert sink.names() == ["open", "close"]
+
+        # Records reach only the sink being recorded to.
+        again = MemorySink()
+        obs.record_to(again, metrics_interval_s=None)
+        value = [ffi.FieldValue(name="j", value=ffi.Value.FLOAT(0.5))]
+        obs._dispatcher.on_state(ffi.State(group="default", values=value, timestamp_us=7))
+        obs.stop_recording()
+        assert sink.names() == ["open", "close"]
+        assert again.names() == ["open", "state", "close"]
+        assert (again.calls[1][1].values, again.calls[1][1].timestamp_us) == ({"j": 0.5}, 7)
+
         info = sink.calls[0][1]
         assert (info.session, info.identity) == ("portal", None)
         assert list(info.schema.state["default"].fields) == ["j"]

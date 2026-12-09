@@ -15,8 +15,10 @@
 from __future__ import annotations
 
 import gc
+import json
 import time
 import weakref
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -30,6 +32,7 @@ from livekit.portal import (
     Robot,
     RobotSchema,
     Source,
+    frame_bytes_to_numpy_rgb,
 )
 from livekit.portal import livekit_portal_ffi as ffi
 from livekit.portal import _from_ffi, _to_ffi
@@ -128,6 +131,48 @@ def test_frames_are_checked_before_they_are_sent():
         robot.send_video_frame("nope", np.zeros((4, 4, 3), dtype=np.uint8))
 
 
+def test_a_frame_is_handed_over_as_rgb_bytes():
+    robot = Robot({**SCHEMA, "videos": [{"name": "cam", "codec": "vp8"}]})
+    sent = []
+    robot._inner = SimpleNamespace(send_video_frame=lambda *args: sent.append(args))
+    pixels = np.arange(2 * 4 * 3, dtype=np.uint8).reshape(2, 4, 3)
+    robot.send_video_frame("cam", pixels, timestamp_us=5)
+    robot.send_video_frame("cam", bytearray(pixels.tobytes()), width=4, height=2)
+    assert sent == [("cam", pixels.tobytes(), 4, 2, 5), ("cam", pixels.tobytes(), 4, 2, None)]
+
+
+def test_frame_bytes_read_as_rows_of_rgb_pixels():
+    data = bytes(range(2 * 4 * 3))
+    pixels = frame_bytes_to_numpy_rgb(data, 4, 2)
+    assert pixels.shape == (2, 4, 3) and pixels[1, 0].tolist() == [12, 13, 14]
+    with pytest.raises(ValueError, match="expected 24 bytes"):
+        frame_bytes_to_numpy_rgb(data[:-1], 4, 2)
+
+
+def test_an_observation_reaches_its_views_callback_and_the_one_for_every_view():
+    op = Operator()
+    by_view, every = [], []
+    op.on_observation(lambda o: by_view.append(o.view), view="fast")
+    op.on_observation(lambda o: every.append(o.view))
+    for view in ("fast", "slow"):
+        op._dispatcher.on_observation(ffi.Observation(view=view, timestamp_us=1, groups={}, frames={}))
+    assert (by_view, every) == (["fast"], ["fast", "slow"])
+
+
+def test_a_robot_change_hands_over_the_participant_get_robot_participant_returns():
+    op = Operator()
+    changes = []
+    op.on_robot_changed(changes.append)
+    text = json.dumps(SCHEMA)
+    op._dispatcher.on_robot_changed(
+        ffi.RobotInfo(identity="robot", yaml=text, schema_json=ffi.schema_to_json(text))
+    )
+    op._dispatcher.on_robot_changed(None)
+    robot, gone = changes
+    assert robot.identity == "robot" and list(robot.get_schema().state) == ["default"]
+    assert gone is None and op.get_robot_participant() is None
+
+
 def test_each_role_has_only_its_own_methods():
     robot, operator, observer = Robot(SCHEMA), Operator(), Observer()
     for name in ("send_state", "send_video_frame"):
@@ -164,10 +209,9 @@ def test_a_peer_that_never_connected_answers_with_nothing():
     assert Robot(SCHEMA).get_action() == {}
 
 
-@pytest.mark.parametrize("role", [Operator, Observer])
-def test_an_operators_get_action_needs_a_group(role):
+def test_an_operators_get_action_needs_a_group():
     with pytest.raises(TypeError):
-        role().get_action()  # type: ignore[call-arg]
+        Operator().get_action()  # type: ignore[call-arg]
 
 
 REMOVED = [
@@ -177,9 +221,8 @@ REMOVED = [
 ]
 
 
-@pytest.mark.parametrize("role", [Operator, Observer])
-def test_removed_methods_are_gone(role):
-    peer = role()
+def test_removed_methods_are_gone():
+    peer = Observer()
     assert [name for name in REMOVED if hasattr(peer, name)] == []
     assert not hasattr(Robot(SCHEMA), "on_operator_joined")
 
@@ -210,9 +253,8 @@ async def test_invalid_keypoint_arguments_fail_before_sending():
         await op.send_keypoint("idle", ["not", "a", "dict"])  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("role", [Operator, Observer])
-def test_a_dropped_peer_is_freed(role):
-    peer = role()
+def test_a_dropped_peer_is_freed():
+    peer = Operator()
     peer.on_participants_changed(lambda participants: None)
     alive = weakref.ref(peer)
     del peer

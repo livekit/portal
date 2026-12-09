@@ -102,16 +102,6 @@ describe('wasm core', () => {
     };
     expect(events(out)).toContainEqual({ kind: 'participantsChanged', participants: [op2Info] });
     expect(robot.participants()).toEqual([op2Info]);
-
-    // One with no schema announced is listed at once, with an empty one.
-    const { 'lk.portal.schema': _, ...bare } = new Core({ role: 'observer' }).connectAttributes() as Record<string, string>;
-    out = robot.step({ type: 'presenceChanged', peer: 'bare', attributes: bare }, T0) as Out[];
-    const bareInfo = { identity: 'bare', role: 'observer', yaml: '', schema: { version: 2, meta: {}, rpcs: [] }, rpcTools: [] };
-    expect(events(out)).toContainEqual({ kind: 'participantsChanged', participants: [bareInfo, op2Info] });
-
-    out = robot.step({ type: 'peerLeft', peer: 'op2' }, T0) as Out[];
-    expect(events(out)).toContainEqual({ kind: 'participantsChanged', participants: [bareInfo] });
-    expect(events(robot.disconnect() as Out[])).toContainEqual({ kind: 'participantsChanged', participants: [] });
   });
 
   it('stores the schema and opens a data track per state group', () => {

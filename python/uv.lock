@@ -1333,7 +1333,7 @@ provides-extras = ["lerobot", "rerun"]
 
 [[package]]
 name = "livekit-portal-workspace"
-version = "0.3.1"
+version = "0.4.0"
 source = { virtual = "." }
 dependencies = [
     { name = "lerobot-robot-livekit" },

@@ -138,61 +138,37 @@ impl TryFrom<Options> for core::Options {
     }
 }
 
-/// `data` is packed RGB24 (`W*H*3` bytes).
-#[derive(Debug, Clone, uniffi::Record)]
-pub struct VideoFrame {
-    pub width: u32,
-    pub height: u32,
-    pub data: FrameBytes,
-    pub timestamp_us: u64,
-    pub source: Source,
+/// A received frame, passed by handle. Its pixels stay as decoded until `read_rgb`.
+#[derive(Debug, uniffi::Object)]
+pub struct VideoFrame(core::VideoFrameData);
+
+fn video_frame(frame: &core::VideoFrameData) -> Arc<VideoFrame> {
+    Arc::new(VideoFrame(frame.clone()))
 }
 
-impl From<&core::VideoFrameData> for VideoFrame {
-    fn from(f: &core::VideoFrameData) -> Self {
-        Self {
-            width: f.width,
-            height: f.height,
-            data: FrameBytes(f.data.clone()),
-            timestamp_us: f.timestamp_us,
-            source: f.source.into(),
-        }
+#[uniffi::export]
+impl VideoFrame {
+    pub fn width(&self) -> u32 {
+        self.0.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.0.height
+    }
+
+    pub fn timestamp_us(&self) -> u64 {
+        self.0.timestamp_us
+    }
+
+    pub fn source(&self) -> Source {
+        self.0.source.into()
+    }
+
+    /// Writes packed RGB24 into `out`, which must be `width * height * 3` bytes.
+    pub fn read_rgb(&self, out: &mut [u8]) -> PortalResult<()> {
+        Ok(self.0.pixels.write_rgb(out)?)
     }
 }
-
-/// Crosses the FFI exactly like `Vec<u8>`, but in one copy: uniffi writes a
-/// `Vec<u8>` one element at a time, about 3 ms per 1080p frame.
-#[derive(Debug, Clone)]
-pub struct FrameBytes(bytes::Bytes);
-
-// SAFETY: the FFI type, the serialized layout (a big-endian `i32` length,
-// then the bytes) and the type metadata are all `Vec<u8>`'s, so foreign code
-// reads and writes it as `bytes`.
-unsafe impl uniffi::FfiConverter<crate::UniFfiTag> for FrameBytes {
-    uniffi::ffi_converter_rust_buffer_lift_and_lower!(crate::UniFfiTag);
-
-    fn write(obj: Self, buf: &mut Vec<u8>) {
-        let len = i32::try_from(obj.0.len()).expect("frame larger than 2 GiB");
-        buf.reserve(4 + obj.0.len());
-        buf.extend_from_slice(&len.to_be_bytes());
-        buf.extend_from_slice(&obj.0);
-    }
-
-    fn try_read(buf: &mut &[u8]) -> uniffi::Result<Self> {
-        uniffi::check_remaining(buf, 4)?;
-        let (len, rest) = buf.split_at(4);
-        let len = usize::try_from(i32::from_be_bytes(len.try_into()?))?;
-        uniffi::check_remaining(rest, len)?;
-        let (data, rest) = rest.split_at(len);
-        *buf = rest;
-        Ok(Self(bytes::Bytes::copy_from_slice(data)))
-    }
-
-    const TYPE_ID_META: uniffi::MetadataBuffer =
-        <Vec<u8> as uniffi::TypeId<crate::UniFfiTag>>::TYPE_ID_META;
-}
-
-uniffi::derive_ffi_traits!(local FrameBytes);
 
 /// A field's value: a bool for a bool field, a number for any other. An integer field takes a
 /// whole number, and the core clamps one out of range and says so.
@@ -262,7 +238,7 @@ pub struct Observation {
     pub view: String,
     pub timestamp_us: u64,
     pub groups: HashMap<String, GroupSample>,
-    pub frames: HashMap<String, VideoFrame>,
+    pub frames: HashMap<String, Arc<VideoFrame>>,
 }
 
 impl From<&core::Observation> for Observation {
@@ -279,7 +255,7 @@ impl From<&core::Observation> for Observation {
             view: o.view.to_string(),
             timestamp_us: o.timestamp_us,
             groups: o.groups.iter().map(group).collect(),
-            frames: o.frames.iter().map(|(name, f)| (name.to_string(), f.into())).collect(),
+            frames: o.frames.iter().map(|(name, f)| (name.to_string(), video_frame(f))).collect(),
         }
     }
 }
@@ -671,7 +647,7 @@ pub trait PortalCallbacks: Send + Sync {
     /// Only once `Portal::watch_observations` was called.
     fn on_observation(&self, observation: Observation);
     /// Only for videos asked for with `Portal::watch_video`.
-    fn on_video_frame(&self, video: String, frame: VideoFrame);
+    fn on_video_frame(&self, video: String, frame: Arc<VideoFrame>);
     /// Every operator and observer, as `get_participants` lists them: when one joins (once its
     /// schema has arrived), leaves, or comes back with another schema.
     fn on_participants_changed(&self, participants: Vec<ParticipantInfo>);
@@ -813,11 +789,10 @@ pub struct SendTelemetry {
     pub timestamp_us: Option<u64>,
 }
 
-/// One frame of a video: `rgb` is packed RGB24, `width * height * 3` bytes.
+/// One frame of a video. Its pixels go alongside, to `Portal::send_video_frame`.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct SendVideoFrame {
     pub video: String,
-    pub rgb: FrameBytes,
     pub width: u32,
     pub height: u32,
     #[uniffi(default = None)]
@@ -974,12 +949,12 @@ impl Portal {
         Ok(self.inner.robot()?.send_state(state)?)
     }
 
-    /// Frames beyond the video's declared rate are skipped.
-    pub fn send_video_frame(&self, frame: SendVideoFrame) -> PortalResult<()> {
-        let SendVideoFrame { video, rgb, width, height, timestamp_us } = frame;
+    /// `rgb` is packed RGB24, `width * height * 3` bytes, borrowed for the call: the foreign
+    /// buffer is not copied. Frames beyond the video's declared rate are skipped.
+    pub fn send_video_frame(&self, frame: SendVideoFrame, rgb: &[u8]) -> PortalResult<()> {
+        let SendVideoFrame { video, width, height, timestamp_us } = frame;
         let robot = self.inner.robot()?;
-        let frame =
-            core::SendVideoFrame { video: &video, rgb: &rgb.0, width, height, timestamp_us };
+        let frame = core::SendVideoFrame { video: &video, rgb, width, height, timestamp_us };
         Ok(robot.send_video_frame(frame)?)
     }
 
@@ -1074,9 +1049,9 @@ impl Portal {
     /// Deliver a video's frames on `on_video_frame`.
     pub fn watch_video(&self, video: String) -> PortalResult<()> {
         let (cb, name) = (self.callbacks.clone(), video.clone());
-        self.inner
-            .remote()?
-            .on_video_frame(&video, move |frame| cb.on_video_frame(name.clone(), frame.into()));
+        self.inner.remote()?.on_video_frame(&video, move |frame| {
+            cb.on_video_frame(name.clone(), video_frame(frame))
+        });
         Ok(())
     }
 
@@ -1086,8 +1061,8 @@ impl Portal {
         Ok(())
     }
 
-    pub fn get_video_frame(&self, video: String) -> PortalResult<Option<VideoFrame>> {
-        Ok(self.inner.remote()?.get_video_frame(&video).as_ref().map(Into::into))
+    pub fn get_video_frame(&self, video: String) -> PortalResult<Option<Arc<VideoFrame>>> {
+        Ok(self.inner.remote()?.get_video_frame(&video).as_ref().map(video_frame))
     }
 
     /// This peer's own schema, parsed, with the RPCs declared so far, as JSON.
@@ -1234,21 +1209,22 @@ impl Portal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use uniffi::{Lift, Lower};
 
     #[test]
-    fn frame_bytes_cross_exactly_like_vec_u8() {
-        let pixels: Vec<u8> = (0..=255).cycle().take(3 * 64 * 48).collect();
-        let mut ours = Vec::new();
-        <FrameBytes as Lower<UniFfiTag>>::write(FrameBytes(pixels.clone().into()), &mut ours);
-        let mut reference = Vec::new();
-        <Vec<u8> as Lower<UniFfiTag>>::write(pixels.clone(), &mut reference);
-        assert_eq!(ours, reference);
-
-        let mut rest = ours.as_slice();
-        let back = <FrameBytes as Lift<UniFfiTag>>::try_read(&mut rest).unwrap();
-        assert_eq!(back.0.as_ref(), pixels.as_slice());
-        assert!(rest.is_empty());
+    fn read_rgb_refuses_a_buffer_of_another_size() {
+        let frame = core::VideoFrameData {
+            width: 2,
+            height: 2,
+            pixels: bytes::Bytes::from(vec![9u8; 12]).into(),
+            timestamp_us: 1,
+            source: core::Source::Live,
+        };
+        let frame = VideoFrame(frame);
+        let err = frame.read_rgb(&mut [0u8; 11]).unwrap_err();
+        assert!(matches!(err, PortalError::WrongFrameSize { .. }), "{err:?}");
+        let mut out = [0u8; 12];
+        frame.read_rgb(&mut out).unwrap();
+        assert_eq!(out, [9; 12]);
     }
 
     #[test]
@@ -1264,13 +1240,5 @@ mod tests {
         };
         assert_eq!(code, core::RPC_APPLICATION_ERROR);
         assert!(message.contains("boom"), "{message}");
-    }
-
-    #[test]
-    fn truncated_frame_bytes_are_rejected() {
-        let mut buf = Vec::new();
-        <Vec<u8> as Lower<UniFfiTag>>::write(vec![1, 2, 3, 4], &mut buf);
-        buf.pop();
-        assert!(<FrameBytes as Lift<UniFfiTag>>::try_read(&mut buf.as_slice()).is_err());
     }
 }

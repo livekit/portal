@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::pixels::Pixels;
 use crate::placeholder;
 use crate::types::{Source, VideoFrameData};
 
@@ -22,7 +23,8 @@ pub trait FramePayload: Clone {
 
     fn set_source(&mut self, source: Source);
 
-    /// What it holds in memory, for the sync's byte budget.
+    /// What it holds in memory now, for the sync's byte budget. May grow while held, as when
+    /// decoded pixels are read as RGB.
     fn size_bytes(&self) -> usize;
 
     /// Shaped like `self` with its timestamp, tagged `Source::Omitted`. `cached` is the track's
@@ -47,18 +49,18 @@ impl FramePayload for VideoFrameData {
     }
 
     fn size_bytes(&self) -> usize {
-        self.data.len()
+        self.pixels.size_bytes()
     }
 
     fn placeholder(&self, track_name: &str, cached: Option<&Self>) -> Self {
-        let data = match cached {
-            Some(c) if c.width == self.width && c.height == self.height => c.data.clone(),
-            _ => placeholder::render(self.width, self.height, track_name),
+        let pixels = match cached {
+            Some(c) if c.width == self.width && c.height == self.height => c.pixels.clone(),
+            _ => placeholder::render(self.width, self.height, track_name).into(),
         };
         VideoFrameData {
             width: self.width,
             height: self.height,
-            data,
+            pixels,
             timestamp_us: self.timestamp_us,
             source: Source::Omitted,
         }
@@ -68,7 +70,7 @@ impl FramePayload for VideoFrameData {
         VideoFrameData {
             width,
             height,
-            data: placeholder::render(width, height, track_name),
+            pixels: Pixels::from(placeholder::render(width, height, track_name)),
             timestamp_us: 0,
             source: Source::Omitted,
         }
@@ -85,7 +87,7 @@ mod tests {
         VideoFrameData {
             width,
             height,
-            data: Bytes::from(vec![0u8; (width * height * 3) as usize]),
+            pixels: Bytes::from(vec![0u8; (width * height * 3) as usize]).into(),
             timestamp_us: ts,
             source: Source::Live,
         }
@@ -96,16 +98,16 @@ mod tests {
         let p = frame(8, 6, 42).placeholder("cam", None);
         assert_eq!((p.width, p.height, p.timestamp_us), (8, 6, 42));
         assert_eq!(p.source, Source::Omitted);
-        assert_eq!(p.data, placeholder::render(8, 6, "cam"));
+        assert_eq!(p.pixels.rgb(), &placeholder::render(8, 6, "cam"));
     }
 
     #[test]
     fn placeholder_reuses_pixels_only_at_the_same_size() {
         let first = frame(8, 6, 1).placeholder("cam", None);
         let again = frame(8, 6, 2).placeholder("cam", Some(&first));
-        assert_eq!(again.data.as_ptr(), first.data.as_ptr());
+        assert!(again.pixels.ptr_eq(&first.pixels));
         assert_eq!(again.timestamp_us, 2);
         let resized = frame(4, 4, 3).placeholder("cam", Some(&first));
-        assert_eq!(resized.data.len(), 4 * 4 * 3);
+        assert_eq!(resized.pixels.rgb_len(), 4 * 4 * 3);
     }
 }

@@ -139,7 +139,7 @@ def on_observation(obs):
     obs.timestamp_us            # T
     obs.state                   # every field of every group, in one dict
     obs.groups["base"].source   # Source.LIVE, HELD or OMITTED
-    obs.frames["front"]         # VideoFrameData: packed RGB24 in .data
+    obs.frames["front"]         # VideoFrameData: packed RGB24 in .data, read on first use
 
     op.send_action(policy(obs), in_reply_to_ts_us=obs.timestamp_us)
 
@@ -149,7 +149,8 @@ op.on_observation(on_observation, view="policy")
 Values come back in their declared types: a `bool` field is a `bool`, an `i8`
 field is an `int`. Convert a frame with `frame_bytes_to_numpy_rgb(frame.data,
 frame.width, frame.height)`, which returns a `(H, W, 3)` RGB view over the
-bytes. Frames you send use the same layout, with even width and height.
+bytes. A frame is converted to RGB only when its `data` is first read. Frames
+you send use the same layout, with even width and height.
 
 `in_reply_to_ts_us` names the observation an action answers. The robot uses it
 to measure the full capture-to-action latency, and recordings use it to pair

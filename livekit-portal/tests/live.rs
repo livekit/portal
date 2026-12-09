@@ -495,7 +495,8 @@ async fn frames_flow_for_every_codec_and_encoder_option() {
     for (name, _) in cameras {
         let tx = tx.clone();
         op.on_video_frame(name, move |frame| {
-            let mean = frame.data.iter().map(|&b| b as f64).sum::<f64>() / frame.data.len() as f64;
+            let rgb = frame.pixels.rgb();
+            let mean = rgb.iter().map(|&b| b as f64).sum::<f64>() / rgb.len() as f64;
             tx.send_modify(|seen| {
                 let entry = seen.entry(name.to_string()).or_insert((0, (0, 0), 0.0));
                 *entry = (entry.0 + 1, (frame.width, frame.height), mean);

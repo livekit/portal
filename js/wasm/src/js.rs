@@ -353,7 +353,7 @@ impl<'a> From<&'a WebFrame> for JsFrame<'a> {
         match frame {
             WebFrame::Pixels(f) => Self {
                 handle: None,
-                data: Some(serde_bytes::Bytes::new(&f.data)),
+                data: Some(serde_bytes::Bytes::new(f.pixels.rgb())),
                 width: f.width,
                 height: f.height,
                 timestamp_us: f.timestamp_us,

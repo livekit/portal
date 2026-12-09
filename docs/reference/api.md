@@ -127,7 +127,8 @@ robot.send_video_frame(video, frame, width=None, height=None, timestamp_us=None)
 - `group=` sends that group only.
 - `frame` is a `uint8` `(H, W, 3)` RGB array, or raw RGB24 bytes with `width`
   and `height`. Both dimensions must be even. Frames beyond the camera's
-  `rate` are skipped.
+  `rate` are skipped. `bytes`, `bytearray`, and an array over a whole one
+  (`np.frombuffer`), are read in place; any other array is copied once.
 - `timestamp_us` defaults to `get_time_us()` at the call. Stamp the frame and the
   state of one reading from the same value.
 
@@ -193,7 +194,7 @@ and logged. Add it again in `on_robot_changed`.
 |---|---|
 | `Observation` | `view`, `timestamp_us`, `groups` (`{name: GroupSample}`), `frames` (`{name: VideoFrameData}`), `state` (every field of every group, flat) |
 | `GroupSample` | `values`, `timestamp_us` (the sample's own, `0` if never heard from), `source` |
-| `VideoFrameData` | `width`, `height`, `data` (RGB24), `timestamp_us`, `source` |
+| `VideoFrameData` | `width`, `height`, `data` (RGB24 `bytearray`), `timestamp_us`, `source` |
 | `State` | `group`, `values`, `timestamp_us` |
 | `Action` | `group`, `values`, `timestamp_us`, `sender`, `active`, `in_reply_to_ts_us` |
 | `Telemetry` | `values`, `timestamp_us`, `sender` |
@@ -203,8 +204,10 @@ and logged. Add it again in `on_robot_changed`.
   stream's `stall_behavior`. Outside an observation it is always `LIVE`.
 - `values` holds the Python type of each field's dtype: `bool`, `int` or
   `float`.
+- A received frame stays decoded until `data` is first read, which converts
+  it to RGB once and keeps it. A frame nobody reads costs no conversion.
 - `frame_bytes_to_numpy_rgb(data, width, height)` turns a frame into an
-  `(H, W, 3)` array.
+  `(H, W, 3)` array that views `data` without a copy.
 
 ## Actions
 
@@ -770,6 +773,7 @@ argument struct; a `&Values` converts into `SendState`, `SendAction` and
 | `get_rpc_tool_schemas(prefix="")` | `get_rpc_tool_schemas(prefix)`, a `Vec<serde_json::Value>`. |
 | `add_view(name, rate, include, tick=...)` | `add_view(View { name, rate, include, tick })` |
 | `on_video_frame(name, cb)`, `cb(name, frame)` | `on_video_frame(name, cb)`, `cb(&frame)` |
+| `frame.data` | `frame.pixels.rgb()`, converted on first read and kept, or `frame.pixels.write_rgb(&mut buf)` into your own buffer |
 | `bool`, `int`, `float` values | `TypedValue`, in a `Values` map (an `IndexMap`, in schema order). `TypedValue::F64` goes into any numeric field, whole for an integer one. |
 | `RpcError` | `PortalError::Rpc(RpcError { code, message, data })` |
 | `record_to`, `get_rpc_tools`, the code environment | Python only |

@@ -33,6 +33,7 @@ from livekit.portal import (
     Role,
     RpcError,
     Source,
+    VideoFrameData,
     frame_bytes_to_numpy_rgb,
 )
 from livekit.portal import livekit_portal_ffi as ffi
@@ -142,12 +143,38 @@ def test_a_frame_is_handed_over_as_rgb_bytes():
     robot = Robot({**SCHEMA, "videos": [{"name": "cam", "codec": "vp8"}]})
     sent = []
     robot._inner = SimpleNamespace(
-        send_video_frame=lambda f: sent.append((f.video, f.rgb, f.width, f.height, f.timestamp_us))
+        send_video_frame=lambda f, rgb: sent.append((f.video, rgb, f.width, f.height, f.timestamp_us))
     )
     pixels = np.arange(2 * 4 * 3, dtype=np.uint8).reshape(2, 4, 3)
+    whole = bytearray(pixels.tobytes())
     robot.send_video_frame("cam", pixels, timestamp_us=5)
-    robot.send_video_frame("cam", bytearray(pixels.tobytes()), width=4, height=2)
-    assert sent == [("cam", pixels.tobytes(), 4, 2, 5), ("cam", pixels.tobytes(), 4, 2, None)]
+    robot.send_video_frame("cam", whole, width=4, height=2)
+    robot.send_video_frame("cam", np.frombuffer(whole, dtype=np.uint8).reshape(2, 4, 3))
+    robot.send_video_frame("cam", np.frombuffer(whole, dtype=np.uint8).reshape(2, 4, 3)[:, ::-1])
+    assert [s[1:] for s in sent] == [
+        (pixels.tobytes(), 4, 2, 5),
+        (whole, 4, 2, None),
+        (whole, 4, 2, None),
+        (pixels[:, ::-1].tobytes(), 4, 2, None),
+    ]
+    # Handed over in place: no copy of what Portal can read as it is.
+    assert sent[1][1] is whole and sent[2][1] is whole
+
+
+def test_a_received_frame_is_converted_once_when_its_data_is_first_read():
+    reads = []
+
+    def read_rgb(out: bytearray) -> None:
+        reads.append(len(out))
+        out[:] = bytes(range(len(out)))
+
+    handle = SimpleNamespace(
+        width=lambda: 2, height=lambda: 1, timestamp_us=lambda: 7, source=lambda: Source.LIVE, read_rgb=read_rgb
+    )
+    frame = VideoFrameData._wrap(handle)
+    assert (frame.width, frame.height, frame.timestamp_us, reads) == (2, 1, 7, [])
+    assert frame.data == bytearray(range(6)) and frame.data is frame.data
+    assert reads == [6]
 
 
 def test_frame_bytes_read_as_rows_of_rgb_pixels():

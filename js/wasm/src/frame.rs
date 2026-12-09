@@ -94,7 +94,7 @@ impl FramePayload for WebFrame {
                 let shape = VideoFrameData {
                     width: h.frame.width,
                     height: h.frame.height,
-                    data: Bytes::new(),
+                    pixels: Bytes::new().into(),
                     timestamp_us: h.frame.timestamp_us,
                     source: h.source,
                 };
@@ -126,7 +126,7 @@ mod tests {
         };
         assert_eq!((p.width, p.height, p.timestamp_us), (8, 6, 42));
         assert_eq!(p.source, Source::Omitted);
-        assert_eq!(p.data.len(), 8 * 6 * 3);
+        assert_eq!(p.pixels.rgb_len(), 8 * 6 * 3);
     }
 
     #[test]

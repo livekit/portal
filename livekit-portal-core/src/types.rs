@@ -15,8 +15,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use bytes::Bytes;
 use livekit_portal_wire::{DType, Field, Meta};
+
+use crate::pixels::Pixels;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Role {
@@ -160,12 +161,12 @@ pub struct Observation<F = VideoFrameData> {
     pub frames: HashMap<Arc<str>, F>,
 }
 
-/// `data` is packed RGB24 (`W*H*3` bytes).
+/// `pixels` read as packed RGB24 (`W*H*3` bytes). Cloning shares them.
 #[derive(Debug, Clone)]
 pub struct VideoFrameData {
     pub width: u32,
     pub height: u32,
-    pub data: Bytes,
+    pub pixels: Pixels,
     pub timestamp_us: u64,
     pub source: Source,
 }

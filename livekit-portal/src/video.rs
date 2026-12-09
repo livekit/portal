@@ -15,14 +15,14 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
 use futures_util::StreamExt;
 use livekit::options::{
     DegradationPreference, FrameMetadataFeatures, TrackPublishOptions, VideoCodec, VideoEncoding,
 };
 use livekit::prelude::*;
 use livekit::webrtc::prelude::{
-    I420Buffer, RtcVideoSource, VideoBuffer, VideoFrame, VideoResolution, VideoRotation,
+    BoxVideoBuffer, I420Buffer, RtcVideoSource, VideoBuffer, VideoFrame, VideoResolution,
+    VideoRotation,
 };
 use livekit::webrtc::video_frame::FrameMetadata;
 use livekit::webrtc::video_source::native::NativeVideoSource;
@@ -31,6 +31,7 @@ use tokio::sync::broadcast::{self, error::RecvError};
 
 use livekit_portal_core::error::{PortalError, PortalResult};
 use livekit_portal_core::metrics::TrackMetrics;
+use livekit_portal_core::pixels::{PixelSource, Pixels};
 use livekit_portal_core::types::{Source, VideoFrameData};
 use livekit_portal_core::{Codec, Input, Video};
 
@@ -232,7 +233,11 @@ impl Drain {
                 self.skip_untimed();
                 continue;
             };
-            let frame = convert_frame(&frame, timestamp_us);
+            let buffer = Decoded(frame.buffer);
+            let (width, height) = (buffer.0.width(), buffer.0.height());
+            let pixels = Pixels::decoded(buffer);
+            let frame =
+                VideoFrameData { width, height, pixels, timestamp_us, source: Source::Live };
             self.metrics.record_received(timestamp_us, anchored_now_us());
             // Ahead of the core, which may be behind on callbacks, so the same check
             // as the core's: a camera is the robot's track, not one named like it.
@@ -264,42 +269,44 @@ impl Drain {
     }
 }
 
-// To packed RGB24 (R,G,B byte order), what the publisher accepted on the
-// other end.
-fn convert_frame<T: AsRef<dyn VideoBuffer>>(
-    frame: &VideoFrame<T>,
-    timestamp_us: u64,
-) -> VideoFrameData {
-    let i420 = frame.buffer.as_ref().to_i420();
-    let (sy, su, sv) = i420.strides();
-    let (y, u, v) = i420.data();
-    let width = i420.width();
-    let height = i420.height();
-    let total = (width as usize) * (height as usize) * 3;
-    let dst_stride = (width as i32) * 3;
+/// A frame as libwebrtc decoded it, converted to packed RGB24 (R,G,B byte order), what the
+/// publisher accepted on the other end, by whoever reads it.
+struct Decoded(BoxVideoBuffer);
 
-    // No zero-init: zeroing a 1080p buffer would cost ~6 MB of writes per
-    // frame for nothing.
-    let mut buf: Vec<u8> = Vec::with_capacity(total);
-    // SAFETY: the source planes are sized by libwebrtc for `width` x `height`;
-    // libyuv writes exactly `total` bytes within `dst_stride` bounds, inside
-    // the capacity reserved above, so `set_len(total)` exposes initialized bytes.
-    unsafe {
-        yuv_sys::rs_I420ToRAW(
-            y.as_ptr(),
-            sy as i32,
-            u.as_ptr(),
-            su as i32,
-            v.as_ptr(),
-            sv as i32,
-            buf.as_mut_ptr(),
-            dst_stride,
-            width as i32,
-            height as i32,
-        );
-        buf.set_len(total);
+impl PixelSource for Decoded {
+    /// Decoders output 4:2:0, 1.5 bytes a pixel.
+    fn size_bytes(&self) -> usize {
+        self.0.width() as usize * self.0.height() as usize * 3 / 2
     }
-    VideoFrameData { width, height, data: Bytes::from(buf), timestamp_us, source: Source::Live }
+
+    fn rgb_len(&self) -> usize {
+        self.0.width() as usize * self.0.height() as usize * 3
+    }
+
+    fn write_rgb(&self, out: &mut [u8]) {
+        let i420 = self.0.to_i420();
+        let (sy, su, sv) = i420.strides();
+        let (y, u, v) = i420.data();
+        let (width, height) = (i420.width(), i420.height());
+        assert_eq!(out.len(), width as usize * height as usize * 3, "RGB buffer size");
+        // SAFETY: the source planes are sized by libwebrtc for `width` x `height`, and `out`
+        // holds exactly `width * height * 3` bytes (asserted above), so libyuv reads and writes
+        // only within bounds.
+        unsafe {
+            yuv_sys::rs_I420ToRAW(
+                y.as_ptr(),
+                sy as i32,
+                u.as_ptr(),
+                su as i32,
+                v.as_ptr(),
+                sv as i32,
+                out.as_mut_ptr(),
+                (width * 3) as i32,
+                width as i32,
+                height as i32,
+            );
+        }
+    }
 }
 
 // libyuv's `RAW` is R,G,B and its `RGB24` is B,G,R. Portal takes R,G,B.

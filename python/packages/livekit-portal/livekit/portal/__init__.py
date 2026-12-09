@@ -34,7 +34,7 @@ import numpy as np
 from . import livekit_portal_ffi as _ffi
 from . import _rpc
 from ._rpc import RpcInvocationData
-from ._frame import frame_bytes_to_numpy_rgb
+from ._frame import VideoFrameData, _array_bytes, frame_bytes_to_numpy_rgb
 from ._recording import (
     DEFAULT_MAX_QUEUED_FRAMES,
     DEFAULT_METRICS_INTERVAL_S,
@@ -60,7 +60,6 @@ Role = _ffi.Role
 Source = _ffi.Source
 ActionSubscription = _ffi.ActionSubscription
 TimeSyncSource = _ffi.TimeSyncSource
-VideoFrameData = _ffi.VideoFrame
 PortalMetrics = _ffi.PortalMetrics
 SyncMetrics = _ffi.SyncMetrics
 TransportMetrics = _ffi.TransportMetrics
@@ -186,7 +185,8 @@ def _wrap_keypoint(k: _ffi.Keypoint) -> Keypoint:
 
 def _wrap_observation(o: _ffi.Observation) -> Observation:
     groups = {name: GroupSample(_from_ffi(g.values), g.timestamp_us, g.source) for name, g in o.groups.items()}
-    return Observation(o.view, o.timestamp_us, groups, o.frames)
+    frames = {name: VideoFrameData._wrap(f) for name, f in o.frames.items()}
+    return Observation(o.view, o.timestamp_us, groups, frames)
 
 
 def _wrap_actions(raw: Dict[str, _ffi.Action]) -> Dict[str, Action]:
@@ -304,11 +304,14 @@ class _Dispatcher(_ffi.PortalCallbacks):
             if cb is not None:
                 self._schedule(cb, wrapped)
 
-    def on_video_frame(self, video: str, frame: VideoFrameData) -> None:
+    def on_video_frame(self, video: str, handle: _ffi.VideoFrame) -> None:
         tap = self.tap
+        cb = self.video_callbacks.get(video)
+        if tap is None and cb is None:
+            return
+        frame = VideoFrameData._wrap(handle)
         if tap is not None:
             tap("frame", (video, frame))
-        cb = self.video_callbacks.get(video)
         if cb is not None:
             self._schedule(cb, video, frame)
 
@@ -667,7 +670,9 @@ class Robot(_Peer):
     ) -> None:
         """Send one RGB frame of a camera: an `(H, W, 3)` uint8 array, or
         raw bytes with `width` and `height`. Frames beyond the camera's
-        declared rate are skipped."""
+        declared rate are skipped. `bytes`, `bytearray` and an array over a
+        whole one (`np.frombuffer`) are read in place; any other array is
+        copied once."""
         if isinstance(frame, np.ndarray):
             if frame.dtype != np.uint8 or frame.ndim != 3 or frame.shape[2] != 3:
                 raise ValueError(
@@ -676,17 +681,18 @@ class Robot(_Peer):
             h, w, _ = frame.shape
             if width not in (None, w) or height not in (None, h):
                 raise ValueError(f"{width}x{height} does not match the array's {w}x{h}")
-            rgb = frame.tobytes()
+            rgb = _array_bytes(frame)
         elif isinstance(frame, (bytes, bytearray, memoryview)):
             if width is None or height is None:
                 raise ValueError("width and height are required when frame is raw bytes")
-            w, h, rgb = width, height, bytes(frame)
+            w, h = width, height
+            rgb = frame if isinstance(frame, (bytes, bytearray)) else bytes(frame)
             if len(rgb) != w * h * 3:
                 raise ValueError(f"raw RGB frame size mismatch: {w}x{h} needs {w * h * 3} bytes, got {len(rgb)}")
         else:
             raise TypeError(f"a frame is bytes or an (H, W, 3) uint8 np.ndarray, not {type(frame).__name__}")
-        frame = _ffi.SendVideoFrame(video=video, rgb=rgb, width=w, height=h, timestamp_us=timestamp_us)
-        self._inner.send_video_frame(frame)
+        info = _ffi.SendVideoFrame(video=video, width=w, height=h, timestamp_us=timestamp_us)
+        self._inner.send_video_frame(info, rgb)
 
     def get_action(self, group: str) -> Optional[Action]:
         """The newest action of `group` from the active operator. `None`
@@ -922,7 +928,8 @@ class _Remote(_Peer):
         return _wrap_actions(self._inner.get_actions())
 
     def get_video_frame(self, video: str) -> Optional[VideoFrameData]:
-        return self._inner.get_video_frame(video)
+        raw = self._inner.get_video_frame(video)
+        return None if raw is None else VideoFrameData._wrap(raw)
 
     def on_video_frame(self, video: str, callback: Callable[[str, VideoFrameData], Any]) -> None:
         self._dispatcher.video_callbacks[video] = callback

@@ -82,7 +82,7 @@ interface PeerInfo<S> {
 type JsParticipant = PeerInfo<ParticipantSchemaJson> & { role: 'operator' | 'observer' };
 interface RpcResult {
   ok: string | null;
-  error: { code: number; message: string; data: string | null } | null;
+  error: { code: number; message: string; data: string | null; kind?: string } | null;
 }
 type CoreEvent =
   | { kind: 'action'; data: Action }
@@ -130,7 +130,6 @@ interface Call {
 }
 interface WireNames {
   setActiveOperatorRpc: string;
-  rpcNoRobot: number;
   rpcNotConnected: number;
 }
 
@@ -497,7 +496,7 @@ export class Portal {
     const result = new Promise<RpcResult>((resolve) => this.opWaiters.set(id, resolve));
     this.execute(outputs);
     const r = await result;
-    if (r.error?.code === wire.rpcNoRobot) throw new Error('no robot in the room yet, or its schema has not arrived');
+    if (r.error?.kind === 'NoRobot') throw new Error('no robot in the room yet, or its schema has not arrived');
     return unwrap(r);
   }
 
@@ -863,7 +862,7 @@ export class Robot extends Portal {
 
   /** The newest action of each group from the active operator. A group older than its `max_age` is left out: stop. */
   getAction(): Record<string, Action> {
-    return (this.core?.getAction(this.rawNowUs()) as Record<string, Action> | undefined) ?? {};
+    return (this.core?.getActions(this.rawNowUs()) as Record<string, Action> | undefined) ?? {};
   }
 
   /** Fires only for the active operator's actions. */

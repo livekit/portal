@@ -16,13 +16,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use livekit_portal_core::io::{RPC_NO_ROBOT, RPC_NOT_CONNECTED};
+use livekit_portal_core::io::RPC_NOT_CONNECTED;
 use livekit_portal_core::session::parse_role;
 use livekit_portal_core::wire::Meta;
 use livekit_portal_core::{
     ActionSubscription, Connect, DEFAULT_RPC_TIMEOUT, Input, OpId, Options, Packet, PerformRpc,
-    PortalCore, Presence, RemoteCore, RemoteInit, RobotCore, RobotInit, Role, Rpc, RpcId,
-    RpcRequest, SET_ACTIVE_OPERATOR_RPC, SendAction, SendKeypoint, SendState, SendTelemetry,
+    PortalCore, PortalError, Presence, RemoteCore, RemoteInit, RobotCore, RobotInit, Role, Rpc,
+    RpcId, RpcRequest, SET_ACTIVE_OPERATOR_RPC, SendAction, SendKeypoint, SendState, SendTelemetry,
     SetActiveOperator, Source, Step, TimeSyncSource, View,
 };
 use serde::{Deserialize, Serialize};
@@ -244,7 +244,7 @@ fn err(e: impl std::fmt::Display) -> JsError {
 #[wasm_bindgen]
 impl Core {
     #[wasm_bindgen(constructor)]
-    pub fn new(init: JsValue) -> Result<Core, JsError> {
+    pub fn new(init: JsValue) -> Result<Core, JsValue> {
         let Init { role: name, schema, options } = js::from_value(init)?;
         let role = parse_role(&name).ok_or_else(|| {
             err(format!("unknown role '{name}' (expected robot, operator or observer)"))
@@ -253,14 +253,18 @@ impl Core {
         let inner = match role {
             Role::Robot => {
                 let yaml = schema.ok_or_else(|| err("a robot needs its schema"))?;
-                PortalCore::Robot(RobotCore::new(RobotInit { yaml, options }).map_err(err)?)
+                PortalCore::Robot(
+                    RobotCore::new(RobotInit { yaml, options }).map_err(js::portal_error)?,
+                )
             }
-            role => PortalCore::Remote(RemoteCore::new(RemoteInit { role, options }).map_err(err)?),
+            role => PortalCore::Remote(
+                RemoteCore::new(RemoteInit { role, options }).map_err(js::portal_error)?,
+            ),
         };
         Ok(Core { inner })
     }
 
-    pub fn connect(&mut self, input: JsValue) -> Result<JsValue, JsError> {
+    pub fn connect(&mut self, input: JsValue) -> Result<JsValue, JsValue> {
         let ConnectInput { local_identity, local_attributes, peers, now_us } =
             js::from_value(input)?;
         let peers =
@@ -273,20 +277,20 @@ impl Core {
                 peers: peers.collect(),
                 now_us: us(now_us),
             })
-            .map_err(err)?;
+            .map_err(js::portal_error)?;
         outputs(out)
     }
 
-    pub fn disconnect(&mut self) -> Result<JsValue, JsError> {
+    pub fn disconnect(&mut self) -> Result<JsValue, JsValue> {
         outputs(self.inner.disconnect())
     }
 
     #[wasm_bindgen(js_name = connectAttributes)]
-    pub fn connect_attributes(&self) -> Result<JsValue, JsError> {
+    pub fn connect_attributes(&self) -> Result<JsValue, JsValue> {
         js::to_value(&self.inner.local_presence().connect_attributes())
     }
 
-    pub fn step(&mut self, input: JsValue, now_us: f64) -> Result<JsValue, JsError> {
+    pub fn step(&mut self, input: JsValue, now_us: f64) -> Result<JsValue, JsValue> {
         let input: JsInput = js::from_value(input)?;
         let now_us = us(now_us);
         let step = |input| Step { input, now_us };
@@ -366,7 +370,7 @@ impl Core {
     }
 
     #[wasm_bindgen(js_name = sendState)]
-    pub fn send_state(&mut self, input: JsValue) -> Result<JsValue, JsError> {
+    pub fn send_state(&mut self, input: JsValue) -> Result<JsValue, JsValue> {
         let SendValuesInput { values, group, timestamp_us, now_us, .. } = js::from_value(input)?;
         let values = js::typed(values);
         let out = self
@@ -380,12 +384,12 @@ impl Core {
                     now_us: us(now_us),
                 })
             })
-            .map_err(err)?;
+            .map_err(js::portal_error)?;
         outputs(out)
     }
 
     #[wasm_bindgen(js_name = sendAction)]
-    pub fn send_action(&mut self, input: JsValue) -> Result<JsValue, JsError> {
+    pub fn send_action(&mut self, input: JsValue) -> Result<JsValue, JsValue> {
         let SendValuesInput { values, group, timestamp_us, in_reply_to_ts_us, now_us } =
             js::from_value(input)?;
         let values = js::typed(values);
@@ -401,12 +405,12 @@ impl Core {
                     now_us: us(now_us),
                 })
             })
-            .map_err(err)?;
+            .map_err(js::portal_error)?;
         outputs(out)
     }
 
     #[wasm_bindgen(js_name = sendTelemetry)]
-    pub fn send_telemetry(&mut self, input: JsValue) -> Result<JsValue, JsError> {
+    pub fn send_telemetry(&mut self, input: JsValue) -> Result<JsValue, JsValue> {
         let SendValuesInput { values, timestamp_us, now_us, .. } = js::from_value(input)?;
         let values = js::typed(values);
         let out = self
@@ -416,12 +420,12 @@ impl Core {
                 timestamp_us: timestamp_us.map(us),
                 now_us: us(now_us),
             })
-            .map_err(err)?;
+            .map_err(js::portal_error)?;
         outputs(out)
     }
 
     #[wasm_bindgen(js_name = sendKeypoint)]
-    pub fn send_keypoint(&mut self, input: JsValue) -> Result<JsValue, JsError> {
+    pub fn send_keypoint(&mut self, input: JsValue) -> Result<JsValue, JsValue> {
         let SendKeypointInput { kind, payload, timestamp_us, now_us } = js::from_value(input)?;
         let out = self
             .inner
@@ -431,65 +435,83 @@ impl Core {
                 timestamp_us: timestamp_us.map(us),
                 now_us: us(now_us),
             })
-            .map_err(err)?;
+            .map_err(js::portal_error)?;
         outputs(out)
     }
 
     /// Returns `{ id, outputs }`; the outcome is the `rpcResult` event with that id.
     #[wasm_bindgen(js_name = setActiveOperator)]
-    pub fn set_active_operator(&mut self, input: JsValue) -> Result<JsValue, JsError> {
+    pub fn set_active_operator(&mut self, input: JsValue) -> Result<JsValue, JsValue> {
         let SetActiveOperatorInput { identity, now_us } = js::from_value(input)?;
         let input = SetActiveOperator { identity, now_us: us(now_us) };
         let (id, out) = match &mut self.inner {
             PortalCore::Robot(robot) => robot.set_active_operator(input),
             PortalCore::Remote(remote) => remote.set_active_operator(input),
         }
-        .map_err(err)?;
+        .map_err(js::portal_error)?;
         js::call(id, out)
     }
 
     /// Returns `{ id, outputs }`; the outcome is the `rpcResult` event with that id.
     #[wasm_bindgen(js_name = performRpc)]
-    pub fn perform_rpc(&mut self, input: JsValue) -> Result<JsValue, JsError> {
+    pub fn perform_rpc(&mut self, input: JsValue) -> Result<JsValue, JsValue> {
         let PerformRpcInput { to, method, payload, timeout_ms, now_us } = js::from_value(input)?;
         let timeout = timeout_ms.map(|ms| Duration::from_millis(ms.into()));
         let input = PerformRpc { to, method, payload, timeout, now_us: us(now_us) };
-        let (id, out) = self.inner.perform_rpc(input).map_err(err)?;
+        let (id, out) = self.inner.perform_rpc(input).map_err(js::portal_error)?;
         js::call(id, out)
     }
 
     #[wasm_bindgen(js_name = addView)]
-    pub fn add_view(&mut self, view: JsValue) -> Result<JsValue, JsError> {
+    pub fn add_view(&mut self, view: JsValue) -> Result<JsValue, JsValue> {
         let view: View = js::from_value(view)?;
-        outputs(self.inner.remote().and_then(|remote| remote.add_view(view)).map_err(err)?)
+        outputs(
+            self.inner
+                .remote()
+                .and_then(|remote| remote.add_view(view))
+                .map_err(js::portal_error)?,
+        )
     }
 
     #[wasm_bindgen(js_name = removeView)]
-    pub fn remove_view(&mut self, name: &str) -> Result<JsValue, JsError> {
-        outputs(self.inner.remote().and_then(|remote| remote.remove_view(name)).map_err(err)?)
+    pub fn remove_view(&mut self, name: &str) -> Result<JsValue, JsValue> {
+        outputs(
+            self.inner
+                .remote()
+                .and_then(|remote| remote.remove_view(name))
+                .map_err(js::portal_error)?,
+        )
     }
 
     #[wasm_bindgen(js_name = setRawState)]
-    pub fn set_raw_state(&mut self, raw_state: bool) -> Result<JsValue, JsError> {
-        outputs(self.inner.remote().map_err(err)?.set_raw_state(raw_state))
+    pub fn set_raw_state(&mut self, raw_state: bool) -> Result<JsValue, JsValue> {
+        outputs(self.inner.remote().map_err(js::portal_error)?.set_raw_state(raw_state))
     }
 
+    /// The robot's newest action of `group`, `null` once it is older than the group's `max_age`.
     #[wasm_bindgen(js_name = getAction)]
-    pub fn get_action(&mut self, now_us: f64) -> Result<JsValue, JsError> {
-        let actions = self.inner.robot().map_err(err)?.actions(us(now_us));
-        let actions: HashMap<String, JsAction> =
-            actions.into_iter().map(|(group, a)| (group, Arc::unwrap_or_clone(a).into())).collect();
+    pub fn get_action(&mut self, group: &str, now_us: f64) -> Result<JsValue, JsValue> {
+        let action = self.inner.robot().map_err(js::portal_error)?.action(group, us(now_us));
+        js::to_value(&action.as_deref().map(JsAction::from))
+    }
+
+    /// The robot's newest action of each group; a group older than its `max_age` is left out.
+    #[wasm_bindgen(js_name = getActions)]
+    pub fn get_actions(&mut self, now_us: f64) -> Result<JsValue, JsValue> {
+        let actions = self.inner.robot().map_err(js::portal_error)?.actions(us(now_us));
+        let actions: HashMap<&str, JsAction> =
+            actions.iter().map(|(group, a)| (group.as_str(), JsAction::from(&**a))).collect();
         js::to_value(&actions)
     }
 
     #[wasm_bindgen(js_name = getViews)]
-    pub fn get_views(&mut self) -> Result<JsValue, JsError> {
-        let views = self.inner.remote().map_err(err)?.views();
+    pub fn get_views(&mut self) -> Result<JsValue, JsValue> {
+        let views = self.inner.remote().map_err(js::portal_error)?.views();
         js::to_value(&views.iter().map(js::view).collect::<Vec<_>>())
     }
 
     #[wasm_bindgen(js_name = ownSchema)]
-    pub fn own_schema(&self) -> Result<JsValue, JsError> {
+    pub fn own_schema(&self) -> Result<JsValue, JsValue> {
         let (yaml, schema) = match &self.inner {
             PortalCore::Robot(robot) => (robot.yaml().clone(), robot.schema().to_json()),
             PortalCore::Remote(remote) => {
@@ -502,23 +524,27 @@ impl Core {
 
     /// Before the first `connect`: unless hidden, the RPC is added to the schema this peer stores.
     #[wasm_bindgen(js_name = declareRpc)]
-    pub fn declare_rpc(&mut self, rpc: JsValue) -> Result<(), JsError> {
+    pub fn declare_rpc(&mut self, rpc: JsValue) -> Result<(), JsValue> {
         let RpcInput { name, description, params, timeout_ms, hidden } = js::from_value(rpc)?;
         let timeout = match timeout_ms {
-            Some(ms) => Duration::try_from_secs_f64(ms / 1000.0)
-                .map_err(|_| err(format!("RPC `{name}`: `timeoutMs` must be above 0")))?,
+            Some(ms) => Duration::try_from_secs_f64(ms / 1000.0).map_err(|_| {
+                let message = format!("RPC `{name}`: `timeoutMs` must be above 0");
+                js::portal_error(PortalError::InvalidRpc(message))
+            })?,
             None => DEFAULT_RPC_TIMEOUT,
         };
-        self.inner.declare_rpc(Rpc { name, description, params, timeout, hidden }).map_err(err)
+        self.inner
+            .declare_rpc(Rpc { name, description, params, timeout, hidden })
+            .map_err(js::portal_error)
     }
 
     /// The RPCs this peer declared, hidden ones included.
     #[wasm_bindgen(js_name = declaredRpcs)]
-    pub fn declared_rpcs(&self) -> Result<JsValue, JsError> {
+    pub fn declared_rpcs(&self) -> Result<JsValue, JsValue> {
         js::to_value(&self.inner.declared_rpcs().iter().map(Rpc::to_json).collect::<Vec<_>>())
     }
 
-    pub fn participants(&self) -> Result<JsValue, JsError> {
+    pub fn participants(&self) -> Result<JsValue, JsValue> {
         js::to_value(&js::participants(&self.inner.participants()))
     }
 
@@ -545,7 +571,7 @@ impl Core {
         self.inner.is_time_synced()
     }
 
-    pub fn metrics(&self) -> Result<JsValue, JsError> {
+    pub fn metrics(&self) -> Result<JsValue, JsValue> {
         js::to_value(&js::metrics(self.inner.metrics()))
     }
 }
@@ -554,15 +580,13 @@ impl Core {
 #[serde(rename_all = "camelCase")]
 struct WireNames {
     set_active_operator_rpc: &'static str,
-    rpc_no_robot: u32,
     rpc_not_connected: u32,
 }
 
 #[wasm_bindgen(js_name = wireNames)]
-pub fn wire_names() -> Result<JsValue, JsError> {
+pub fn wire_names() -> Result<JsValue, JsValue> {
     js::to_value(&WireNames {
         set_active_operator_rpc: SET_ACTIVE_OPERATOR_RPC,
-        rpc_no_robot: RPC_NO_ROBOT,
         rpc_not_connected: RPC_NOT_CONNECTED,
     })
 }

@@ -18,6 +18,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use livekit_portal_core::error::PortalError;
 use livekit_portal_core::metrics::PortalMetrics;
 use livekit_portal_core::rpc::RpcError;
 use livekit_portal_core::types::{GroupSample, Source, TimeSyncSource, TypedValue};
@@ -31,17 +32,17 @@ use wasm_bindgen::prelude::*;
 
 use crate::frame::WebFrame;
 
-pub fn to_value<T: Serialize + ?Sized>(value: &T) -> Result<JsValue, JsError> {
+pub fn to_value<T: Serialize + ?Sized>(value: &T) -> Result<JsValue, JsValue> {
     // Maps become objects and `None` becomes `null`. Not `json_compatible()`,
     // which would turn byte buffers into number arrays instead of `Uint8Array`.
     let serializer = serde_wasm_bindgen::Serializer::new()
         .serialize_maps_as_objects(true)
         .serialize_missing_as_null(true);
-    value.serialize(&serializer).map_err(|e| JsError::new(&e.to_string()))
+    value.serialize(&serializer).map_err(|e| JsError::new(&e.to_string()).into())
 }
 
-pub fn from_value<T: for<'de> Deserialize<'de>>(value: JsValue) -> Result<T, JsError> {
-    serde_wasm_bindgen::from_value(value).map_err(|e| JsError::new(&e.to_string()))
+pub fn from_value<T: for<'de> Deserialize<'de>>(value: JsValue) -> Result<T, JsValue> {
+    serde_wasm_bindgen::from_value(value).map_err(|e| JsError::new(&e.to_string()).into())
 }
 
 /// `boolean` for `bool` fields, `number` otherwise.
@@ -88,29 +89,81 @@ pub struct RpcResult {
     pub error: Option<JsRpcError>,
 }
 
+/// `kind` is the `PortalError` a failed call is: `NoRobot` for a `set_active_operator` that
+/// found no robot to ask, `Rpc` otherwise. The driver leaves it out of what it hands in.
 #[derive(Serialize, Deserialize)]
 pub struct JsRpcError {
     pub code: u32,
     pub message: String,
     pub data: Option<String>,
+    #[serde(default, skip_deserializing)]
+    pub kind: &'static str,
 }
 
 impl From<Result<String, RpcError>> for RpcResult {
     fn from(result: Result<String, RpcError>) -> Self {
-        match result {
-            Ok(ok) => Self { ok: Some(ok), error: None },
-            Err(e) => Self {
-                ok: None,
-                error: Some(JsRpcError { code: e.code, message: e.message, data: e.data }),
-            },
-        }
+        let e = match result {
+            Ok(ok) => return Self { ok: Some(ok), error: None },
+            Err(e) => e,
+        };
+        let kind = kind(&PortalError::from(e.clone()));
+        let RpcError { code, message, data } = e;
+        Self { ok: None, error: Some(JsRpcError { code, message, data, kind }) }
+    }
+}
+
+/// A JS `Error` named `PortalError`, with `kind` the name of the core's variant; an `Rpc` one
+/// also has the `code` and `data` the call was answered with.
+pub fn portal_error(e: PortalError) -> JsValue {
+    let error = js_sys::Error::new(&e.to_string());
+    error.set_name("PortalError");
+    let set = |key: &str, value: JsValue| {
+        // Never fails: `error` is a plain object.
+        let _ = js_sys::Reflect::set(&error, &key.into(), &value);
+    };
+    set("kind", kind(&e).into());
+    if let PortalError::Rpc(rpc) = &e {
+        set("code", rpc.code.into());
+        set("data", rpc.data.clone().into());
+    }
+    error.into()
+}
+
+fn kind(e: &PortalError) -> &'static str {
+    use PortalError as E;
+    match e {
+        E::Room(_) => "Room",
+        E::AlreadyConnected => "AlreadyConnected",
+        E::NotConnected => "NotConnected",
+        E::NoRobot => "NoRobot",
+        E::NoPeer => "NoPeer",
+        E::NoParticipant(_) => "NoParticipant",
+        E::AmbiguousPeer => "AmbiguousPeer",
+        E::Schema(_) => "Schema",
+        E::SchemaFile { .. } => "SchemaFile",
+        E::NoTelemetrySchema => "NoTelemetrySchema",
+        E::UnknownGroup { .. } => "UnknownGroup",
+        E::UnknownField { .. } => "UnknownField",
+        E::MissingFields { .. } => "MissingFields",
+        E::UnknownView { .. } => "UnknownView",
+        E::InvalidView(_) => "InvalidView",
+        E::UnknownVideo { .. } => "UnknownVideo",
+        E::WrongFrameSize { .. } => "WrongFrameSize",
+        E::InvalidFrameDimensions { .. } => "InvalidFrameDimensions",
+        E::WrongRole(_) => "WrongRole",
+        E::DtypeMismatch { .. } => "DtypeMismatch",
+        E::InvalidKeypoint(_) => "InvalidKeypoint",
+        E::RpcAfterConnect => "RpcAfterConnect",
+        E::InvalidRpc(_) => "InvalidRpc",
+        E::Rpc(_) => "Rpc",
+        E::TimeSyncTimeout(_) => "TimeSyncTimeout",
     }
 }
 
 impl From<RpcResult> for Result<String, RpcError> {
     fn from(result: RpcResult) -> Self {
         match result.error {
-            Some(e) => Err(RpcError { code: e.code, message: e.message, data: e.data }),
+            Some(JsRpcError { code, message, data, .. }) => Err(RpcError { code, message, data }),
             None => Ok(result.ok.unwrap_or_default()),
         }
     }
@@ -171,7 +224,7 @@ impl From<Output<WebFrame>> for JsOutput {
     }
 }
 
-pub fn outputs(out: Vec<Output<WebFrame>>) -> Result<JsValue, JsError> {
+pub fn outputs(out: Vec<Output<WebFrame>>) -> Result<JsValue, JsValue> {
     let out: Vec<JsOutput> = out.into_iter().map(JsOutput::from).collect();
     to_value(&out)
 }
@@ -182,7 +235,7 @@ struct Call {
     outputs: Vec<JsOutput>,
 }
 
-pub fn call(id: OpId, out: Vec<Output<WebFrame>>) -> Result<JsValue, JsError> {
+pub fn call(id: OpId, out: Vec<Output<WebFrame>>) -> Result<JsValue, JsValue> {
     to_value(&Call { id: id.0, outputs: out.into_iter().map(JsOutput::from).collect() })
 }
 
@@ -190,7 +243,7 @@ pub fn call(id: OpId, out: Vec<Output<WebFrame>>) -> Result<JsValue, JsError> {
 #[derive(Serialize)]
 #[serde(tag = "kind", content = "data", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum JsEvent {
-    Action(JsAction),
+    Action(#[serde(serialize_with = "ser_action")] Arc<Action>),
     State {
         group: String,
         #[serde(serialize_with = "ser_values")]
@@ -235,21 +288,27 @@ pub enum JsEvent {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct JsAction {
-    group: String,
+pub struct JsAction<'a> {
+    group: &'a str,
     #[serde(serialize_with = "ser_values")]
-    values: Values,
+    values: &'a Values,
     timestamp_us: u64,
     in_reply_to_ts_us: Option<u64>,
-    sender: String,
+    sender: &'a str,
     active: bool,
 }
 
-impl From<Action> for JsAction {
-    fn from(a: Action) -> Self {
+impl<'a> From<&'a Action> for JsAction<'a> {
+    fn from(a: &'a Action) -> Self {
         let Action { group, values, timestamp_us, in_reply_to_ts_us, sender, active } = a;
+        let (timestamp_us, in_reply_to_ts_us, active) =
+            (*timestamp_us, *in_reply_to_ts_us, *active);
         Self { group, values, timestamp_us, in_reply_to_ts_us, sender, active }
     }
+}
+
+fn ser_action<S: Serializer>(action: &Arc<Action>, s: S) -> Result<S::Ok, S::Error> {
+    JsAction::from(&**action).serialize(s)
 }
 
 #[derive(Serialize)]
@@ -379,7 +438,7 @@ pub fn view(v: &View) -> serde_json::Value {
 impl From<Event<WebFrame>> for JsEvent {
     fn from(event: Event<WebFrame>) -> Self {
         match event {
-            Event::Action(a) => JsEvent::Action(Arc::unwrap_or_clone(a).into()),
+            Event::Action(a) => JsEvent::Action(a),
             Event::State(s) => {
                 JsEvent::State { group: s.group, values: s.values, timestamp_us: s.timestamp_us }
             }
@@ -421,6 +480,8 @@ pub fn metrics(m: PortalMetrics) -> serde_json::Value {
             "heldObservationsEmitted": sync.held_observations_emitted,
             "observationsDropped": sync.observations_dropped,
             "framesOmitted": sync.frames_omitted,
+            "framesEvicted": sync.frames_evicted,
+            "streamsRestarted": sync.streams_restarted,
             "sampleAgeUsP50": sync.sample_age_us_p50,
             "sampleAgeUsP95": sync.sample_age_us_p95,
         },

@@ -73,7 +73,8 @@ _CONSTANTS = _ffi.constants()
 
 
 class RpcError(_ffi.RpcError):
-    """Raise it in an RPC to answer the caller with `code` and `message`."""
+    """Raise it in an RPC to answer the caller with `code` and `message`.
+    A call answered with an error raises it too."""
 
     NOT_AUTHORIZED = _CONSTANTS.rpc_not_authorized
     """For a caller that may not call, such as one that is not the active
@@ -84,6 +85,9 @@ class RpcError(_ffi.RpcError):
         self.code = code
         self.message = message
         self.data = data
+
+    def __str__(self) -> str:
+        return f"rpc error {self.code}: {self.message}"
 
 PROTOCOL_VERSION = _CONSTANTS.protocol_version
 
@@ -532,8 +536,12 @@ class _Peer:
         """Call `method` on a peer. Without `destination` the call goes to
         the robot (from an operator or observer) or the active operator
         (from the robot). Without `response_timeout_ms` it waits the
-        timeout the peer declared for `method`."""
-        return await self._inner.perform_rpc(destination, method, payload, response_timeout_ms)
+        timeout the peer declared for `method`. An error the RPC answers
+        with raises `RpcError`."""
+        reply = await self._inner.perform_rpc(destination, method, payload, response_timeout_ms)
+        if reply.is_error():
+            raise RpcError(reply.code, reply.message, reply.data)
+        return reply.payload
 
     def get_raw_schema(self) -> str:
         """This peer's own schema as Portal stores it: as written, comments
@@ -647,7 +655,7 @@ class _Callee:
     async def call(self, method: str, /, **arguments: Any) -> Any:
         """Call one of its RPCs with keyword arguments; returns the reply
         parsed from JSON. An error the RPC answers with raises
-        `PortalError.Rpc`."""
+        `RpcError`."""
         reply = await self._perform(method, arguments)
         return json.loads(reply) if reply else None
 

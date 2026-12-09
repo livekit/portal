@@ -570,6 +570,14 @@ impl From<RpcError> for core::RpcError {
     }
 }
 
+/// What `perform_rpc` got: the reply, or the error the call was answered with,
+/// with its fields, which a flat `PortalError` would lose.
+#[derive(Debug, uniffi::Enum)]
+pub enum RpcReply {
+    Payload { payload: String },
+    Error { code: u32, message: String, data: Option<String> },
+}
+
 /// An RPC this peer declares, as listed in the schema it stores unless hidden.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct RpcMethod {
@@ -969,10 +977,16 @@ impl Portal {
         method: String,
         payload: String,
         response_timeout_ms: Option<u64>,
-    ) -> PortalResult<String> {
+    ) -> PortalResult<RpcReply> {
         let timeout = response_timeout_ms.map(Duration::from_millis);
         let peer = self.inner.peer();
-        Ok(peer.perform_rpc(destination.as_deref(), &method, payload, timeout).await?)
+        match peer.perform_rpc(destination.as_deref(), &method, payload, timeout).await {
+            Ok(payload) => Ok(RpcReply::Payload { payload }),
+            Err(core::PortalError::Rpc(core::RpcError { code, message, data })) => {
+                Ok(RpcReply::Error { code, message, data })
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 }
 

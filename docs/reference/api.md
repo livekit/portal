@@ -441,8 +441,8 @@ await robot.connect(url, token)
 found = await op.find_robot_participant()
 try:
     reply = await found.call("move_to", x=0.2, y=0.1)          # "done"
-except PortalError.Rpc as e:
-    print(f"robot refused: {e}")
+except RpcError as e:
+    print(f"robot refused: {e.code} {e.message}")
 ```
 
 **Declaring.** `@peer.rpc` works on `Robot`, `Operator` and `Observer`, on a
@@ -484,8 +484,8 @@ hold is answered with code `1500`.
 
 **Errors.** `raise RpcError(code, message, data=None)` answers with that code.
 Any other exception answers with code `1500` and the message
-`handler raised <type>: <text>`. The caller gets `PortalError.Rpc`, with the
-code and message in `str(e)`. Codes 1001 to 1999 belong to the LiveKit SDK.
+`handler raised <type>: <text>`. The caller gets the same `RpcError`, with
+`code`, `message` and `data`. Codes 1001 to 1999 belong to the LiveKit SDK.
 
 **Raw calls.** `perform_rpc` sends a string and returns the reply text as
 sent. An operator or observer calls the robot by default, the robot the active

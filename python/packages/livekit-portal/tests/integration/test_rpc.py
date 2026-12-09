@@ -20,7 +20,7 @@ from typing import List
 
 import pytest
 
-from livekit.portal import Operator, PortalError, Robot, RpcError, RpcInvocationData
+from livekit.portal import Operator, Robot, RpcError, RpcInvocationData
 
 
 @dataclass
@@ -68,8 +68,9 @@ async def test_rpcs_declared_in_python_are_called_across_the_room(pair):
     assert await pair.operator.perform_rpc("follow", '{"path": [{"x": 0, "y": 0}]}') == (
         '{"reached": 1, "by": "operator", "last": {"x": 0.0, "y": 0.0}}'
     )
-    with pytest.raises(PortalError.Rpc, match="rpc error 4001: arm is not homed"):
+    with pytest.raises(RpcError, match="rpc error 4001: arm is not homed") as refused:
         await robot.call("refuse")
+    assert (refused.value.code, refused.value.data) == (4001, "retry")
     assert await asyncio.gather(robot.call("meet", n=1), robot.call("meet", n=2)) == [1, 2]
 
     found = await pair.robot.find_participant("policy")

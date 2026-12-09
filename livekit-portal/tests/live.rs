@@ -371,8 +371,12 @@ async fn control_survives_a_reconnect(full: bool) {
     let robot = robot();
     let (report, mut latest) = watched(0);
     robot.on_action(move |action| report(action.timestamp_us));
+    let (report, mut listed) = watched(0);
+    robot.on_participants_changed(move |list| report(list.len()));
     robot.connect(&url, &token(&room, "robot")).await.unwrap();
     let op = Operator::new(Options::default()).unwrap();
+    let (report, mut robot_seen) = watched(false);
+    op.on_robot_changed(move |robot| report(robot.is_some()));
     op.connect(&url, &token(&room, "op")).await.unwrap();
     op.find_robot_participant(WAIT).await.unwrap();
     op.set_active_operator(Some("op".into())).await.unwrap();
@@ -387,8 +391,14 @@ async fn control_survives_a_reconnect(full: bool) {
         let what = format!("actions after the {who} reconnected");
         repeat_until(&what, &mut latest, |ts| *ts > since, drive).await;
         assert!(robot.get_action("arm").is_some_and(|a| a.timestamp_us > since));
-        assert_eq!(robot.get_participants().len(), 1, "after the {who} reconnected");
-        assert!(op.get_robot_participant().is_some(), "after the {who} reconnected");
+        until(&format!("the operator listed after the {who} reconnected"), &mut listed, |n| {
+            *n == 1
+        })
+        .await;
+        until(&format!("the robot seen after the {who} reconnected"), &mut robot_seen, |seen| {
+            *seen
+        })
+        .await;
     }
 
     op.disconnect().await.unwrap();

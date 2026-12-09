@@ -207,19 +207,24 @@ impl Rpc {
         Ok(())
     }
 
-    /// Its entry under `rpcs`, every key written.
+    /// Its entry under `rpcs`, every key written; `hidden` only when set, as a peer reads back
+    /// its own, since none stored is.
     pub fn to_json(&self) -> serde_json::Value {
         // Whole seconds are written as an integer, as a person would.
         let timeout = match self.timeout.subsec_nanos() {
             0 => serde_json::json!(self.timeout.as_secs()),
             _ => serde_json::json!(self.timeout.as_secs_f64()),
         };
-        serde_json::json!({
+        let mut json = serde_json::json!({
             "name": self.name,
             "description": self.description,
             "params": self.params,
             "timeout": timeout,
-        })
+        });
+        if self.hidden {
+            json["hidden"] = true.into();
+        }
+        json
     }
 }
 
@@ -1161,5 +1166,8 @@ rpcs:
 
         assert_eq!(rpcs[1].to_json()["timeout"], 10);
         assert_eq!(rpcs[0].to_json()["timeout"], 1.5);
+        assert!(rpcs[0].to_json().get("hidden").is_none());
+        let hidden = Rpc { hidden: true, ..rpcs[0].clone() };
+        assert_eq!(hidden.to_json()["hidden"], true);
     }
 }

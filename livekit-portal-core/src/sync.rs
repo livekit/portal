@@ -20,7 +20,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use livekit_portal_wire::StallBehavior;
+use livekit_portal_wire::{self as wire, RobotSchema, StallBehavior};
 
 use crate::frame::FramePayload;
 use crate::types::Source;
@@ -529,6 +529,34 @@ impl<F: FramePayload> Sync<F> {
                 stream.pop_front();
             }
         }
+    }
+}
+
+/// Every state group and video of `schema`, as streams.
+pub(crate) fn schema_streams(schema: &RobotSchema) -> Vec<StreamSpec> {
+    let groups = schema.state.iter().map(|g| StreamSpec {
+        name: g.name.as_str().into(),
+        kind: StreamKind::Group { fields: g.fields.len() },
+        period_us: g.period_us(),
+        max_age_us: g.max_age_us(),
+        stall_behavior: g.stall_behavior,
+    });
+    let videos = schema.videos.iter().map(|v| StreamSpec {
+        name: v.name.as_str().into(),
+        kind: StreamKind::Video { size: v.resolution },
+        period_us: v.period_us(),
+        max_age_us: v.max_age_us(),
+        stall_behavior: v.stall_behavior,
+    });
+    groups.chain(videos).collect()
+}
+
+pub(crate) fn view_spec(view: &wire::View) -> ViewSpec {
+    ViewSpec {
+        name: view.name.as_str().into(),
+        period_us: view.period_us(),
+        include: view.include.clone(),
+        tick: view.tick.clone(),
     }
 }
 

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod as_of;
 mod base;
 mod clock;
 pub mod error;
@@ -37,6 +38,7 @@ pub use livekit_portal_wire::{
     RobotSchema, Rpc, SchemaError, StallBehavior, Video, View,
 };
 
+pub use as_of::{AsOf, AsOfRow, AsOfSample, as_of};
 pub use base::{SendKeypoint, SendTelemetry};
 pub use error::{PortalError, PortalResult};
 pub use frame::FramePayload;

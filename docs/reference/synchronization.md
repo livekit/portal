@@ -142,6 +142,15 @@ view settings never change what is recorded.
 
 `views: []` in the schema turns observations off entirely.
 
+## Recordings
+
+`livekit_portal_core::as_of` applies the same rules to recorded streams. Given
+the schema, a view and each stream's sample timestamps, it returns one row per
+tick, with the index of the sample each stream contributes, or `Held(index)`,
+or `Omitted`. Dropped ticks have no row. Samples count as arriving the moment
+they were stamped, so a tick waits only for a stream that stopped, and only
+for its wait budget in recorded time.
+
 ## Reconnects
 
 When the link to the robot is restored after a drop, every stream's samples

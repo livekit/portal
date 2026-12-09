@@ -34,7 +34,7 @@ use crate::metrics::{DataStream, Received};
 use crate::rpc::RpcError;
 use crate::session::{PeerId, Presence};
 use crate::sync::{
-    PushFrame, PushValues, StreamKind, StreamSpec, Sync, SyncEvent, ViewObservation, ViewSpec,
+    PushFrame, PushValues, Sync, SyncEvent, ViewObservation, schema_streams, view_spec,
 };
 use crate::types::{
     Action, ActionSubscription, GroupSample, Observation, Options, Role, Source, State, Values,
@@ -450,21 +450,7 @@ impl<F: FramePayload> RemoteCore<F> {
         let FetchedSchema { peer, name, yaml } = fetched;
         check_schema_name(name, yaml)?;
         let schema = RobotSchema::parse(yaml).map_err(|e| e.to_string())?;
-        let groups = schema.state.iter().map(|g| StreamSpec {
-            name: g.name.as_str().into(),
-            kind: StreamKind::Group { fields: g.fields.len() },
-            period_us: g.period_us(),
-            max_age_us: g.max_age_us(),
-            stall_behavior: g.stall_behavior,
-        });
-        let videos = schema.videos.iter().map(|v| StreamSpec {
-            name: v.name.as_str().into(),
-            kind: StreamKind::Video { size: v.resolution },
-            period_us: v.period_us(),
-            max_age_us: v.max_age_us(),
-            stall_behavior: v.stall_behavior,
-        });
-        let mut sync = Sync::new(groups.chain(videos).collect());
+        let mut sync = Sync::new(schema_streams(&schema));
         for view in &schema.views {
             add_view(&mut sync, view);
         }
@@ -639,13 +625,9 @@ impl<F: FramePayload> RemoteCore<F> {
 }
 
 /// `view` has passed `RobotSchema::validate_view`, which refuses whatever `Sync::add_view` would.
+/// Checked against the schema already.
 fn add_view<F: FramePayload>(sync: &mut Sync<F>, view: &View) {
-    let _ = sync.add_view(ViewSpec {
-        name: view.name.as_str().into(),
-        period_us: view.period_us(),
-        include: view.include.clone(),
-        tick: view.tick.clone(),
-    });
+    let _ = sync.add_view(view_spec(view));
 }
 
 struct FetchedSchema<'a> {

@@ -31,7 +31,6 @@ pub enum DType {
 }
 
 impl DType {
-    /// Spelling in the yaml.
     pub fn name(self) -> &'static str {
         match self {
             DType::F64 => "f64",
@@ -56,7 +55,8 @@ impl DType {
     }
 
     /// Returns `true` when the value did not fit: an integer saturated (`as` saturates, and
-    /// maps `NaN` to 0), `Bool` got `NaN`, or a finite value overflowed `F32`.
+    /// maps `NaN` to 0), `Bool` got `NaN` (written as 0), or a finite value overflowed `F32`.
+    /// A float keeps `NaN`.
     pub fn encode(self, v: f64, out: &mut Vec<u8>) -> bool {
         match self {
             DType::F64 => out.extend_from_slice(&v.to_le_bytes()),
@@ -83,86 +83,23 @@ impl DType {
         }
     }
 
-    pub fn decode(self, buf: &[u8]) -> Result<f64, WireError> {
-        fn head<const N: usize>(buf: &[u8]) -> Result<[u8; N], WireError> {
-            buf.first_chunk().copied().ok_or(WireError::Length { expected: N, got: buf.len() })
-        }
+    /// `bytes` holds the value in its first `size_bytes()`; the rest is ignored. A bool is
+    /// refused unless 0 or 1.
+    pub fn decode(self, bytes: [u8; 8]) -> Result<f64, WireError> {
+        let [a, b, c, d, ..] = bytes;
         Ok(match self {
-            DType::F64 => f64::from_le_bytes(head(buf)?),
-            DType::F32 => f32::from_le_bytes(head(buf)?).into(),
-            DType::I32 => i32::from_le_bytes(head(buf)?).into(),
-            DType::I16 => i16::from_le_bytes(head(buf)?).into(),
-            DType::I8 => i8::from_le_bytes(head(buf)?).into(),
-            DType::U32 => u32::from_le_bytes(head(buf)?).into(),
-            DType::U16 => u16::from_le_bytes(head(buf)?).into(),
-            DType::U8 => u8::from_le_bytes(head(buf)?).into(),
-            DType::Bool => f64::from(head::<1>(buf)?[0] != 0),
+            DType::F64 => f64::from_le_bytes(bytes),
+            DType::F32 => f32::from_le_bytes([a, b, c, d]).into(),
+            DType::I32 => i32::from_le_bytes([a, b, c, d]).into(),
+            DType::I16 => i16::from_le_bytes([a, b]).into(),
+            DType::I8 => i8::from_le_bytes([a]).into(),
+            DType::U32 => u32::from_le_bytes([a, b, c, d]).into(),
+            DType::U16 => u16::from_le_bytes([a, b]).into(),
+            DType::U8 => a.into(),
+            DType::Bool => match a {
+                0 | 1 => a.into(),
+                _ => return Err(WireError::Bool(a)),
+            },
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn encode_decode(dtype: DType, v: f64) -> (f64, bool) {
-        let mut buf = Vec::new();
-        let saturated = dtype.encode(v, &mut buf);
-        assert_eq!(buf.len(), dtype.size_bytes());
-        (dtype.decode(&buf).unwrap(), saturated)
-    }
-
-    #[test]
-    fn f64_roundtrip() {
-        let (v, sat) = encode_decode(DType::F64, std::f64::consts::PI);
-        assert_eq!(v, std::f64::consts::PI);
-        assert!(!sat);
-    }
-
-    #[test]
-    fn f32_reports_overflow() {
-        let (v, sat) = encode_decode(DType::F32, 1.5);
-        assert_eq!(v, 1.5);
-        assert!(!sat);
-        let (v, sat) = encode_decode(DType::F32, 1e40);
-        assert!(v.is_infinite());
-        assert!(sat, "f32 overflow must be reported as saturation");
-    }
-
-    #[test]
-    fn ints_saturate_past_their_range_and_only_then() {
-        for (dtype, input, want) in [
-            (DType::I8, 500.0, (127.0, true)),
-            (DType::I8, -500.0, (-128.0, true)),
-            (DType::U8, -5.0, (0.0, true)),
-            (DType::U8, 1000.0, (255.0, true)),
-            (DType::I8, 42.0, (42.0, false)),
-            (DType::I8, 127.0, (127.0, false)),
-            (DType::I8, -128.0, (-128.0, false)),
-            (DType::U16, 65535.0, (65535.0, false)),
-            (DType::U8, 0.0, (0.0, false)),
-            (DType::U8, -0.5, (0.0, true)),
-            (DType::I8, 127.5, (127.0, true)),
-            (DType::I16, f64::NAN, (0.0, true)),
-            (DType::U32, f64::INFINITY, (4_294_967_295.0, true)),
-        ] {
-            assert_eq!(encode_decode(dtype, input), want, "{dtype:?} {input}");
-        }
-    }
-
-    #[test]
-    fn bool_maps_zero_and_nonzero() {
-        assert_eq!(encode_decode(DType::Bool, 0.0), (0.0, false));
-        assert_eq!(encode_decode(DType::Bool, 1.0), (1.0, false));
-        assert_eq!(encode_decode(DType::Bool, -3.2), (1.0, false));
-        let (v, sat) = encode_decode(DType::Bool, f64::NAN);
-        assert_eq!(v, 0.0);
-        assert!(sat, "NaN into Bool must be reported as saturation");
-    }
-
-    #[test]
-    fn decode_buffer_too_short() {
-        let buf = [0u8; 3];
-        assert!(DType::F64.decode(&buf).is_err());
     }
 }

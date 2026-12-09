@@ -16,7 +16,7 @@
 
 use livekit_portal_wire::schema::Field;
 use livekit_portal_wire::{
-    ActionSample, DType, decode_action, decode_group, encode_action, encode_group,
+    ActionSample, DType, GroupValues, decode_action, decode_group, encode_action, encode_group,
 };
 
 const DTYPES: [DType; 9] = [
@@ -112,10 +112,11 @@ fn random_groups_read_back_as_written() {
             })
             .collect();
         let values: Vec<f64> = fields.iter().map(|_| rng.value()).collect();
-        let in_reply_to_us = (rng.below(2) == 0).then(|| 1 + rng.below(u64::MAX - 1));
+        let in_reply_to_ts_us = (rng.below(2) == 0).then(|| 1 + rng.below(u64::MAX - 1));
 
         let mut group = Vec::new();
-        let clamped = encode_group(&fields, &values, &mut group);
+        let written = GroupValues { fields: &fields, values: &values };
+        let clamped = encode_group(written, &mut group).unwrap();
         let decoded = decode_group(&fields, &group).unwrap();
         for (i, ((field, v), d)) in fields.iter().zip(&values).zip(&decoded).enumerate() {
             let want = expected(field.dtype, *v);
@@ -136,23 +137,28 @@ fn random_groups_read_back_as_written() {
         }
         // Reading back and writing again gives the same bytes.
         let mut again = Vec::new();
-        encode_group(&fields, &decoded, &mut again);
+        encode_group(GroupValues { fields: &fields, values: &decoded }, &mut again).unwrap();
         assert_eq!(again, group, "seed {seed}: not stable");
 
         let mut action = Vec::new();
-        encode_action(
-            ActionSample { fields: &fields, in_reply_to_us, values: &values },
-            &mut action,
-        );
+        let sample = ActionSample { fields: &fields, in_reply_to_ts_us, values: &values };
+        encode_action(sample, &mut action).unwrap();
         let (reply, read) = decode_action(&fields, &action).unwrap();
-        assert_eq!(reply, in_reply_to_us, "seed {seed}");
+        assert_eq!(reply, in_reply_to_ts_us, "seed {seed}");
         assert!(read.iter().zip(&decoded).all(|(a, b)| same(*a, *b)), "seed {seed}");
 
-        // Any bytes of the right length decode; any other length is refused.
-        let noise: Vec<u8> = (0..group.len()).map(|_| rng.next() as u8).collect();
-        assert!(decode_group(&fields, &noise).is_ok(), "seed {seed}");
+        // Bytes of the right length decode unless a bool is neither 0 nor 1; any other length
+        // is refused.
+        let noise: Vec<u8> = (0..group.len()).map(|_| (rng.next() % 3) as u8).collect();
+        let mut at = 0;
+        let bools_ok = fields.iter().all(|field| {
+            let byte = noise[at];
+            at += field.dtype.size_bytes();
+            field.dtype != DType::Bool || byte <= 1
+        });
+        assert_eq!(decode_group(&fields, &noise).is_ok(), bools_ok, "seed {seed}");
         let cut = rng.below(group.len() as u64 + 8) as usize;
-        let resized: Vec<u8> = (0..cut).map(|_| rng.next() as u8).collect();
+        let resized: Vec<u8> = (0..cut).map(|_| rng.next() as u8 & 1).collect();
         assert_eq!(decode_group(&fields, &resized).is_ok(), cut == group.len(), "seed {seed}");
         assert!(
             decode_action(&fields, &resized).is_ok() == (cut == group.len() + 8),

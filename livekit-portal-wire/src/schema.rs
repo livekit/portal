@@ -22,14 +22,15 @@ use crate::dtype::DType;
 use crate::encoding::payload_len;
 use crate::names::GroupKind;
 
-pub const SCHEMA_VERSION: u32 = 2;
-/// Largest yaml a data blob holds.
-pub const MAX_YAML_BYTES: usize = 50_000;
-pub const DEFAULT_VIEW: &str = "default";
+pub(crate) const SCHEMA_VERSION: u32 = 2;
+/// Largest schema a data blob holds, as stored: the RPCs declared in code included.
+pub(crate) const MAX_YAML_BYTES: usize = 50_000;
+const DEFAULT_VIEW: &str = "default";
 const DEFAULT_GROUP: &str = "default";
 const DEFAULT_RATE: f64 = 30.0;
 const MAX_TRACK_NAME_LEN: usize = 256;
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_RPC_TIMEOUT: Duration = Duration::from_secs(3600);
 const MAX_RPC_NAME_LEN: usize = 64;
 const NO_RPCS_SECTION: &str = "`rpcs` is not a schema section: declare RPCs in code, with the \
      `rpc` decorator in Python or `register_rpc` in Rust";
@@ -43,7 +44,10 @@ pub enum SchemaError {
     Parse(String),
     #[error("unsupported schema version {got}; this build supports version {supported}")]
     UnsupportedVersion { got: u32, supported: u32 },
-    #[error("the yaml is {bytes} bytes, over the {max} byte limit of a data blob")]
+    #[error(
+        "the schema is {bytes} bytes as stored, RPCs included, over the {max} byte limit of a \
+         data blob"
+    )]
     TooLarge { bytes: usize, max: usize },
     #[error("invalid schema: {0}")]
     Invalid(String),
@@ -142,7 +146,6 @@ pub struct Video {
     pub stall_behavior: StallBehavior,
     pub max_bitrate_kbps: Option<u32>,
     pub simulcast: bool,
-    /// `(width, height)`
     pub resolution: Option<(u32, u32)>,
     pub meta: Meta,
 }
@@ -163,8 +166,7 @@ pub struct View {
     pub name: String,
     pub rate: f64,
     pub include: Vec<String>,
-    /// `None` is the first state group, or the first camera in a view of
-    /// cameras.
+    /// `None` is the first state group, or the first video in a view of videos.
     pub tick: Option<String>,
 }
 
@@ -188,41 +190,42 @@ pub struct Rpc {
 }
 
 impl Rpc {
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), SchemaError> {
         let name = &self.name;
         let allowed = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
         if name.is_empty() || name.len() > MAX_RPC_NAME_LEN || !name.chars().all(allowed) {
-            return Err(format!(
+            return invalid(format!(
                 "RPC name `{name}`: use letters, digits, `_` and `-`, at most {MAX_RPC_NAME_LEN}"
             ));
         }
         if !self.params.is_object() {
-            return Err(format!("RPC `{name}`: `params` must be a JSON Schema object"));
+            return invalid(format!("RPC `{name}`: `params` must be a JSON Schema object"));
         }
-        if self.timeout.is_zero() {
-            return Err(format!("RPC `{name}`: `timeout` must be above 0"));
+        if self.timeout.is_zero() || self.timeout > MAX_RPC_TIMEOUT {
+            return invalid(timeout_error(name));
         }
         Ok(())
     }
 
-    /// Its entry under `rpcs`, every key written; `hidden` only when set, as none stored is.
+    /// Its entry under `rpcs`, every key written.
     pub fn to_json(&self) -> serde_json::Value {
         // Whole seconds are written as an integer, as a person would.
         let timeout = match self.timeout.subsec_nanos() {
             0 => serde_json::json!(self.timeout.as_secs()),
             _ => serde_json::json!(self.timeout.as_secs_f64()),
         };
-        let mut json = serde_json::json!({
+        serde_json::json!({
             "name": self.name,
             "description": self.description,
             "params": self.params,
             "timeout": timeout,
-        });
-        if self.hidden {
-            json["hidden"] = true.into();
-        }
-        json
+        })
     }
+}
+
+fn timeout_error(name: &str) -> String {
+    let max = MAX_RPC_TIMEOUT.as_secs();
+    format!("RPC `{name}`: `timeout` must be above 0 and at most {max} seconds")
 }
 
 /// A robot's schema as written, and the RPCs it declared in code.
@@ -232,7 +235,8 @@ pub struct DeclaredRpcs<'a> {
 }
 
 impl DeclaredRpcs<'_> {
-    /// The schema as stored: as written, with the RPCs appended, one JSON line each.
+    /// The schema as stored: as written, with the RPCs appended, one JSON line each. `written`
+    /// has passed `RobotSchema::parse_written`, which refuses a text they cannot be appended to.
     pub fn stored_yaml(&self) -> String {
         let mut yaml = self.written.to_string();
         if self.rpcs.is_empty() {
@@ -271,13 +275,15 @@ impl RobotSchema {
         Self::try_from(parse_versioned::<RawConfig>(yaml)?)
     }
 
-    /// A robot's schema as written for it: its RPCs are declared in code.
+    /// A robot's schema as written for it: its RPCs are declared in code, and appended to it.
     pub fn parse_written(yaml: &str) -> Result<Self, SchemaError> {
         let raw: RawConfig = parse_versioned(yaml)?;
         if raw.rpcs.is_some() {
             return invalid(NO_RPCS_SECTION.to_string());
         }
-        Self::try_from(raw)
+        let schema = Self::try_from(raw)?;
+        check_appendable(yaml)?;
+        Ok(schema)
     }
 
     pub fn state_group(&self, name: &str) -> Option<&Group> {
@@ -307,7 +313,7 @@ impl RobotSchema {
         for entry in &view.include {
             if self.state_group(entry).is_none() && self.video(entry).is_none() {
                 return invalid(format!(
-                    "{context}: '{entry}' is neither a state group nor a camera"
+                    "{context}: '{entry}' is neither a state group nor a video"
                 ));
             }
             if !seen.insert(entry) {
@@ -319,9 +325,7 @@ impl RobotSchema {
         }
         Ok(())
     }
-}
 
-impl RobotSchema {
     /// Defaults filled in; a binding builds its schema types from this.
     pub fn to_json(&self) -> serde_json::Value {
         use serde_json::json;
@@ -412,6 +416,31 @@ fn rpc_tools(rpcs: &[Rpc]) -> serde_json::Value {
         })
     });
     serde_json::Value::Array(tools.collect())
+}
+
+/// RPCs appended to the written text must read back as its `rpcs` section, which takes a block
+/// mapping at the root: not `{...}`, not indented, not ended by `...`.
+fn check_appendable(written: &str) -> Result<(), SchemaError> {
+    #[derive(Deserialize)]
+    struct Appended {
+        rpcs: Option<Vec<serde::de::IgnoredAny>>,
+    }
+    let probe = Rpc {
+        name: "probe".to_string(),
+        description: String::new(),
+        params: serde_json::json!({ "type": "object" }),
+        timeout: DEFAULT_RPC_TIMEOUT,
+        hidden: false,
+    };
+    let stored = DeclaredRpcs { written, rpcs: std::slice::from_ref(&probe) }.stored_yaml();
+    match serde_saphyr::from_str::<Appended>(&stored) {
+        Ok(Appended { rpcs: Some(rpcs) }) if rpcs.len() == 1 => Ok(()),
+        _ => invalid(
+            "the top level must be a block mapping, `key: value` lines from the first column, \
+             with no `...` end marker: Portal appends the RPCs declared in code to it"
+                .to_string(),
+        ),
+    }
 }
 
 fn rpcs(raw: Option<Vec<RawRpc>>) -> Result<Vec<Rpc>, SchemaError> {
@@ -538,7 +567,7 @@ impl TryFrom<RawConfig> for RobotSchema {
         check_unique(config.videos.iter().map(|v| &v.name), "videos")?;
         if let Some(video) = config.videos.iter().find(|v| config.state_group(&v.name).is_some()) {
             return invalid(format!(
-                "'{}' names both a camera and a state group; a view could not tell them apart",
+                "'{}' names both a video and a state group; a view could not tell them apart",
                 video.name
             ));
         }
@@ -589,20 +618,7 @@ fn groups(kind: GroupKind, entries: Vec<RawEntry>) -> Result<Vec<Group>, SchemaE
 fn group(kind: GroupKind, entry: RawEntry) -> Result<Group, SchemaError> {
     let name = entry.group.unwrap_or_default();
     let context = format!("{} group '{name}'", kind.name());
-    // The name ends a track name, so it is kept to characters that are safe
-    // there. Dots are namespaces (`arm.left`).
-    let segment_ok = |s: &str| {
-        !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-    };
-    if !name.split('.').all(segment_ok) {
-        return invalid(format!(
-            "{context}: a group name is letters, digits, `_` and `-`, in segments separated by \
-             dots"
-        ));
-    }
-    if "portal.action.".len() + name.len() > MAX_TRACK_NAME_LEN {
-        return invalid(format!("{context}: the name is too long for a track name"));
-    }
+    check_track_name(&name, "portal.action.".len(), &context)?;
     if entry.name.is_some() || entry.dtype.is_some() {
         return invalid(format!("{context}: `name` and `dtype` belong under `fields`"));
     }
@@ -614,7 +630,7 @@ fn group(kind: GroupKind, entry: RawEntry) -> Result<Group, SchemaError> {
     }
     if kind == GroupKind::Action && entry.stall_behavior.is_some() {
         return invalid(format!(
-            "{context}: `stall_behavior` is for state groups and cameras; an action past \
+            "{context}: `stall_behavior` is for state groups and videos; an action past \
              `max_age_ms` is never run"
         ));
     }
@@ -667,7 +683,10 @@ impl TryFrom<RawVideo> for Video {
 
     fn try_from(raw: RawVideo) -> Result<Self, SchemaError> {
         let context = format!("video '{}'", raw.name);
-        check_name(&raw.name, "video")?;
+        check_track_name(&raw.name, 0, &context)?;
+        if raw.name.starts_with("portal.") {
+            return invalid(format!("{context}: names starting with `portal.` are Portal's"));
+        }
         let rate = raw.rate.unwrap_or(DEFAULT_RATE);
         check_rate(rate, &context)?;
         let resolution = match (raw.width, raw.height) {
@@ -706,9 +725,8 @@ impl TryFrom<RawRpc> for Rpc {
     fn try_from(raw: RawRpc) -> Result<Self, SchemaError> {
         let timeout = match raw.timeout {
             None => DEFAULT_RPC_TIMEOUT,
-            Some(secs) => Duration::try_from_secs_f64(secs).map_err(|_| {
-                SchemaError::Invalid(format!("RPC `{}`: `timeout` must be above 0", raw.name))
-            })?,
+            Some(secs) => Duration::try_from_secs_f64(secs)
+                .map_err(|_| SchemaError::Invalid(timeout_error(&raw.name)))?,
         };
         let rpc = Rpc {
             name: raw.name,
@@ -719,14 +737,31 @@ impl TryFrom<RawRpc> for Rpc {
             timeout,
             hidden: false,
         };
-        rpc.validate().map_err(SchemaError::Invalid)?;
+        rpc.validate()?;
         Ok(rpc)
     }
 }
 
 fn check_name(name: &str, context: &str) -> Result<(), SchemaError> {
-    if name.is_empty() {
-        return invalid(format!("{context}: a name is empty"));
+    if name.trim().is_empty() {
+        return invalid(format!("{context}: a name is blank"));
+    }
+    Ok(())
+}
+
+/// A name that ends a track name, after a prefix of `prefix_len` bytes: letters, digits, `_` and
+/// `-`, in segments separated by dots (`arm.left`).
+fn check_track_name(name: &str, prefix_len: usize, context: &str) -> Result<(), SchemaError> {
+    let segment_ok = |s: &str| {
+        !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    };
+    if !name.split('.').all(segment_ok) {
+        return invalid(format!(
+            "{context}: a name is letters, digits, `_` and `-`, in segments separated by dots"
+        ));
+    }
+    if prefix_len + name.len() > MAX_TRACK_NAME_LEN {
+        return invalid(format!("{context}: the name is too long for a track name"));
     }
     Ok(())
 }
@@ -879,8 +914,14 @@ rpcs:
     fn invalid_configs_say_why() {
         let group = |body: &str| format!("version: 2\nstate:\n  - {body}\n");
         for (yaml, want) in [
-            (group("{ group: 'a b', fields: [{ name: a, dtype: u8 }] }"), "group name is"),
-            (group("{ group: a..b, fields: [{ name: a, dtype: u8 }] }"), "group name is"),
+            (group("{ group: 'a b', fields: [{ name: a, dtype: u8 }] }"), "a name is letters"),
+            (group("{ group: a..b, fields: [{ name: a, dtype: u8 }] }"), "a name is letters"),
+            (group("{ group: g, fields: [{ name: ' ', dtype: u8 }] }"), "field: a name is blank"),
+            ("version: 2\nvideos:\n  - { name: 'a b', codec: h264 }\n".to_string(), "video 'a b': a name is letters"),
+            ("version: 2\nvideos:\n  - { name: portal.state.arm, codec: h264 }\n".to_string(), "names starting with `portal.` are Portal's"),
+            (format!("version: 2\nvideos:\n  - {{ name: {}, codec: h264 }}\n", "v".repeat(257)), "too long for a track name"),
+            ("version: 2\nrpcs:\n  - { name: go, timeout: 3601 }\n".to_string(), "at most 3600 seconds"),
+            ("version: 2\nrpcs:\n  - { name: go, timeout: 1e30 }\n".to_string(), "at most 3600 seconds"),
             (group("{ group: g, rate: 0, fields: [{ name: a, dtype: u8 }] }"), "`rate` must be from 0.01 to 10000"),
             (group("{ group: g, rate: 1e-13, fields: [{ name: a, dtype: u8 }] }"), "`rate` must be from 0.01 to 10000"),
             (group("{ group: g, rate: 2e6, fields: [{ name: a, dtype: u8 }] }"), "got 2000000"),
@@ -903,7 +944,7 @@ rpcs:
             ("version: 2\nobservation_sync: true\n".to_string(), "observation_sync"),
             (
                 "version: 2\naction:\n  - { group: g, stall_behavior: hold, fields: [{ name: a, dtype: u8 }] }\n".to_string(),
-                "`stall_behavior` is for state groups and cameras",
+                "`stall_behavior` is for state groups and videos",
             ),
             (format!("version: 2\n# {}\n", "x".repeat(MAX_YAML_BYTES)), "over the 50000 byte limit"),
             (group("{ name: a, dtype: u8, rate: 5 }"), "needs a `group`"),
@@ -912,7 +953,7 @@ rpcs:
                 "version: 2\nstate:\n  - { group: g, fields: [{ name: a, dtype: u8 }] }\n  - { group: g, fields: [{ name: b, dtype: u8 }] }\n".to_string(),
                 "'g' is declared twice",
             ),
-            (group("{ group: a/b, fields: [{ name: a, dtype: u8 }] }"), "a group name is letters"),
+            (group("{ group: a/b, fields: [{ name: a, dtype: u8 }] }"), "a name is letters"),
             (group("{ group: g, max_age_ms: 0, fields: [{ name: a, dtype: u8 }] }"), "`max_age_ms` must be above 0"),
             (
                 "version: 2\nvideos:\n  - { name: cam, codec: vp8, max_bitrate_kbps: 0 }\n".to_string(),
@@ -998,7 +1039,7 @@ rpcs:
         let clash = "version: 2\n\
              state:\n  - { group: front, fields: [{ name: vx, dtype: f32 }] }\n\
              videos:\n  - { name: front, codec: h264 }\n";
-        assert!(err(clash).contains("names both a camera and a state group"));
+        assert!(err(clash).contains("names both a video and a state group"));
     }
 
     #[test]
@@ -1054,16 +1095,21 @@ rpcs:
             assert!(named(ok).is_ok(), "{ok}");
         }
         for bad in ["", &"x".repeat(65), "arm.move_to", "move to", "bewegung_ü", "portal.x"] {
-            let got = named(bad).unwrap_err();
+            let got = named(bad).unwrap_err().to_string();
             assert_eq!(
                 got,
-                format!("RPC name `{bad}`: use letters, digits, `_` and `-`, at most 64")
+                format!(
+                    "invalid schema: RPC name `{bad}`: use letters, digits, `_` and `-`, at most 64"
+                )
             );
         }
         let no_params = Rpc { params: serde_json::json!(null), ..rpc("go") };
-        assert!(no_params.validate().unwrap_err().contains("JSON Schema object"));
-        let no_time = Rpc { timeout: Duration::ZERO, ..rpc("go") };
-        assert!(no_time.validate().unwrap_err().contains("`timeout` must be above 0"));
+        assert!(no_params.validate().unwrap_err().to_string().contains("JSON Schema object"));
+        for timeout in [Duration::ZERO, MAX_RPC_TIMEOUT + Duration::from_nanos(1), Duration::MAX] {
+            let error = Rpc { timeout, ..rpc("go") }.validate().unwrap_err().to_string();
+            assert!(error.contains("above 0 and at most 3600 seconds"), "{timeout:?}: {error}");
+        }
+        assert!(Rpc { timeout: MAX_RPC_TIMEOUT, ..rpc("go") }.validate().is_ok());
     }
 
     #[test]
@@ -1074,6 +1120,16 @@ rpcs:
             assert!(RobotSchema::parse(yaml).is_ok());
         }
         assert!(RobotSchema::parse_written("version: 2\n").is_ok());
+
+        let refused = "the top level must be a block mapping";
+        for yaml in [
+            "{ version: 2, state: [{ name: j1, dtype: f32 }] }",
+            "  version: 2\n  state:\n    - { name: j1, dtype: f32 }\n",
+            "version: 2\nstate:\n  - { name: j1, dtype: f32 }\n...\n",
+        ] {
+            let got = RobotSchema::parse_written(yaml).unwrap_err().to_string();
+            assert!(got.contains(refused), "{yaml:?}: {got}");
+        }
     }
 
     #[test]

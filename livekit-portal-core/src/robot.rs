@@ -225,7 +225,7 @@ impl<F> RobotCore<F> {
             return Err(PortalError::NotConnected);
         }
         let timestamp_us = self.base.stamp(timestamp_us, now_us);
-        let pack = Pack { values, only: group, timestamp_us, in_reply_to_us: None };
+        let pack = Pack { values, only: group, timestamp_us, in_reply_to_ts_us: None };
         for packed in self.state.pack(pack)? {
             self.base.metrics.bump_sent(DataStream::State);
             let track = packed.track.to_string();

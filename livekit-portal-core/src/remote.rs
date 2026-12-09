@@ -252,7 +252,7 @@ impl<F: FramePayload> RemoteCore<F> {
         }
         let timestamp_us = self.base.stamp(timestamp_us, now_us);
         let live = self.live.as_mut().ok_or(PortalError::NoRobot)?;
-        let pack = Pack { values, only: group, timestamp_us, in_reply_to_us: in_reply_to_ts_us };
+        let pack = Pack { values, only: group, timestamp_us, in_reply_to_ts_us };
         let packed = live.actions.pack(pack)?;
         // Echo what a subscriber would get from anyone else: the wire values.
         let active = self.base.local_peer.is_some()

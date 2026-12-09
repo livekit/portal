@@ -8,7 +8,10 @@ it stores.
 - **Only the robot loads it.** On connect the robot stores the yaml in the
   room, and operators and observers fetch it with `find_robot_participant()`.
 - **It describes the robot only.** Identity, credentials, the E2EE key and the
-  clock source are constructor arguments. The file is at most 50 000 bytes.
+  clock source are constructor arguments. The schema as stored, with the
+  RPCs Portal appends, is at most 50 000 bytes.
+- **Its top level is a block mapping**: `key: value` lines from the first
+  column, with no `...` end marker, so Portal can append the RPCs.
 
 ## Example
 
@@ -104,7 +107,7 @@ A field:
 
 | Key | Type | Description |
 |---|---|---|
-| `name` | string | **required**. Unique across the state groups, and across the action groups. A state field and an action field may share a name. |
+| `name` | string | **required**, not blank. Unique across the state groups, and across the action groups. A state field and an action field may share a name. |
 | `dtype` | string | **required**. Lowercase, from the table below. |
 | `meta` | map | Free-form. |
 
@@ -132,7 +135,7 @@ Telemetry has no rate, is never thinned and never enters an observation.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `name` | string | **required** | The camera's name and its track name. Unique, and different from every state group name. |
+| `name` | string | **required** | The camera's name and its track name. Letters, digits, `_` and `-`, in segments separated by dots, not starting with `portal.`. Unique, and different from every state group name. |
 | `codec` | string | **required** | `h264`, `vp8`, `vp9`, `av1` or `h265`. Lowercase. AV1 and H265 depend on both peers negotiating them. |
 | `rate` | number | `30` | Frames per second. The sender thins to it. |
 | `max_age_ms` | int | two periods | How old a frame may be in an observation. |
@@ -188,7 +191,7 @@ rpcs:
 | `name` | Letters, digits, `_` and `-`, at most 64, so every name is a valid tool name. Unique. |
 | `description` | What the RPC does, for an agent. |
 | `params` | JSON Schema of the payload, a JSON object of the arguments. |
-| `timeout` | Seconds a caller waits. |
+| `timeout` | Seconds a caller waits, above 0 and at most 3600. Default 10. |
 
 A hidden RPC (`hidden=True`) is left out, so it does not change the schema's
 name. The schema's name is the hash of this final text. A `rpcs:` section in a
@@ -203,13 +206,13 @@ as its schema, always, even when `meta` is empty:
 ```yaml
 # Written by Portal
 version: 2
-meta: {"description": "Pi0 policy, fine-tuned on tabletop pick and place."}
+meta: {"description":"Pi0 policy, fine-tuned on tabletop pick and place."}
 rpcs:
-  - {"name": "run_task", "description": "...", "params": {...}, "timeout": 10}
+  - {"name":"run_task","description":"...","params":{...},"timeout":10}
 ```
 
-`rpcs:` is there only when it declared RPCs. `meta` and each RPC are JSON on
-one line. Other peers read it with `participant.get_schema()` (`.meta`,
+`rpcs:` is there only when it declared RPCs. `meta` and each RPC are compact
+JSON on one line. Other peers read it with `participant.get_schema()` (`.meta`,
 `.rpcs`) and `get_raw_schema()`, from
 [`get_participants()`](api.md#operators-and-observers).
 
@@ -222,14 +225,14 @@ announces it. Any change to the file, a comment included, gives a new ID.
 ## Errors
 
 A schema that is not valid raises `PortalError.Schema` at construction, with
-the entry at fault:
+the entry at fault. A yaml parse error also quotes the lines around it:
 
 ```
 unsupported schema version 1; this build supports version 2
-yaml parse error: unknown field `tolerance`, expected one of version, meta, state, action, telemetry, videos, views, rpcs
-yaml parse error: unknown field `role`, expected one of version, meta, state, action, telemetry, videos, views, rpcs
-invalid schema: `rpcs` is not a schema section: declare RPCs in code, with the `rpc` decorator in Python or `register_rpc` in Rust
+yaml parse error: error: line 2 column 1: unknown field `tolerance`, expected one of version, meta, state, action, telemetry, videos, views, rpcs
 yaml parse error: error: line 3 column 24: unknown variant `float64`, expected one of f64, f32, i32, i16, i8, u32, u16, u8, bool
-yaml parse error: error: line 3 column 23: unknown variant `theora`, expected one of h264, vp8, vp9, av1, h265
+yaml parse error: error: line 3 column 27: unknown variant `theora`, expected one of h264, vp8, vp9, av1, h265
+invalid schema: `rpcs` is not a schema section: declare RPCs in code, with the `rpc` decorator in Python or `register_rpc` in Rust
 invalid schema: state: mixes groups with bare fields; use one form
+invalid schema: the top level must be a block mapping, `key: value` lines from the first column, with no `...` end marker: Portal appends the RPCs declared in code to it
 ```

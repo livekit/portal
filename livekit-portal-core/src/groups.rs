@@ -16,8 +16,8 @@ use std::collections::HashMap;
 
 use livekit_portal_wire::encoding::payload_len;
 use livekit_portal_wire::{
-    ActionSample, DType, Field, Group, GroupKind, TELEMETRY_TRACK, decode_action, decode_group,
-    encode_action, encode_group, track_name,
+    ActionSample, DType, Field, Group, GroupKind, GroupValues, TELEMETRY_TRACK, decode_action,
+    decode_group, encode_action, encode_group, track_name,
 };
 
 use crate::error::{PortalError, PortalResult};
@@ -32,7 +32,7 @@ pub struct Pack<'a> {
     pub only: Option<&'a str>,
     pub timestamp_us: u64,
     /// The observation an action answers. `None` for state.
-    pub in_reply_to_us: Option<u64>,
+    pub in_reply_to_ts_us: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -97,7 +97,7 @@ impl GroupSender {
     }
 
     pub fn pack(&mut self, input: Pack<'_>) -> PortalResult<Vec<Packed<'_>>> {
-        let Pack { values, only, timestamp_us, in_reply_to_us } = input;
+        let Pack { values, only, timestamp_us, in_reply_to_ts_us } = input;
         let only = only
             .map(|name| {
                 let unknown = || PortalError::UnknownGroup { name: name.to_string() };
@@ -154,19 +154,20 @@ impl GroupSender {
             };
             // An answer is spaced by the observation it answers, so one answer per observation
             // goes out however unevenly the answers are sent.
-            let spaced_us = in_reply_to_us.unwrap_or(timestamp_us);
+            let spaced_us = in_reply_to_ts_us.unwrap_or(timestamp_us);
             if too_soon(slot.last_sent_us, slot.min_gap_us, spaced_us) {
                 continue;
             }
             slot.last_sent_us = Some(spaced_us);
             let mut payload = Vec::with_capacity(8 + payload_len(&slot.fields));
+            let (fields, values) = (&slot.fields[..], &row[..]);
             let clamped = match actions {
-                true => encode_action(
-                    ActionSample { fields: &slot.fields, in_reply_to_us, values: &row },
-                    &mut payload,
-                ),
-                false => encode_group(&slot.fields, &row, &mut payload),
-            };
+                true => {
+                    encode_action(ActionSample { fields, in_reply_to_ts_us, values }, &mut payload)
+                }
+                false => encode_group(GroupValues { fields, values }, &mut payload),
+            }
+            .expect("a row has one value per field");
             let values = if clamped.is_empty() {
                 row
             } else {
@@ -252,7 +253,7 @@ mod tests {
         values: &Values,
         timestamp_us: u64,
     ) -> PortalResult<Vec<(String, Vec<u8>)>> {
-        let pack = Pack { values, only: None, timestamp_us, in_reply_to_us: None };
+        let pack = Pack { values, only: None, timestamp_us, in_reply_to_ts_us: None };
         let packed = sender.pack(pack)?;
         Ok(packed.into_iter().map(|p| (p.group.to_string(), p.payload)).collect())
     }
@@ -371,7 +372,7 @@ mod tests {
         let (mut sender, _) = sender();
         let base = values(&[("vx", 1u8.into())]);
         let only = |sender: &mut GroupSender, values: &Values, only| {
-            let pack = Pack { values, only: Some(only), timestamp_us: 1, in_reply_to_us: None };
+            let pack = Pack { values, only: Some(only), timestamp_us: 1, in_reply_to_ts_us: None };
             sender.pack(pack).map(|packed| packed.len())
         };
         assert_eq!(only(&mut sender, &base, "base").unwrap(), 1);
@@ -383,9 +384,9 @@ mod tests {
     fn actions_carry_what_they_answer() {
         let schema = RobotSchema::parse(YAML).unwrap();
         let mut sender = GroupSender::new(GroupKind::Action, &schema.state);
-        let mut answer = |vx: TypedValue, in_reply_to_us| {
+        let mut answer = |vx: TypedValue, in_reply_to_ts_us| {
             let base = values(&[("vx", vx)]);
-            let pack = Pack { values: &base, only: None, timestamp_us: 5, in_reply_to_us };
+            let pack = Pack { values: &base, only: None, timestamp_us: 5, in_reply_to_ts_us };
             let packed = sender.pack(pack).unwrap().remove(0);
             assert_eq!(packed.track, "portal.action.base");
             (packed.payload, packed.values)
@@ -417,7 +418,7 @@ mod tests {
                 values: &arm,
                 only: None,
                 timestamp_us: sent_us,
-                in_reply_to_us: observed_us,
+                in_reply_to_ts_us: observed_us,
             };
             sender.pack(input).unwrap().len()
         };

@@ -38,4 +38,4 @@ views:
 
 # Added by Portal from the robot's code.
 rpcs:
-  - {"name": "move_to", "description": "Move the end effector to x, in metres.", "params": {"type": "object", "properties": {"x": {"type": "number"}}, "required": ["x"]}, "timeout": 10}
+  - {"name":"move_to","description":"Move the end effector to x, in metres.","params":{"type":"object","properties":{"x":{"type":"number"}},"required":["x"]},"timeout":10}

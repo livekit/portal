@@ -71,13 +71,13 @@ every connect, even when it is empty:
 ```yaml
 # Written by Portal
 version: 2
-meta: {"description": "..."}
+meta: {"description":"..."}
 rpcs:
-  - {"name": "run_task", "description": "...", "params": {...}, "timeout": 10}
+  - {"name":"run_task","description":"...","params":{...},"timeout":10}
 ```
 
-`meta` and each RPC are JSON on one line, and `rpcs:` is there only when it
-declared RPCs. Other peers list it once this schema has arrived.
+`meta` and each RPC are compact JSON on one line, and `rpcs:` is there only
+when it declared RPCs. Other peers list it once this schema has arrived.
 
 ## State, action and telemetry
 
@@ -100,7 +100,8 @@ the action answers. `0` means none.
 [u64 in_reply_to][field 0][field 1]...[field n-1]
 ```
 
-A payload whose length does not match the group is dropped.
+A payload whose length does not match the group, or with a `bool` byte other
+than `0` or `1`, is dropped.
 
 Example, for a state group `arm.left` with fields `j1: f32`, `j2: f32` and an
 action group with `j1_cmd: f32`, `j2_cmd: f32`:
@@ -137,8 +138,9 @@ Rates:
 | `bool` | 1 | `0` false, `1` true |
 
 On encode, an out-of-range integer saturates to the dtype's min or max, and
-`NaN` becomes `0`, or `false` for `bool`. Nothing on the wire says that a value
-saturated.
+`NaN` becomes `0` for an integer and `false` for `bool`; `f32` and `f64` keep
+`NaN`. Nothing on the wire says that a value saturated. On decode, a `bool`
+byte other than `0` or `1` makes the payload invalid, and it is dropped.
 
 ## Video
 
@@ -228,8 +230,9 @@ Beyond the one reserved method, RPC is plain LiveKit RPC. Method names starting
 with `portal.` are reserved.
 
 A peer's stored schema ends with an `rpcs:` list that Portal writes from the
-RPCs declared in code, one JSON object per line: `name`, `description`,
-`params` (the JSON Schema of the payload) and `timeout` in seconds. See
+RPCs declared in code, one compact JSON object per line: `name`, `description`,
+`params` (the JSON Schema of the payload) and `timeout` in seconds, above 0
+and at most 3600. See
 [Schema](schema.md#rpcs-declared-in-code). The payload of a declared RPC is a
 JSON object of its arguments, and the reply is JSON. A caller that gives no
 timeout waits the declared `timeout`.

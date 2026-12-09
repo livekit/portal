@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use livekit_portal_wire::{
-    Field, ParticipantSchema, Rpc, TELEMETRY_TRACK, decode_group, schema_name,
+    Field, ParticipantSchema, Rpc, SchemaError, TELEMETRY_TRACK, decode_group, schema_name,
 };
 use serde_json::{Map, Value};
 
@@ -43,7 +43,10 @@ struct TelemetryLink {
 
 /// The RPCs a peer declared in code, hidden ones included, with `rpc` added.
 pub(crate) fn add_rpc(declared: &[Rpc], rpc: Rpc) -> PortalResult<Vec<Rpc>> {
-    rpc.validate().map_err(PortalError::InvalidRpc)?;
+    rpc.validate().map_err(|e| match e {
+        SchemaError::Invalid(message) => PortalError::InvalidRpc(message),
+        other => PortalError::Schema(other),
+    })?;
     if declared.iter().any(|r| r.name == rpc.name) {
         return Err(PortalError::InvalidRpc(format!("RPC `{}` is declared twice", rpc.name)));
     }
@@ -390,7 +393,7 @@ impl<F> Base<F> {
         // Until every field has been sent once, the sample is incomplete and refused.
         let mut merged = link.last.clone();
         merged.extend(values.iter().map(|(name, value)| (name.clone(), *value)));
-        let pack = Pack { values: &merged, only: None, timestamp_us, in_reply_to_us: None };
+        let pack = Pack { values: &merged, only: None, timestamp_us, in_reply_to_ts_us: None };
         let packed = link.sender.pack(pack)?;
         for packed in packed {
             self.metrics.bump_sent(DataStream::Telemetry);

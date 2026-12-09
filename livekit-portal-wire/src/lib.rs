@@ -21,18 +21,24 @@ pub mod names;
 pub mod schema;
 
 pub use dtype::DType;
-pub use encoding::{ActionSample, decode_action, decode_group, encode_action, encode_group};
+pub use encoding::{
+    ActionSample, GroupValues, decode_action, decode_group, encode_action, encode_group,
+};
 pub use names::{
     FRAME_ENCODING, GroupKind, PROTOCOL_VERSION, SCHEMA_ENCODING, TELEMETRY_TRACK,
     parse_track_name, schema_name, track_name,
 };
 pub use schema::{
-    Codec, DEFAULT_RPC_TIMEOUT, DEFAULT_VIEW, DeclaredRpcs, Field, Group, MAX_YAML_BYTES, Meta,
-    ParticipantSchema, RobotSchema, Rpc, SCHEMA_VERSION, SchemaError, StallBehavior, Video, View,
+    Codec, DEFAULT_RPC_TIMEOUT, DeclaredRpcs, Field, Group, Meta, ParticipantSchema, RobotSchema,
+    Rpc, SchemaError, StallBehavior, Video, View,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum WireError {
     #[error("expected {expected} bytes, got {got}")]
     Length { expected: usize, got: usize },
+    #[error("expected {expected} values, got {got}")]
+    ValueCount { expected: usize, got: usize },
+    #[error("a bool is 0 or 1, got {0}")]
+    Bool(u8),
 }

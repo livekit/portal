@@ -45,6 +45,9 @@ pub fn track_name(kind: GroupKind, group: &str) -> String {
 
 pub fn parse_track_name(name: &str) -> Option<(GroupKind, &str)> {
     let (kind, group) = name.strip_prefix("portal.")?.split_once('.')?;
+    if group.is_empty() {
+        return None;
+    }
     [GroupKind::State, GroupKind::Action].into_iter().find(|k| k.name() == kind).map(|k| (k, group))
 }
 
@@ -65,13 +68,6 @@ mod tests {
         assert_eq!(parse_track_name(&name), Some((GroupKind::State, "arm.left")));
         assert_eq!(parse_track_name("portal.action.base"), Some((GroupKind::Action, "base")));
         assert_eq!(parse_track_name("portal.video.front"), None);
-    }
-
-    #[test]
-    fn schema_name_follows_the_text() {
-        let a = schema_name("version: 2\n");
-        assert_eq!(a, schema_name("version: 2\n"));
-        assert_ne!(a, schema_name("version: 2\n# comment\n"));
-        assert_eq!(a.len(), "portal/".len() + 16);
+        assert_eq!(parse_track_name("portal.state."), None);
     }
 }

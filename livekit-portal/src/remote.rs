@@ -22,8 +22,8 @@ use livekit_portal_core::types::{
     Action, Observation, Options, Role, State, Values, VideoFrameData,
 };
 use livekit_portal_core::{
-    ParticipantSchema, PortalCore, RemoteCore, RemoteInit, RobotInfo, RobotSchema, SendAction,
-    SetActiveOperator, View,
+    self as portal_core, ParticipantSchema, PortalCore, RemoteCore, RemoteInit, RobotInfo,
+    RobotSchema, SetActiveOperator, View,
 };
 
 use serde_json::Value;
@@ -35,6 +35,12 @@ use crate::peer::{CallPeer, Peer, Shared, call_peer, millis, rpc_tool_schemas};
 pub struct RobotParticipant {
     info: Arc<RobotInfo>,
     peer: Weak<Shared>,
+}
+
+impl std::fmt::Debug for RobotParticipant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.info.fmt(f)
+    }
 }
 
 impl RobotParticipant {
@@ -121,24 +127,30 @@ impl Remote {
     /// Waits for the robot, its schema, and the first sync with its clock.
     /// On timeout, `NoRobot` if no robot showed up and `TimeSyncTimeout` if
     /// one did but its clock never answered. A robot on another protocol
-    /// version, or whose schema cannot be used, counts as absent.
+    /// version, or whose schema cannot be used, counts as absent. `NotConnected`
+    /// if this peer is not, or stops being, connected.
     pub async fn find_robot_participant(
         &self,
         timeout: Duration,
     ) -> PortalResult<RobotParticipant> {
         let deadline = tokio::time::Instant::now() + timeout;
         let mut robot = self.shared.sinks.robot.subscribe();
-        let known = robot.wait_for(Option::is_some);
-        let Ok(state) = tokio::time::timeout_at(deadline, known).await else {
-            return Err(PortalError::NoRobot);
-        };
-        let info =
-            state.map_err(|_| PortalError::NotConnected)?.clone().ok_or(PortalError::NoRobot)?;
         let mut synced = self.shared.synced.subscribe();
-        let synced = tokio::time::timeout_at(deadline, synced.wait_for(|synced| *synced)).await;
-        if !matches!(synced, Ok(Ok(_))) {
-            return Err(PortalError::TimeSyncTimeout(millis(timeout)));
-        }
+        let found = async {
+            // Never an error: `shared` owns the senders.
+            let known = robot.wait_for(Option::is_some);
+            let info = tokio::time::timeout_at(deadline, known)
+                .await
+                .ok()
+                .and_then(|info| info.ok()?.clone());
+            let info = info.ok_or(PortalError::NoRobot)?;
+            let synced = tokio::time::timeout_at(deadline, synced.wait_for(|synced| *synced));
+            if synced.await.is_err() {
+                return Err(PortalError::TimeSyncTimeout(millis(timeout)));
+            }
+            Ok(info)
+        };
+        let info = self.shared.while_connected(found).await??;
         Ok(self.robot_participant(info))
     }
 
@@ -204,11 +216,11 @@ impl Remote {
     }
 
     /// Limited to what `Options::action_subscription` selects.
-    pub fn get_action(&self, group: &str) -> Option<Action> {
+    pub fn get_action(&self, group: &str) -> Option<Arc<Action>> {
         self.shared.sinks.action_by_group.get(group)
     }
 
-    pub fn get_actions(&self) -> HashMap<String, Action> {
+    pub fn get_actions(&self) -> HashMap<String, Arc<Action>> {
         self.shared.sinks.action_by_group.all()
     }
 
@@ -234,6 +246,25 @@ impl Remote {
     }
 }
 
+/// What `Operator::send_action` sends. A `&Values` alone converts into one.
+pub struct SendAction<'a> {
+    /// May span several groups.
+    pub values: &'a Values,
+    /// Only this group, when given.
+    pub group: Option<&'a str>,
+    /// Defaults to `get_time_us()`.
+    pub timestamp_us: Option<u64>,
+    /// The timestamp of the observation the action answers; the robot measures policy latency
+    /// from it.
+    pub in_reply_to_ts_us: Option<u64>,
+}
+
+impl<'a> From<&'a Values> for SendAction<'a> {
+    fn from(values: &'a Values) -> Self {
+        Self { values, group: None, timestamp_us: None, in_reply_to_ts_us: None }
+    }
+}
+
 /// Drives the robot: sends actions, and reads what the robot sends.
 pub struct Operator {
     remote: Remote,
@@ -253,28 +284,15 @@ impl Operator {
         Ok(Self { remote: Remote::new(Role::Operator, options)? })
     }
 
-    /// `values` may span several groups; each group whose fields are all
-    /// present is sent, or only `group` when given. A group is sent at most
-    /// at its declared `rate`, spaced by `in_reply_to_ts_us` when given and
-    /// by the action's own timestamp otherwise.
-    ///
-    /// `in_reply_to_ts_us` is the timestamp of the observation the action
-    /// answers; the robot measures policy latency from it.
-    pub fn send_action(
-        &self,
-        values: &Values,
-        group: Option<&str>,
-        timestamp_us: Option<u64>,
-        in_reply_to_ts_us: Option<u64>,
-    ) -> PortalResult<()> {
+    /// Each group whose fields are all present is sent. A group is sent at most at its declared
+    /// `rate`, spaced by `in_reply_to_ts_us` when given and by the action's own timestamp
+    /// otherwise.
+    pub fn send_action<'a>(&self, action: impl Into<SendAction<'a>>) -> PortalResult<()> {
+        let SendAction { values, group, timestamp_us, in_reply_to_ts_us } = action.into();
         self.shared.send(|core, now_us| {
-            core.remote()?.send_action(SendAction {
-                values,
-                group,
-                timestamp_us,
-                in_reply_to_ts_us,
-                now_us,
-            })
+            let action =
+                portal_core::SendAction { values, group, timestamp_us, in_reply_to_ts_us, now_us };
+            core.remote()?.send_action(action)
         })
     }
 }
@@ -296,5 +314,20 @@ impl Observer {
     /// `options.meta` describes this observer to the other peers.
     pub fn new(options: Options) -> PortalResult<Self> {
         Ok(Self { remote: Remote::new(Role::Observer, options)? })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn waits_fail_at_once_before_connect() {
+        let op = Operator::new(Options::default()).unwrap();
+        let wait = Duration::from_secs(10);
+        let robot = op.find_robot_participant(wait).await;
+        assert!(matches!(robot, Err(PortalError::NotConnected)), "{robot:?}");
+        let participant = op.find_participant("observer", wait).await;
+        assert!(matches!(participant, Err(PortalError::NotConnected)), "{participant:?}");
     }
 }

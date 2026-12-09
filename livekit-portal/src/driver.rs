@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use livekit::prelude::*;
@@ -22,7 +22,7 @@ use livekit_portal_core::{Input, Packet, Presence};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
-use crate::peer::Shared;
+use crate::peer::{ConnectionLost, Lifecycle, Shared};
 use crate::video::{VideoReceiver, VideoReceiverOptions};
 
 // The core's times are on the raw local clock and the timer on tokio's;
@@ -31,6 +31,7 @@ const MIN_WAKE_DELAY: Duration = Duration::from_millis(1);
 
 pub(crate) struct EventLoop {
     pub shared: Arc<Shared>,
+    pub lifecycle: Weak<Lifecycle>,
     pub events: mpsc::UnboundedReceiver<RoomEvent>,
     pub wake: watch::Receiver<Option<u64>>,
 }
@@ -42,6 +43,10 @@ impl EventLoop {
             tokio::select! {
                 event = self.events.recv() => {
                     let Some(event) = event else { break };
+                    if let RoomEvent::Disconnected { reason } = event {
+                        self.disconnected(reason);
+                        break;
+                    }
                     self.handle(event);
                 }
                 _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
@@ -58,6 +63,24 @@ impl EventLoop {
         let at_us = (*self.wake.borrow_and_update())?;
         let delay = Duration::from_micros(at_us.saturating_sub(self.shared.now_us()));
         Some(Instant::now() + delay.max(MIN_WAKE_DELAY))
+    }
+
+    fn disconnected(&self, reason: livekit::DisconnectReason) {
+        // `disconnect` tears down on its own.
+        if reason == livekit::DisconnectReason::ClientInitiated {
+            return;
+        }
+        let Some(conn) = self.shared.conn() else {
+            return;
+        };
+        let lost = ConnectionLost {
+            conn,
+            lifecycle: self.lifecycle.clone(),
+            reason: reason.as_str_name(),
+        };
+        // Its own task: the teardown stops this loop.
+        let shared = self.shared.clone();
+        tokio::spawn(async move { shared.connection_lost(lost).await });
     }
 
     fn handle(&self, event: RoomEvent) {

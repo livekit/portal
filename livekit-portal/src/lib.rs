@@ -40,9 +40,9 @@ pub use livekit_portal_core::{
     RPC_APPLICATION_ERROR, RPC_NOT_AUTHORIZED, RobotSchema, Rpc, SET_ACTIVE_OPERATOR_RPC,
     SchemaError, StallBehavior, Video, View,
 };
-pub use peer::{Participant, Peer, RpcMethod};
-pub use remote::{Observer, Operator, Remote, RobotParticipant};
-pub use robot::Robot;
+pub use peer::{Participant, Peer, PerformRpc, RpcMethod, SendKeypoint, SendTelemetry};
+pub use remote::{Observer, Operator, Remote, RobotParticipant, SendAction};
+pub use robot::{Robot, SendState, SendVideoFrame};
 pub use rpc::{RpcError, RpcHandler, RpcHandlerFuture, RpcInvocationData};
 
 /// A task that stops when its handle is dropped.

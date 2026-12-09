@@ -38,7 +38,7 @@ impl<A: ?Sized> Callback<A> {
         *self.0.lock() = Some(Arc::new(callback));
     }
 
-    fn fire(&self, arg: &A, what: &str) {
+    pub fn fire(&self, arg: &A, what: &str) {
         // Called outside the lock: a callback may set a callback on this slot.
         let callback = self.0.lock().clone();
         if let Some(callback) = callback {
@@ -70,6 +70,12 @@ macro_rules! keyed {
 }
 
 keyed!(Action => group, State => group, Telemetry => sender, Observation => view);
+
+impl<R: Keyed> Keyed for Arc<R> {
+    fn key(&self) -> &str {
+        R::key(self)
+    }
+}
 
 pub(crate) struct Latest<R> {
     pub callback: Callback<R>,
@@ -119,7 +125,7 @@ pub(crate) type Participants = Vec<Arc<ParticipantInfo>>;
 
 #[derive(Default)]
 pub(crate) struct Sinks {
-    pub action_by_group: Latest<Action>,
+    pub action_by_group: Latest<Arc<Action>>,
     pub state_by_group: Latest<State>,
     pub telemetry_by_sender: Latest<Telemetry>,
     pub observation_by_view: Latest<Observation>,
@@ -132,6 +138,7 @@ pub(crate) struct Sinks {
     pub active_operator_changed: Callback<Option<String>>,
     pub robot_changed: Callback<Option<Arc<RobotInfo>>>,
     pub participants_changed: Callback<Participants>,
+    pub disconnected: Callback<str>,
     pub robot: watch::Sender<Option<Arc<RobotInfo>>>,
     pub participants: watch::Sender<Participants>,
     // Counts connections. What was received in an earlier one is delivered
@@ -187,10 +194,7 @@ impl Sinks {
     pub fn dispatch(&self, event: Event<VideoFrameData>, session: u64) {
         let current = || self.session() == session;
         match event {
-            Event::Action(action) => {
-                let action = Arc::unwrap_or_clone(action);
-                self.action_by_group.deliver(action, "action", current)
-            }
+            Event::Action(action) => self.action_by_group.deliver(action, "action", current),
             Event::State(state) => self.state_by_group.deliver(state, "state", current),
             Event::Telemetry(telemetry) => {
                 self.telemetry_by_sender.deliver(telemetry, "telemetry", current)
@@ -272,6 +276,16 @@ mod tests {
         sinks.dispatch(Event::State(state("arm", 3)), sinks.session());
         assert_eq!(sinks.state_by_group.get("arm").map(|s| s.timestamp_us), Some(3));
         assert_eq!(sinks.state_by_group.all().len(), 2);
+    }
+
+    #[test]
+    fn a_record_delivered_across_a_disconnect_is_not_kept() {
+        let sinks = Arc::new(Sinks::default());
+        let inner = sinks.clone();
+        // The disconnect finishes while the callback runs.
+        sinks.state_by_group.callback.set(move |_| inner.end_session());
+        sinks.dispatch(Event::State(state("arm", 1)), sinks.session());
+        assert!(sinks.state_by_group.get("arm").is_none());
     }
 
     #[test]

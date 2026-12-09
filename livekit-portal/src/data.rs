@@ -57,13 +57,103 @@ struct Remote {
     reader: Option<AbortOnDrop>,
 }
 
+/// This peer's tracks by name. At most one publish per name is in flight, so a publish that
+/// completes after its track was closed, and maybe opened again, never fills the new slot.
+struct LocalTracks<T> {
+    slots: HashMap<String, Slot<T>>,
+}
+
+enum Slot<T> {
+    /// `reopen` is the schema of an open that followed a close while the publish was in flight.
+    Publishing {
+        closed: bool,
+        reopen: Option<String>,
+    },
+    Published(T),
+}
+
+impl<T> Default for LocalTracks<T> {
+    fn default() -> Self {
+        Self { slots: HashMap::new() }
+    }
+}
+
+impl<T> LocalTracks<T> {
+    /// The schema to publish with now, if a publish is to start.
+    fn open(&mut self, track: &str, schema: String) -> Option<String> {
+        match self.slots.get_mut(track) {
+            None => {
+                let slot = Slot::Publishing { closed: false, reopen: None };
+                self.slots.insert(track.to_string(), slot);
+                Some(schema)
+            }
+            Some(Slot::Publishing { closed, reopen }) if *closed => {
+                *closed = false;
+                *reopen = Some(schema);
+                None
+            }
+            Some(_) => None,
+        }
+    }
+
+    /// Dropping a track unpublishes it.
+    fn close(&mut self, track: &str) {
+        match self.slots.get_mut(track) {
+            Some(Slot::Publishing { closed, reopen }) => {
+                *closed = true;
+                *reopen = None;
+            }
+            Some(Slot::Published(_)) => {
+                self.slots.remove(track);
+            }
+            None => {}
+        }
+    }
+
+    /// The schema to publish with again, if the track was reopened meanwhile.
+    fn published(&mut self, track: &str, published: T) -> Option<String> {
+        let slot = self.slots.get_mut(track)?;
+        let Slot::Publishing { closed, reopen } = slot else {
+            return None;
+        };
+        if *closed {
+            self.slots.remove(track);
+            return None;
+        }
+        let reopen = reopen.take();
+        if reopen.is_none() {
+            *slot = Slot::Published(published);
+        }
+        reopen
+    }
+
+    /// The schema to publish with again, if the track was reopened meanwhile.
+    fn failed(&mut self, track: &str) -> Option<String> {
+        let Some(Slot::Publishing { closed: false, reopen }) = self.slots.get_mut(track) else {
+            self.slots.remove(track);
+            return None;
+        };
+        let reopen = reopen.take();
+        if reopen.is_none() {
+            self.slots.remove(track);
+        }
+        reopen
+    }
+
+    fn get(&self, track: &str) -> Option<&T> {
+        match self.slots.get(track)? {
+            Slot::Published(published) => Some(published),
+            Slot::Publishing { .. } => None,
+        }
+    }
+}
+
 /// Spawns on the current runtime: call it inside one.
 pub(crate) struct DataIo {
     local_participant: LocalParticipant,
     clock: mpsc::Sender<DataPacket>,
     _clock_task: AbortOnDrop,
-    // `None` while the publish is in flight.
-    local: Mutex<HashMap<String, Option<LocalDataTrack>>>,
+    local: Mutex<LocalTracks<LocalDataTrack>>,
     // By `(publisher, track name)`.
     remote: Mutex<HashMap<(String, String), Remote>>,
     shared: Weak<Shared>,
@@ -84,7 +174,7 @@ impl DataIo {
             local_participant: local_participant.clone(),
             clock,
             _clock_task: AbortOnDrop(clock_task),
-            local: Mutex::new(HashMap::new()),
+            local: Mutex::default(),
             remote: Mutex::new(HashMap::new()),
             shared,
         })
@@ -98,37 +188,37 @@ impl DataIo {
 
     // Frames pushed before the track is up are dropped.
     pub fn open(self: &Arc<Self>, track: String, schema: String) {
-        if self.local.lock().insert(track.clone(), None).is_some() {
-            return;
+        if let Some(schema) = self.local.lock().open(&track, schema) {
+            self.publish(track, schema);
         }
+    }
+
+    fn publish(self: &Arc<Self>, track: String, schema: String) {
         let io = self.clone();
         tokio::spawn(async move {
             let options = DataTrackOptions::new(track.clone())
                 .with_schema(schema_id(&schema))
                 .with_frame_encoding(DataTrackFrameEncoding::Custom(FRAME_ENCODING.into()));
-            match io.local_participant.publish_data_track(options).await {
-                Ok(published) => match io.local.lock().get_mut(&track) {
-                    Some(slot) => *slot = Some(published),
-                    // Closed while the publish was in flight.
-                    None => published.unpublish(),
-                },
+            let again = match io.local_participant.publish_data_track(options).await {
+                Ok(published) => io.local.lock().published(&track, published),
                 Err(e) => {
                     log::error!("[publish-failed] data track '{track}' was not published: {e}");
-                    io.local.lock().remove(&track);
+                    io.local.lock().failed(&track)
                 }
+            };
+            if let Some(schema) = again {
+                io.publish(track, schema);
             }
         });
     }
 
     pub fn close(&self, track: &str) {
-        if let Some(Some(published)) = self.local.lock().remove(track) {
-            published.unpublish();
-        }
+        self.local.lock().close(track);
     }
 
     pub fn push(&self, track: &str, timestamp_us: u64, payload: Vec<u8>) {
         let local = self.local.lock();
-        let Some(Some(published)) = local.get(track) else {
+        let Some(published) = local.get(track) else {
             return;
         };
         let frame = DataTrackFrame::new(payload).with_user_timestamp(timestamp_us);
@@ -194,6 +284,50 @@ impl DataIo {
     pub fn unsubscribe(&self, peer: &str, track: &str) {
         if let Some(entry) = self.remote.lock().get_mut(&(peer.to_string(), track.to_string())) {
             entry.reader = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    enum Op {
+        Open(&'static str),
+        Close,
+        Published(u32),
+        Failed,
+    }
+
+    #[test]
+    fn a_publish_fills_only_the_open_it_answers() {
+        use Op::*;
+        // Each case: the ops on one track, the schemas publishes start with, the track at the end.
+        let cases: [(&[Op], &[&str], Option<u32>); 6] = [
+            (&[Open("a"), Published(1)], &["a"], Some(1)),
+            (&[Open("a"), Open("b"), Published(1)], &["a"], Some(1)),
+            (&[Open("a"), Close, Published(1)], &["a"], None),
+            (&[Open("a"), Close, Open("b"), Published(1), Published(2)], &["a", "b"], Some(2)),
+            (&[Open("a"), Close, Open("b"), Failed, Published(2)], &["a", "b"], Some(2)),
+            (&[Open("a"), Published(1), Close, Open("b"), Published(2)], &["a", "b"], Some(2)),
+        ];
+        for (ops, publishes, end) in cases {
+            let mut tracks = LocalTracks::default();
+            let mut started = Vec::new();
+            for op in ops {
+                let start = match op {
+                    Open(schema) => tracks.open("t", schema.to_string()),
+                    Close => {
+                        tracks.close("t");
+                        None
+                    }
+                    Published(id) => tracks.published("t", *id),
+                    Failed => tracks.failed("t"),
+                };
+                started.extend(start);
+            }
+            assert_eq!(started, publishes);
+            assert_eq!(tracks.get("t").copied(), end);
         }
     }
 }

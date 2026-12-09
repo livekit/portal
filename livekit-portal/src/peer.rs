@@ -35,9 +35,8 @@ use livekit_portal_core::keypoint::Keypoint;
 use livekit_portal_core::metrics::{MetricsRegistry, PortalMetrics};
 use livekit_portal_core::types::*;
 use livekit_portal_core::{
-    Connect, Event, Input, OpId, Output, Packet, ParticipantInfo, ParticipantSchema, PerformRpc,
-    PortalCore, Presence, Rpc, RpcId, RpcRequest, SET_ACTIVE_OPERATOR_RPC, SendKeypoint,
-    SendTelemetry, Step,
+    self as portal_core, Connect, Event, Input, OpId, Output, Packet, ParticipantInfo,
+    ParticipantSchema, PortalCore, Presence, Rpc, RpcId, RpcRequest, SET_ACTIVE_OPERATOR_RPC, Step,
 };
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -68,12 +67,19 @@ pub(crate) struct Conn {
     runtime: Handle,
 }
 
+/// Serializes `connect` and every disconnect, so one waiting on the room cannot be overtaken
+/// by a connect whose state it would tear down. Holds the event loop.
+pub(crate) type Lifecycle = tokio::sync::Mutex<Option<AbortOnDrop>>;
+
 pub(crate) struct Shared {
     core: Mutex<Core>,
     pub sinks: Sinks,
     pub metrics: Arc<MetricsRegistry>,
     clock: RawClock,
     conn: Mutex<Option<Arc<Conn>>>,
+    // Whether `conn` is set, for the waits a disconnect ends.
+    connected: watch::Sender<bool>,
+    pub video_publishers: Mutex<HashMap<String, Arc<VideoPublisher>>>,
     // By `(publisher, track name)`.
     pub video_receivers: Mutex<HashMap<(String, String), VideoReceiver>>,
     pub wake: watch::Sender<Option<u64>>,
@@ -306,6 +312,62 @@ impl Shared {
         let presence = Presence::from_attributes(attributes);
         self.step(Input::PresenceChanged { peer: peer.as_str(), presence });
     }
+
+    fn set_conn(&self, conn: Option<Arc<Conn>>) {
+        self.connected.send_replace(conn.is_some());
+        *self.conn.lock() = conn;
+    }
+
+    /// Ends with `NotConnected` when this peer is not, or stops being, connected.
+    pub async fn while_connected<T>(&self, wait: impl Future<Output = T>) -> PortalResult<T> {
+        let mut connected = self.connected.subscribe();
+        tokio::select! {
+            biased;
+            // Never an error: `self` owns the sender.
+            _ = connected.wait_for(|connected| !connected) => Err(PortalError::NotConnected),
+            out = wait => Ok(out),
+        }
+    }
+
+    /// The server or the network ended the connection: torn down as `disconnect` would, so the
+    /// peer can connect again.
+    pub async fn connection_lost(&self, lost: ConnectionLost) {
+        let ConnectionLost { conn, lifecycle, reason } = lost;
+        let Some(lifecycle) = lifecycle.upgrade() else {
+            return;
+        };
+        let mut event_task = lifecycle.lock().await;
+        if !self.conn().is_some_and(|current| Arc::ptr_eq(&current, &conn)) {
+            return;
+        }
+        log::warn!("[disconnected] the connection to the room ended: {reason}");
+        // The SDK closes the room on its own; this waits for it to finish.
+        let _ = conn.room.close().await;
+        self.teardown(&mut event_task);
+        self.sinks.disconnected.fire(reason, "disconnected");
+    }
+
+    fn teardown(&self, event_task: &mut Option<AbortOnDrop>) {
+        *event_task = None;
+        self.set_conn(None);
+        let out = self.produce(|core, _| Ok(core.disconnect()));
+        self.execute(out.unwrap_or_default());
+        self.video_receivers.lock().clear();
+        self.video_publishers.lock().clear();
+        self.op_waiters.lock().clear();
+        self.rpc_waiters.lock().clear();
+        self.synced.send_replace(false);
+        self.wake.send_replace(None);
+        self.sinks.robot.send_replace(None);
+        self.sinks.end_session();
+    }
+}
+
+pub(crate) struct ConnectionLost {
+    pub conn: Arc<Conn>,
+    pub lifecycle: Weak<Lifecycle>,
+    /// LiveKit's name for it, such as `PARTICIPANT_REMOVED`.
+    pub reason: &'static str,
 }
 
 // The SDK starts listening for the server's reply only after sending, so a
@@ -357,15 +419,45 @@ pub struct RpcMethod {
     pub handler: RpcHandler,
 }
 
+/// What `Peer::send_telemetry` sends. A `&Values` alone converts into one.
+pub struct SendTelemetry<'a> {
+    pub values: &'a Values,
+    /// Defaults to `get_time_us()`.
+    pub timestamp_us: Option<u64>,
+}
+
+impl<'a> From<&'a Values> for SendTelemetry<'a> {
+    fn from(values: &'a Values) -> Self {
+        Self { values, timestamp_us: None }
+    }
+}
+
+/// A keypoint for `Peer::send_keypoint`.
+#[derive(Default)]
+pub struct SendKeypoint<'a> {
+    pub kind: &'a str,
+    pub payload: serde_json::Map<String, Value>,
+    /// Where the mark belongs. Defaults to `get_time_us()`.
+    pub timestamp_us: Option<u64>,
+}
+
+/// A call for `Peer::perform_rpc`.
+#[derive(Default)]
+pub struct PerformRpc<'a> {
+    /// `None` is the robot for an operator or observer, the active operator for the robot,
+    /// else the only other Portal peer.
+    pub destination: Option<&'a str>,
+    pub method: &'a str,
+    pub payload: String,
+    /// `None` waits the timeout the destination declared for `method`.
+    pub timeout: Option<Duration>,
+}
+
 /// One participant of a Portal session. `Robot`, `Operator` and `Observer`
 /// each wrap one and add what only their role does.
 pub struct Peer {
     pub(crate) shared: Arc<Shared>,
-    // Serializes `connect` and `disconnect`, so a disconnect waiting on the
-    // room cannot be overtaken by a connect whose state it would tear down.
-    // Holds the event loop.
-    lifecycle: tokio::sync::Mutex<Option<AbortOnDrop>>,
-    pub(crate) video_publishers: Mutex<HashMap<String, Arc<VideoPublisher>>>,
+    lifecycle: Arc<Lifecycle>,
     // Registered with the room on each connect.
     rpc_handlers: Mutex<HashMap<String, RpcHandler>>,
 }
@@ -435,7 +527,7 @@ pub(crate) struct CallPeer<'a> {
 pub(crate) async fn call_peer(peer: &Weak<Shared>, call: CallPeer<'_>) -> PortalResult<Value> {
     let CallPeer { to, method, arguments } = call;
     let shared = peer.upgrade().ok_or(PortalError::NotConnected)?;
-    let input = |now_us| PerformRpc {
+    let input = |now_us| portal_core::PerformRpc {
         to: Some(to.to_string()),
         method: method.to_string(),
         payload: arguments.to_string(),
@@ -477,6 +569,8 @@ impl Peer {
             clock,
             core: Mutex::new(core),
             conn: Mutex::default(),
+            connected: watch::Sender::default(),
+            video_publishers: Mutex::default(),
             video_receivers: Mutex::default(),
             wake: watch::Sender::default(),
             synced: watch::Sender::default(),
@@ -493,12 +587,7 @@ impl Peer {
                 Arc::new(move |data| Box::pin(Shared::serve_rpc(this.clone(), data)));
             rpc_handlers.insert(SET_ACTIVE_OPERATOR_RPC.to_string(), handler);
         }
-        Self {
-            shared,
-            lifecycle: tokio::sync::Mutex::new(None),
-            video_publishers: Mutex::default(),
-            rpc_handlers: Mutex::new(rpc_handlers),
-        }
+        Self { shared, lifecycle: Arc::default(), rpc_handlers: Mutex::new(rpc_handlers) }
     }
 
     /// The token needs `canUpdateOwnMetadata`: a peer announces its role as
@@ -536,11 +625,11 @@ impl Peer {
             .map_err(|e| PortalError::Room(e.to_string()))?;
         let room = Arc::new(room);
         let lp = room.local_participant();
-        *self.shared.conn.lock() = Some(Arc::new(Conn {
+        self.shared.set_conn(Some(Arc::new(Conn {
             room: room.clone(),
             io: DataIo::new(&lp, Arc::downgrade(&self.shared)),
             runtime: Handle::current(),
-        }));
+        })));
 
         let shared = &self.shared;
         let joined: PortalResult<()> = async {
@@ -594,7 +683,7 @@ impl Peer {
                 let options = VideoPublisherOptions { video, metrics, local_participant: &lp };
                 let publisher = VideoPublisher::publish(options).await?;
                 log::info!("published video track '{}'", video.name);
-                self.video_publishers.lock().insert(video.name.clone(), Arc::new(publisher));
+                shared.video_publishers.lock().insert(video.name.clone(), Arc::new(publisher));
             }
             let synced = shared.with_core(|core, _| core.is_time_synced());
             shared.synced.send_replace(synced);
@@ -602,13 +691,17 @@ impl Peer {
         }
         .await;
         if let Err(e) = joined {
-            self.teardown(&mut event_task);
+            self.shared.teardown(&mut event_task);
             let _ = room.close().await;
             return Err(e);
         }
 
-        let event_loop =
-            EventLoop { shared: self.shared.clone(), events, wake: self.shared.wake.subscribe() };
+        let event_loop = EventLoop {
+            shared: self.shared.clone(),
+            lifecycle: Arc::downgrade(&self.lifecycle),
+            events,
+            wake: self.shared.wake.subscribe(),
+        };
         *event_task = Some(AbortOnDrop(tokio::spawn(event_loop.run())));
         log::info!("connected as {role:?}");
         Ok(())
@@ -623,23 +716,15 @@ impl Peer {
         // The cleanup happens even if closing fails, or the next connect
         // would find this one half torn down.
         let closed = conn.room.close().await.map_err(|e| PortalError::Room(e.to_string()));
-        self.teardown(&mut event_task);
+        self.shared.teardown(&mut event_task);
         closed
     }
 
-    fn teardown(&self, event_task: &mut Option<AbortOnDrop>) {
-        *event_task = None;
-        *self.shared.conn.lock() = None;
-        let out = self.shared.produce(|core, _| Ok(core.disconnect()));
-        self.shared.execute(out.unwrap_or_default());
-        self.shared.video_receivers.lock().clear();
-        self.video_publishers.lock().clear();
-        self.shared.op_waiters.lock().clear();
-        self.shared.rpc_waiters.lock().clear();
-        self.shared.synced.send_replace(false);
-        self.shared.wake.send_replace(None);
-        self.shared.sinks.robot.send_replace(None);
-        self.shared.sinks.end_session();
+    /// Fires when the server or the network ends the connection, with LiveKit's name for the
+    /// reason, such as `PARTICIPANT_REMOVED`. The peer is then disconnected, as after
+    /// `disconnect`, and can connect again. Not fired by `disconnect`.
+    pub fn on_disconnected(&self, callback: impl Fn(&str) + Send + Sync + 'static) {
+        self.shared.sinks.disconnected.set(callback);
     }
 
     pub fn role(&self) -> Role {
@@ -669,10 +754,11 @@ impl Peer {
     }
 
     /// Lossy, and never part of an observation. Fields left out carry
-    /// forward their last sent value. `timestamp_us` defaults to `get_time_us()`.
-    pub fn send_telemetry(&self, values: &Values, timestamp_us: Option<u64>) -> PortalResult<()> {
+    /// forward their last sent value.
+    pub fn send_telemetry<'a>(&self, telemetry: impl Into<SendTelemetry<'a>>) -> PortalResult<()> {
+        let SendTelemetry { values, timestamp_us } = telemetry.into();
         self.shared.send(|core, now_us| {
-            core.send_telemetry(SendTelemetry { values, timestamp_us, now_us })
+            core.send_telemetry(portal_core::SendTelemetry { values, timestamp_us, now_us })
         })
     }
 
@@ -687,25 +773,23 @@ impl Peer {
     /// The robot hears only the active operator's actions; an operator or observer what
     /// `Options::action_subscription` selects.
     pub fn on_action(&self, callback: impl Fn(&Action) + Send + Sync + 'static) {
-        self.shared.sinks.action_by_group.callback.set(callback);
+        self.shared
+            .sinks
+            .action_by_group
+            .callback
+            .set(move |action: &Arc<Action>| callback(action));
     }
 
-    /// Sends an annotation to everyone in the room, this peer's own
-    /// `on_keypoint` included. `timestamp_us` is where the mark belongs and
-    /// defaults to `get_time_us()`.
+    /// Sends a keypoint to everyone in the room, this peer's own `on_keypoint` included.
     ///
     /// Returns the observers that were present: an empty list means no one
     /// recorded the mark. The encoded keypoint must fit in one data packet
     /// (about 64 KB on a default server).
-    pub async fn send_keypoint(
-        &self,
-        kind: &str,
-        payload: serde_json::Map<String, serde_json::Value>,
-        timestamp_us: Option<u64>,
-    ) -> PortalResult<Vec<String>> {
+    pub async fn send_keypoint(&self, keypoint: SendKeypoint<'_>) -> PortalResult<Vec<String>> {
+        let SendKeypoint { kind, payload, timestamp_us } = keypoint;
         let conn = self.shared.conn().ok_or(PortalError::NotConnected)?;
         let out = self.shared.produce(|core, now_us| {
-            core.send_keypoint(SendKeypoint { kind, payload, timestamp_us, now_us })
+            core.send_keypoint(portal_core::SendKeypoint { kind, payload, timestamp_us, now_us })
         })?;
         let mut rest = Vec::new();
         for output in out {
@@ -743,19 +827,21 @@ impl Peer {
     }
 
     /// Waits for the operator or observer `identity` to join and for its schema.
-    /// `NoParticipant` on timeout.
+    /// `NoParticipant` on timeout, `NotConnected` if this peer is not or stops being connected.
     pub async fn find_participant(
         &self,
         identity: &str,
         timeout: Duration,
     ) -> PortalResult<Participant> {
         let mut list = self.shared.sinks.participants.subscribe();
-        let found = list.wait_for(|list| list.iter().any(|p| p.identity == identity));
-        let missing = || PortalError::NoParticipant(identity.to_string());
-        let list = tokio::time::timeout(timeout, found).await.map_err(|_| missing())?;
-        // Never an error: `shared` owns the sender.
-        let list = list.map_err(|_| missing())?;
-        let info = list.iter().find(|p| p.identity == identity).cloned().ok_or_else(missing)?;
+        let found = async {
+            // Never an error: `shared` owns the sender.
+            let list = list.wait_for(|list| list.iter().any(|p| p.identity == identity)).await;
+            list.ok()?.iter().find(|p| p.identity == identity).cloned()
+        };
+        let found = tokio::time::timeout(timeout, found);
+        let info = self.shared.while_connected(found).await?.ok().flatten();
+        let info = info.ok_or_else(|| PortalError::NoParticipant(identity.to_string()))?;
         Ok(Participant { info, peer: Arc::downgrade(&self.shared) })
     }
 
@@ -798,21 +884,13 @@ impl Peer {
         self.shared.with_core(|core, _| core.declared_rpcs().to_vec())
     }
 
-    /// With no destination the call goes to the robot for an operator or
-    /// observer, the active operator for the robot, else the only other
-    /// Portal peer.
-    pub async fn perform_rpc(
-        &self,
-        destination: Option<&str>,
-        method: &str,
-        payload: String,
-        response_timeout: Option<Duration>,
-    ) -> PortalResult<String> {
-        let input = |now_us| PerformRpc {
+    pub async fn perform_rpc(&self, call: PerformRpc<'_>) -> PortalResult<String> {
+        let PerformRpc { destination, method, payload, timeout } = call;
+        let input = |now_us| portal_core::PerformRpc {
             to: destination.map(str::to_string),
             method: method.to_string(),
             payload,
-            timeout: response_timeout,
+            timeout,
             now_us,
         };
         self.shared.call(|core, now_us| core.perform_rpc(input(now_us))).await
@@ -840,6 +918,12 @@ impl Drop for Peer {
         // dropped while connected would never be freed. The event loop stops
         // with `lifecycle`.
         self.shared.video_receivers.lock().clear();
-        *self.shared.conn.lock() = None;
+        let Some(conn) = self.shared.conn.lock().take() else {
+            return;
+        };
+        // Left open, the room would keep this peer in it.
+        conn.runtime.clone().spawn(async move {
+            let _ = conn.room.close().await;
+        });
     }
 }

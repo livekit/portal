@@ -48,6 +48,13 @@ pub(crate) struct VideoPublisher {
     metrics: Arc<TrackMetrics>,
 }
 
+pub(crate) struct RgbFrame<'a> {
+    pub rgb: &'a [u8],
+    pub width: u32,
+    pub height: u32,
+    pub timestamp_us: u64,
+}
+
 pub(crate) struct VideoPublisherOptions<'a> {
     pub video: &'a Video,
     pub metrics: Arc<TrackMetrics>,
@@ -99,27 +106,19 @@ impl VideoPublisher {
         Ok(Self { source, metrics })
     }
 
-    pub fn send_frame(
-        &self,
-        rgb_data: &[u8],
-        width: u32,
-        height: u32,
-        timestamp_us: u64,
-    ) -> PortalResult<()> {
+    pub fn send_frame(&self, frame: RgbFrame<'_>) -> PortalResult<()> {
+        let RgbFrame { rgb, width, height, timestamp_us } = frame;
         // I420 halves chroma in each axis, so odd dimensions would
         // desynchronize the plane sizes.
         if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             return Err(PortalError::InvalidFrameDimensions { width, height });
         }
         let expected_size = width as usize * height as usize * 3;
-        if rgb_data.len() != expected_size {
-            return Err(PortalError::WrongFrameSize {
-                expected: expected_size,
-                got: rgb_data.len(),
-            });
+        if rgb.len() != expected_size {
+            return Err(PortalError::WrongFrameSize { expected: expected_size, got: rgb.len() });
         }
         let mut buffer = I420Buffer::new(width, height);
-        rgb_to_i420(rgb_data, width, height, &mut buffer);
+        rgb_to_i420(RgbFrame { rgb, width, height, timestamp_us }, &mut buffer);
         let mut frame = VideoFrame::new(VideoRotation::VideoRotation0, buffer);
         frame.frame_metadata = Some(FrameMetadata {
             user_timestamp: Some(timestamp_us),
@@ -304,7 +303,8 @@ fn convert_frame<T: AsRef<dyn VideoBuffer>>(
 }
 
 // libyuv's `RAW` is R,G,B and its `RGB24` is B,G,R. Portal takes R,G,B.
-fn rgb_to_i420(src: &[u8], width: u32, height: u32, buffer: &mut I420Buffer) {
+fn rgb_to_i420(frame: RgbFrame<'_>, buffer: &mut I420Buffer) {
+    let RgbFrame { rgb: src, width, height, .. } = frame;
     let (sy, su, sv) = buffer.strides();
     let (y_dst, u_dst, v_dst) = buffer.data_mut();
     // SAFETY: `src` has width*height*3 bytes (checked by the caller); the

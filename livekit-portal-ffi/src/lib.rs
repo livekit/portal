@@ -770,7 +770,8 @@ impl Portal {
         timestamp_us: Option<u64>,
     ) -> PortalResult<()> {
         let values = core_values(values);
-        Ok(self.inner.robot()?.send_state(&values, group.as_deref(), timestamp_us)?)
+        let state = core::SendState { values: &values, group: group.as_deref(), timestamp_us };
+        Ok(self.inner.robot()?.send_state(state)?)
     }
 
     pub fn send_video_frame(
@@ -782,18 +783,25 @@ impl Portal {
         timestamp_us: Option<u64>,
     ) -> PortalResult<()> {
         let robot = self.inner.robot()?;
-        Ok(robot.send_video_frame(&track_name, &rgb_data, width, height, timestamp_us)?)
+        let frame = core::SendVideoFrame {
+            video: &track_name,
+            rgb: &rgb_data,
+            width,
+            height,
+            timestamp_us,
+        };
+        Ok(robot.send_video_frame(frame)?)
     }
 
     /// The newest action of each group. On the robot, a group older than
     /// its `max_age` is left out.
     pub fn get_actions(&self) -> HashMap<String, Action> {
         let actions = match &self.inner {
-            Inner::Robot(robot) => robot.get_action(),
+            Inner::Robot(robot) => robot.get_actions(),
             Inner::Operator(operator) => operator.get_actions(),
             Inner::Observer(observer) => observer.get_actions(),
         };
-        actions.iter().map(|(group, action)| (group.clone(), action.into())).collect()
+        actions.iter().map(|(group, action)| (group.clone(), action.as_ref().into())).collect()
     }
 
     pub fn send_action(
@@ -807,7 +815,13 @@ impl Portal {
         let Inner::Operator(operator) = &self.inner else {
             return Err(wrong_role(self.inner.peer().role()));
         };
-        Ok(operator.send_action(&values, group.as_deref(), timestamp_us, in_reply_to_ts_us)?)
+        let action = core::SendAction {
+            values: &values,
+            group: group.as_deref(),
+            timestamp_us,
+            in_reply_to_ts_us,
+        };
+        Ok(operator.send_action(action)?)
     }
 
     /// Wait for the robot, its schema, and the first sync with its clock.
@@ -879,7 +893,8 @@ impl Portal {
         timestamp_us: Option<u64>,
     ) -> PortalResult<()> {
         let values = core_values(values);
-        Ok(self.inner.peer().send_telemetry(&values, timestamp_us)?)
+        let telemetry = core::SendTelemetry { values: &values, timestamp_us };
+        Ok(self.inner.peer().send_telemetry(telemetry)?)
     }
 
     pub fn get_telemetry(&self, sender: String) -> Option<Telemetry> {
@@ -899,7 +914,8 @@ impl Portal {
             Ok(_) => return Err(invalid("payload must be a JSON object".into())),
             Err(e) => return Err(invalid(format!("payload is not valid JSON: {e}"))),
         };
-        Ok(self.inner.peer().send_keypoint(&kind, payload, timestamp_us).await?)
+        let keypoint = core::SendKeypoint { kind: &kind, payload, timestamp_us };
+        Ok(self.inner.peer().send_keypoint(keypoint).await?)
     }
 
     pub fn get_time_us(&self) -> u64 {
@@ -984,7 +1000,13 @@ impl Portal {
     ) -> PortalResult<RpcReply> {
         let timeout = response_timeout_ms.map(Duration::from_millis);
         let peer = self.inner.peer();
-        match peer.perform_rpc(destination.as_deref(), &method, payload, timeout).await {
+        let call = core::PerformRpc {
+            destination: destination.as_deref(),
+            method: &method,
+            payload,
+            timeout,
+        };
+        match peer.perform_rpc(call).await {
             Ok(payload) => Ok(RpcReply::Payload { payload }),
             Err(core::PortalError::Rpc(core::RpcError { code, message, data })) => {
                 Ok(RpcReply::Error { code, message, data })

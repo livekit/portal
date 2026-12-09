@@ -44,8 +44,9 @@ Tools
 - get_robot_schema(): returns the robot's schema as yaml. It lists the state and action
   groups with their fields, units and rates, the cameras, the views, and the RPCs the
   robot offers with their descriptions and parameters. Call it first and plan from it.
-- run_code(code, wait_s): runs Python in the environment and returns {outputs, running}.
-  If running is true, the code is still going and outputs holds what it has produced so far.
+- run_code(code): runs Python in the environment and returns {outputs, running} when it
+  ends. A run still going after a few seconds returns what it has produced so far, with
+  running true.
 - get_outputs(wait_s): returns the outputs produced since your last read of a run that
   is still going.
 - interrupt(): stops the run, and any task it started that is still going. Variables are
@@ -100,6 +101,12 @@ Notes from the user
 {context}
 """
 
+_RELEASE_S = 2.0
+_STILL_RUNNING = (
+    "\nStill running. Its later outputs come back when it ends; until then you can talk to "
+    "the user, read them with get_outputs, or stop it with interrupt."
+)
+
 TOOL_SCHEMAS: List[Dict[str, Any]] = [
     {
         "name": "get_robot_schema",
@@ -111,16 +118,10 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "name": "run_code",
         "description": "Run Python in the robot's code environment. Variables persist between "
         "runs and top-level await works. Returns the outputs the code pushed with print or "
-        "send_output, and whether it is still running after wait_s seconds.",
+        "send_output once it ends, or after a few seconds with running true.",
         "parameters": {
             "type": "object",
-            "properties": {
-                "code": {"type": "string", "description": "The Python to run."},
-                "wait_s": {
-                    "type": "number",
-                    "description": "Seconds to wait for the run to end. Default 30.",
-                },
-            },
+            "properties": {"code": {"type": "string", "description": "The Python to run."}},
             "required": ["code"],
         },
     },
@@ -443,7 +444,7 @@ class CodeEnvironment:
         if name == "get_robot_schema":
             return RunResult([Output("text", self.get_robot_schema())], self._running)
         if name == "run_code":
-            return await self.run_code(arguments["code"], wait_s)
+            return await self.run_code(arguments["code"], _RELEASE_S)
         if name == "get_outputs":
             return await self.get_outputs(wait_s)
         if name == "interrupt":
@@ -468,7 +469,12 @@ class CodeEnvironment:
                 result = await self.call_tool(name, raw_arguments)
                 if context is None:
                     return json.dumps(result.to_json())
-                return await _show_images(result, context)
+                if name != "run_code" or not result.running:
+                    return await _show_images(result, context)
+                # Free the agent; the rest of the run comes back as this tool's result.
+                await context.update(await _show_images(result, context) + _STILL_RUNNING)
+                await self._done.wait()
+                return await _show_images(await self.get_outputs(0), context)
 
             # Resolved types, so LiveKit Agents finds the context: this module's are strings.
             run.__annotations__ = {"raw_arguments": Dict[str, Any], "context": RunContext, "return": str}

@@ -548,7 +548,7 @@ livekit-portal code-env --url ... --token ...   # the same tools over MCP, on st
 | Agent tool | Returns |
 |---|---|
 | `get_robot_schema()` | The robot's yaml, as written. |
-| `run_code(code, wait_s=30)` | `{outputs, running}` once the code ends or after `wait_s`. One run at a time. |
+| `run_code(code)` | `{outputs, running}` once the code ends, or after 2 s with `running: true`. One run at a time. With `get_tools()`, a run still going frees the agent, and its later outputs come back as the tool's result when it ends. |
 | `get_outputs(wait_s=30)` | What a run that is still going has pushed since the last read. Each output goes to one reader. |
 | `interrupt()` | Stops the run, and any task a run started that is still going. Variables are kept. |
 

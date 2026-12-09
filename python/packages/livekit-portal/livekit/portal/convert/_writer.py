@@ -43,7 +43,7 @@ class Writer(Protocol):
     def close(self) -> None: ...
 
 
-class Output(Protocol):
+class OutputFormat(Protocol):
     """An `--output` choice: its own CLI flags, and a writer built from them."""
 
     name: str

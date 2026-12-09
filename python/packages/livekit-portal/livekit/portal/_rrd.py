@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import datetime
 import io
+import itertools
 import json
 import os
 import re
@@ -35,7 +36,7 @@ if TYPE_CHECKING:
     from . import Action, Keypoint, PortalMetrics, State, Telemetry, VideoFrameData
     from ._recording import SessionInfo
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def _part(name: str) -> str:
@@ -43,7 +44,8 @@ def _part(name: str) -> str:
 
 
 class RrdSink:
-    """Writes a recording to `<directory>/<session>-<start time>.rrd`.
+    """Writes a recording to `<directory>/<session>-<start time>.rrd`, the
+start time to the microsecond, with `-<n>` added if that file exists.
 
     Two timelines, both on the robot's clock:
     - `robot_time` lines up an action with the frame it answered, so the
@@ -56,7 +58,7 @@ class RrdSink:
     |---|---|---|
     | `observation/<field>` | state timestamp | |
     | `observation/<track>` | frame timestamp (JPEG, or raw) | |
-    | `action/<sender>/<field>`, `action/<sender>/active` | `in_reply_to_ts_us`, else the action's own timestamp | action timestamp |
+    | `action/<sender>/<field>`, `action_active/<sender>` | `in_reply_to_ts_us`, else the action's own timestamp | action timestamp |
     | `keypoints/<type>` | keypoint timestamp (`payload` as JSON, `sender`) | |
     | `telemetry/<sender>/<field>` | telemetry timestamp; `/` in a field name nests | |
     | `recorder/frames_dropped/<track>` | timestamp of a frame the recorder dropped | |
@@ -80,8 +82,16 @@ class RrdSink:
         started = datetime.datetime.fromtimestamp(
             session.started_at_us / 1_000_000, tz=datetime.timezone.utc
         )
-        stem = f"{re.sub(r'[^A-Za-z0-9._-]+', '_', session.session)}-{started:%Y%m%dT%H%M%S}"
-        self.path = os.path.join(self.directory, f"{stem}.rrd")
+        base = f"{re.sub(r'[^A-Za-z0-9._-]+', '_', session.session)}-{started:%Y%m%dT%H%M%S%f}"
+        for n in itertools.count():
+            stem = base if n == 0 else f"{base}-{n}"
+            self.path = os.path.join(self.directory, f"{stem}.rrd")
+            try:
+                # Claims the name: another sink opened at the same time takes the next one.
+                open(self.path, "x").close()
+                break
+            except FileExistsError:
+                continue
         self._rec = rr.RecordingStream("livekit-portal", recording_id=stem)
         self._rec.save(self.path)
         self._now_us = session.get_time_us
@@ -140,7 +150,7 @@ class RrdSink:
         prefix = f"action/{_part(action.sender)}"
         for name, value in action.values.items():
             rec.log(f"{prefix}/{_part(name)}", rr.Scalars(float(value)))
-        rec.log(f"{prefix}/active", rr.Scalars(1.0 if action.active else 0.0))
+        rec.log(f"action_active/{_part(action.sender)}", rr.Scalars(1.0 if action.active else 0.0))
 
     def write_keypoint(self, keypoint: "Keypoint") -> None:
         rec = self._at(keypoint.timestamp_us)

@@ -49,9 +49,6 @@ def add_parser(subparsers) -> None:
                         help="task for episodes whose keypoint has no task_description")
     parser.add_argument("--sender", default=None,
                         help="take this sender's actions (default: whichever was active)")
-    parser.add_argument("--max-stale-ms", type=int, default=None,
-                        help="how old any sample may be to go into a row "
-                             "(default: each stream's own max_age_ms)")
     parser.add_argument("--dry-run", action="store_true",
                         help="report what each archive holds and write nothing")
     for output in OUTPUTS.values():
@@ -76,8 +73,7 @@ def run(args: argparse.Namespace) -> int:
 
     rule = EpisodeRule(start=args.episode_start, end=args.episode_end,
                        discard=args.episode_discard, default_task=args.task)
-    stale = args.max_stale_ms
-    selection = Selection(sender=args.sender, max_stale_us=None if stale is None else stale * 1000)
+    selection = Selection(sender=args.sender)
     archives = [read_archive(path, args.view) for path in paths]
     for archive in archives:
         episodes = archive.episodes(rule)

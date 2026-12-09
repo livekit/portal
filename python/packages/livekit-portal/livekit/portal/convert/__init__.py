@@ -25,9 +25,9 @@ from ._archive import (
     read_archive,
 )
 from ._lerobot import LeRobotV3
-from ._writer import DatasetSpec, Output, Writer
+from ._writer import DatasetSpec, OutputFormat, Writer
 
-OUTPUTS: Dict[str, Output] = {output.name: output for output in (LeRobotV3,)}
+OUTPUTS: Dict[str, OutputFormat] = {output.name: output for output in (LeRobotV3,)}
 
 __all__ = [
     "Archive",
@@ -37,7 +37,7 @@ __all__ = [
     "Keypoint",
     "LeRobotV3",
     "OUTPUTS",
-    "Output",
+    "OutputFormat",
     "Row",
     "Schema",
     "Selection",

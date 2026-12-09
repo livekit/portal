@@ -82,17 +82,20 @@ def _us(row, timeline):
     return row[timeline] // 1_000
 
 
+SESSION = SessionInfo(
+    session="lab room/1",
+    identity="recorder",
+    schema=RobotSchema.parse(YAML),
+    raw_schema=YAML,
+    time_sync_source=TimeSyncSource.SYSTEM,
+    started_at_us=1_790_000_000 * US,
+    get_time_us=lambda: 9 * US,
+)
+
+
 def _record(tmp_path, jpeg_quality=95):
     sink = RrdSink(tmp_path, jpeg_quality=jpeg_quality)
-    sink.open(SessionInfo(
-        session="lab room/1",
-        identity="recorder",
-        schema=RobotSchema.parse(YAML),
-        raw_schema=YAML,
-        time_sync_source=TimeSyncSource.SYSTEM,
-        started_at_us=1_790_000_000 * US,
-        get_time_us=lambda: 9 * US,
-    ))
+    sink.open(SESSION)
     sink.write_state(State("arm", {"shoulder": 0.5, "elbow": -1.0}, 1 * US))
     sink.write_state(State("gripper", {"closed": True}, 1 * US + 500))
     pixels = np.full((4, 6, 3), 7, dtype=np.uint8)
@@ -114,7 +117,13 @@ def _record(tmp_path, jpeg_quality=95):
 
 def test_file_is_named_after_session_and_start(tmp_path):
     path, _ = _record(tmp_path)
-    assert re.fullmatch(r"lab_room_1-\d{8}T\d{6}\.rrd", path.split("/")[-1])
+    assert re.fullmatch(r"lab_room_1-\d{8}T\d{12}\.rrd", path.split("/")[-1])
+    sinks = [RrdSink(tmp_path), RrdSink(tmp_path)]
+    for sink in sinks:
+        sink.open(SESSION)
+    assert [sink.path for sink in sinks] == [path.replace(".rrd", "-1.rrd"), path.replace(".rrd", "-2.rrd")]
+    for sink in sinks:
+        sink.close()
 
 
 def test_schema_records_field_order_and_clock(tmp_path):
@@ -154,9 +163,20 @@ def test_every_action_survives_on_action_time(tmp_path):
     assert [_us(r, "action_time") for r in teleop] == [1 * US + 10, 1 * US + 20, 2 * US]
     assert [_us(r, "robot_time") for r in teleop] == [1 * US, 1 * US, 2 * US]
     assert [r["Scalars:scalars"] for r in teleop] == [[1.0], [2.0], [4.0]]
-    (shadow,) = rows["/action/policy/active"]
+    (shadow,) = rows["/action_active/policy"]
     assert shadow["Scalars:scalars"] == [0.0]
-    assert [r["Scalars:scalars"] for r in rows["/action/teleop/active"]] == [[1.0]] * 3
+    assert [r["Scalars:scalars"] for r in rows["/action_active/teleop"]] == [[1.0]] * 3
+
+
+def test_an_action_field_named_active_keeps_its_own_entity(tmp_path):
+    schema = RobotSchema.parse({"version": 2, "action": [{"name": "active", "dtype": "f32"}]})
+    sink = RrdSink(tmp_path)
+    sink.open(SessionInfo(**{**SESSION.__dict__, "schema": schema}))
+    sink.write_action(Action("default", {"active": 5.0}, 1 * US, "teleop", True))
+    sink.close()
+    rows = _read(sink.path)
+    assert [r["Scalars:scalars"] for r in rows["/action/teleop/active"]] == [[5.0]]
+    assert [r["Scalars:scalars"] for r in rows["/action_active/teleop"]] == [[1.0]]
 
 
 def test_keypoints_keep_payload_and_sender(tmp_path):

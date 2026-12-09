@@ -47,13 +47,13 @@ def ts(tick: int) -> int:
     return BASE_US + tick * TICK_US
 
 
-def _session(fields=FIELDS, cameras=("wrist",), state=None) -> SessionInfo:
+def _session(fields=FIELDS, cameras=("wrist",), stall_behavior="drop") -> SessionInfo:
     f32 = [{"name": n, "dtype": "f32"} for n in fields]
     schema = {
         "version": 2,
-        "state": f32 if state is None else state,
-        "action": f32,
-        "videos": [{"name": c, "codec": "h264"} for c in cameras],
+        "state": f32,
+        "action": [{"name": f"{n}_cmd", "dtype": "f32"} for n in fields],
+        "videos": [{"name": c, "codec": "h264", "stall_behavior": stall_behavior} for c in cameras],
     }
     return SessionInfo(
         session="lab",
@@ -66,18 +66,23 @@ def _session(fields=FIELDS, cameras=("wrist",), state=None) -> SessionInfo:
     )
 
 
-def _values(tick: int, fields=FIELDS) -> dict:
-    return {name: float(tick * 10 + i) for i, name in enumerate(fields)}
+def _values(tick: int, fields=FIELDS, suffix="") -> dict:
+    return {name + suffix: float(tick * 10 + i) for i, name in enumerate(fields)}
+
+
+def _commands(tick: int, fields=FIELDS) -> dict:
+    return _values(tick, fields, "_cmd")
 
 
 def _pixel(tick: int) -> int:
-    return (tick * 4) % 256
+    return (100 + tick * 4) % 256
 
 
 def _record(directory, *, ticks=40, frame_every=2, keypoints=(), jpeg_quality=95,
-            fields=FIELDS, cameras=("wrist",), shadow=False) -> str:
+            fields=FIELDS, cameras=("wrist",), shadow=False, stall_behavior="drop", reply_every=None) -> str:
+    """Actions answer the newest frame, or with `reply_every` every that many ticks."""
     sink = RrdSink(directory, jpeg_quality=jpeg_quality)
-    sink.open(_session(fields, cameras))
+    sink.open(_session(fields, cameras, stall_behavior))
     for tick in range(ticks):
         sink.write_state(State("default", _values(tick, fields), ts(tick)))
         anchor = tick - tick % frame_every
@@ -87,12 +92,13 @@ def _record(directory, *, ticks=40, frame_every=2, keypoints=(), jpeg_quality=95
                 sink.write_frame(camera, VideoFrameData(
                     width=W, height=H, data=pixels.tobytes(), timestamp_us=ts(tick),
                     source=Source.LIVE))
+        reply = anchor if reply_every is None else tick - tick % reply_every
         sink.write_action(Action(
-            group="default", values=_values(anchor, fields), timestamp_us=ts(tick) + 5_000,
-            sender="human", active=True, in_reply_to_ts_us=ts(anchor)))
+            group="default", values=_commands(reply, fields), timestamp_us=ts(tick) + 5_000,
+            sender="human", active=True, in_reply_to_ts_us=ts(reply)))
         if shadow:
             sink.write_action(Action(
-                group="default", values=_values(-1, fields), timestamp_us=ts(tick) + 6_000,
+                group="default", values=_commands(-1, fields), timestamp_us=ts(tick) + 6_000,
                 sender="policy", active=False, in_reply_to_ts_us=ts(anchor)))
     for tick, type_, payload in keypoints:
         sink.write_keypoint(Keypoint(type=type_, payload=payload, timestamp_us=ts(tick), sender="orchestrator"))
@@ -114,7 +120,7 @@ TAKES = [
 def test_schema_and_field_order(tmp_path):
     archive = read_archive(_record(tmp_path))
     assert archive.schema.state == FIELDS
-    assert archive.schema.action == FIELDS
+    assert archive.schema.action == [f"{n}_cmd" for n in FIELDS]
     assert archive.schema.cameras == ["wrist"]
 
 
@@ -144,7 +150,7 @@ def test_every_observation_is_a_row_with_the_newest_of_each_stream(tmp_path, jpe
         tick = (row.timestamp_us - BASE_US) // TICK_US
         anchor = tick - tick % 2
         assert row.state == _values(tick)
-        assert row.action == _values(anchor)
+        assert row.action == _commands(anchor)
         assert row.action_timestamp_us == ts(anchor + 1) + 5_000
         assert row.frames["wrist"].shape == (H, W, 3)
         assert abs(int(row.frames["wrist"].mean()) - _pixel(anchor)) <= 2
@@ -160,17 +166,31 @@ def test_inactive_actions_only_by_sender(tmp_path):
     assert all(not r.active for r in shadow)
 
 
-def test_stale_samples_keep_a_row_out(tmp_path):
-    archive = read_archive(_record(tmp_path, ticks=10, frame_every=6))
-    (episode,) = archive.episodes(EpisodeRule())
+def test_a_stale_camera_falls_to_its_stall_behavior(tmp_path):
+    # A frame every 6 ticks; a video waits two periods, 2 ticks, by default.
+    for stall_behavior, ticks, pixels in [
+        ("drop", [0, 1, 2, 6, 7, 8], {0: _pixel(0), 2: _pixel(0), 6: _pixel(6), 8: _pixel(6)}),
+        ("hold", list(range(10)), {3: _pixel(0), 9: _pixel(6)}),
+        ("omit", list(range(10)), {2: _pixel(0), 3: 0, 5: 0, 6: _pixel(6), 9: 0}),
+    ]:
+        path = _record(tmp_path / stall_behavior, ticks=10, frame_every=6, stall_behavior=stall_behavior, reply_every=1)
+        archive = read_archive(path)
+        (episode,) = archive.episodes(EpisodeRule())
+        rows = {(r.timestamp_us - BASE_US) // TICK_US: r for r in archive.rows(episode, Selection())}
+        assert list(rows) == ticks, stall_behavior
+        for tick, pixel in pixels.items():
+            assert abs(int(rows[tick].frames["wrist"].mean()) - pixel) <= 2, (stall_behavior, tick)
 
-    def ticks(selection):
-        return [(r.timestamp_us - BASE_US) // TICK_US for r in archive.rows(episode, selection)]
 
-    assert ticks(Selection(max_stale_us=0)) == [0, 6]
-    assert ticks(Selection(max_stale_us=TICK_US)) == [0, 1, 6, 7]
-    assert ticks(Selection(max_stale_us=10 * TICK_US)) == list(range(10))
-    assert ticks(Selection()) == [0, 1, 2, 6, 7, 8]
+def test_an_archive_with_no_view_says_what_to_name(tmp_path):
+    info = _session()
+    schema = {**json.loads(info.raw_schema), "views": []}
+    sink = RrdSink(tmp_path)
+    sink.open(SessionInfo(**{**info.__dict__, "schema": RobotSchema.parse(schema), "raw_schema": json.dumps(schema)}))
+    sink.close()
+    with pytest.raises(ValueError, match=r"declares no views; name a state group or camera.*\['default', 'wrist'\]"):
+        read_archive(sink.path)
+    assert read_archive(sink.path, "wrist").schema.view == "wrist"
 
 
 MULTI_RATE = {
@@ -276,7 +296,7 @@ def test_lerobotv3_round_trip(tmp_path):
         tick = int(state[0]) // 10
         anchor = tick - tick % 2
         np.testing.assert_array_equal(state, list(_values(tick).values()))
-        np.testing.assert_array_equal(action, list(_values(anchor).values()))
+        np.testing.assert_array_equal(action, list(_commands(anchor).values()))
         # Video is lossy; the frame only has to be the right tick's.
         pixel = float(item["observation.images.wrist"].mean()) * 255
         assert abs(pixel - _pixel(anchor)) <= 4

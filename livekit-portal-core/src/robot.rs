@@ -16,10 +16,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use livekit_portal_wire::{
-    GroupKind, RobotSchema, decode_action, parse_track_name, schema_name, track_name,
+    DeclaredRpcs, GroupKind, RobotSchema, Rpc, decode_action, parse_track_name, schema_name,
+    track_name,
 };
 
-use crate::base::Base;
+use crate::base::{Base, add_rpc};
 use crate::error::{PortalError, PortalResult};
 use crate::groups::{GroupSender, Pack};
 use crate::io::{
@@ -33,7 +34,7 @@ use crate::sync::{min_gap_us, too_soon};
 use crate::types::{Action, Options, Role, Values, to_values};
 
 pub struct RobotInit {
-    /// Stored for other peers as written.
+    /// Stored for other peers as written, with the RPCs declared in code added.
     pub yaml: String,
     pub options: Options,
 }
@@ -75,6 +76,8 @@ struct WaitingRpc {
 
 pub struct RobotCore<F> {
     pub(crate) base: Base<F>,
+    written: String,
+    /// As stored: `written` with the RPCs declared in code.
     yaml: Arc<str>,
     schema: Arc<RobotSchema>,
     schema_name: String,
@@ -94,7 +97,7 @@ pub struct RobotCore<F> {
 impl<F> RobotCore<F> {
     pub fn new(init: RobotInit) -> PortalResult<Self> {
         let RobotInit { yaml, options } = init;
-        let schema = RobotSchema::parse(&yaml)?;
+        let schema = RobotSchema::parse_written(&yaml)?;
         for group in schema.state.iter().chain(&schema.action) {
             if group.payload_len() > 1200 {
                 log::warn!(
@@ -109,7 +112,8 @@ impl<F> RobotCore<F> {
             base: Base::new(Role::Robot, options),
             schema_name: schema_name(&yaml),
             state: GroupSender::new(&schema.state),
-            yaml: yaml.into(),
+            yaml: yaml.as_str().into(),
+            written: yaml,
             schema: Arc::new(schema),
             video_sent_us: HashMap::new(),
             latest_actions: HashMap::new(),
@@ -121,6 +125,19 @@ impl<F> RobotCore<F> {
 
     pub fn schema(&self) -> &Arc<RobotSchema> {
         &self.schema
+    }
+
+    pub fn declare_rpc(&mut self, rpc: Rpc) -> PortalResult<()> {
+        if self.base.rpcs_sealed {
+            return Err(PortalError::RpcAfterConnect);
+        }
+        let rpcs = add_rpc(&self.schema.rpcs, rpc)?;
+        let yaml = DeclaredRpcs { written: &self.written, role: Role::Robot, rpcs: &rpcs };
+        let yaml = yaml.stored_yaml();
+        self.schema = Arc::new(RobotSchema::parse(&yaml)?);
+        self.schema_name = schema_name(&yaml);
+        self.yaml = yaml.into();
+        Ok(())
     }
 
     pub fn yaml(&self) -> &Arc<str> {

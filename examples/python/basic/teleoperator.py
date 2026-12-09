@@ -19,7 +19,7 @@ async def main() -> None:
 
     # The robot ignores everyone until someone takes control.
     await op.set_active_operator(op.identity)
-    await op.perform_rpc("say", payload="hello")
+    await robot.call("say", text="hello")
 
     rate = int(view.rate)
     async for i in ticks(rate, settings.duration):

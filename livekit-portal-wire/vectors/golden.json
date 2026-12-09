@@ -1,72 +1,72 @@
 {
-  "frame_encoding": "portal-packed/1",
   "protocol_version": "4",
+  "schema_id": {
+    "name": "portal/fba6b96e881c02c2",
+    "encoding": "portal-yaml/2"
+  },
+  "frame_encoding": "portal-packed/1",
+  "yaml_file": "robot.yaml",
   "samples": [
     {
-      "group": "arm.left",
-      "in_reply_to_us": null,
       "kind": "state",
-      "payload_hex": "0000003f0000a0bf",
+      "group": "arm.left",
       "track": "portal.state.arm.left",
+      "in_reply_to_us": null,
       "values": {
         "j1": 0.5,
         "j2": -1.25
-      }
+      },
+      "payload_hex": "0000003f0000a0bf"
     },
     {
-      "group": "base",
-      "in_reply_to_us": null,
       "kind": "state",
-      "payload_hex": "000000000000f03f000000000000e0bf",
+      "group": "base",
       "track": "portal.state.base",
+      "in_reply_to_us": null,
       "values": {
         "vx": 1.0,
         "wz": -0.5
-      }
+      },
+      "payload_hex": "000000000000f03f000000000000e0bf"
     },
     {
-      "group": "io",
-      "in_reply_to_us": null,
       "kind": "state",
-      "payload_hex": "01c8f9409c90eefeff005ed0b280ff00002040",
+      "group": "io",
       "track": "portal.state.io",
+      "in_reply_to_us": null,
       "values": {
-        "counter": 3000000000.0,
         "estop": 1.0,
         "led": 200.0,
-        "offset": -70000.0,
-        "temp": -128.0,
-        "ticks": 40000.0,
         "trim": -7.0,
+        "ticks": 40000.0,
+        "offset": -70000.0,
+        "counter": 3000000000.0,
+        "temp": -128.0,
         "volts": 2.5
-      }
+      },
+      "payload_hex": "01c8f9409c90eefeff005ed0b280ff00002040"
     },
     {
+      "kind": "action",
       "group": "arm.left",
+      "track": "portal.action.arm.left",
       "in_reply_to_us": null,
-      "kind": "action",
-      "payload_hex": "00000000000000000000803e0000403f",
-      "track": "portal.action.arm.left",
       "values": {
         "j1_cmd": 0.25,
         "j2_cmd": 0.75
-      }
+      },
+      "payload_hex": "00000000000000000000803e0000403f"
     },
     {
-      "group": "arm.left",
-      "in_reply_to_us": 1700000000123456,
       "kind": "action",
-      "payload_hex": "40222018240a06000000803e0000403f",
+      "group": "arm.left",
       "track": "portal.action.arm.left",
+      "in_reply_to_us": 1700000000123456,
       "values": {
         "j1_cmd": 0.25,
         "j2_cmd": 0.75
-      }
+      },
+      "payload_hex": "40222018240a06000000803e0000403f"
     }
-  ],
-  "schema_id": {
-    "encoding": "portal-yaml/2",
-    "name": "portal/64ed8886865a8150"
-  },
-  "yaml_file": "robot.yaml"
+  ]
 }

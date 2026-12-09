@@ -20,27 +20,34 @@ import json
 
 import pytest
 
-from livekit.portal import CodeEnvironment, Operator
+from livekit.portal import CodeEnvironment, Operator, Robot
 from livekit.portal._code_environment import serve_mcp
 
 from .conftest import FOREVER_MS, URL, group, schema, wait_for
 
 
-MOVE_TO = {
-    "name": "move_to",
-    "params": {
-        "type": "object",
-        "properties": {"x": {"type": "number"}, "y": {"type": "number"}},
-        "required": ["x", "y"],
-    },
-    "meta": {"description": "Move the end effector to (x, y), metres."},
-}
 ROBOT = schema(
     [group("arm", {"j": "f32"}, rate=100)],
     [group("arm", {"a": "f32"}, rate=100, max_age_ms=FOREVER_MS)],
-    rpcs=[MOVE_TO, {"name": "home"}],
 )
-POLICY = {"version": 2, "role": "operator", "rpcs": [{"name": "run_task", "meta": {"description": "Run a task."}}]}
+
+
+def _declare(robot: Robot) -> None:
+    @robot.rpc
+    def move_to(x: float, y: float) -> str:
+        """Move the end effector to (x, y), metres."""
+        return f"move_to:{x},{y}"
+
+    @robot.rpc
+    def home() -> str:
+        return "home"
+
+    async def nap(seconds: float) -> str:
+        await asyncio.sleep(seconds)
+        return "awake"
+
+    robot.rpc(name="patient", timeout=2.5)(nap)
+    robot.rpc(name="hasty", timeout=1)(nap)
 
 
 @pytest.fixture
@@ -50,6 +57,7 @@ async def env(pair):
         return 2 * x
 
     pair.schema = ROBOT
+    pair.declare = _declare
     await pair.start_robot()
     environment = CodeEnvironment(tools=[double], context=["The gripper is fragile."])
     await environment.connect(URL, pair.token("agent"))
@@ -100,19 +108,30 @@ async def test_an_error_comes_back_as_a_traceback(env):
 
 async def test_the_robots_rpcs_are_functions(env):
     called = await env.run_code("send_output(await robot.move_to(x=0.2, y=0.1))\nprint(await robot.home())")
-    assert _values(called) == [("text", 'move_to:{"x": 0.2, "y": 0.1}'), ("text", "home:")]
+    assert _values(called) == [("text", "move_to:0.2,0.1"), ("text", "home")]
     (missing,) = (await env.run_code("await robot.move_to(x=0.2)")).outputs
     assert "TypeError: move_to() missing required argument 'y'" in missing.value
     (unknown,) = (await env.run_code("await robot.fly()")).outputs
-    assert "declares no RPC 'fly'; it declares: move_to, home" in unknown.value
+    assert "declares no RPC 'fly'; it declares: move_to, home, patient, hasty" in unknown.value
     described = await env.run_code("print(robot.move_to.__doc__)\nprint(dir(robot))")
     assert described.outputs[0].value == "Move the end effector to (x, y), metres."
-    assert described.outputs[-1].value == "['home', 'move_to']"
+    assert described.outputs[-1].value == "['hasty', 'home', 'move_to', 'patient']"
+
+
+async def test_an_rpc_waits_its_declared_timeout(env):
+    assert _values(await env.run_code("print(await robot.patient(seconds=1.5))")) == [("text", "awake")]
+    (timed_out,) = (await env.run_code("await robot.hasty(seconds=1.5)")).outputs
+    assert timed_out.type == "error" and "timeout" in timed_out.value.lower()
 
 
 async def test_another_operators_rpcs_are_functions(env, pair):
-    policy = Operator(schema=POLICY)
-    policy.register_rpc_method("run_task", lambda data: f"ran:{data.payload}")
+    policy = Operator()
+
+    @policy.rpc
+    def run_task(prompt: str) -> str:
+        """Run a task."""
+        return f"ran:{prompt}"
+
     await pair.add(policy, "policy")
     code = """
 policy = await operator.find_operator_participant("policy")
@@ -121,8 +140,8 @@ print(list(operators), await operators["policy"].run_task(prompt="cup"))
 """
     described, printed = (await env.run_code(code)).outputs
     assert described.value["identity"] == "policy"
-    assert described.value["schema"]["rpcs"]["run_task"]["meta"] == {"description": "Run a task."}
-    assert printed.value == """['policy'] ran:{"prompt": "cup"}"""
+    assert described.value["schema"]["rpcs"]["run_task"]["description"] == "Run a task."
+    assert printed.value == "['policy'] ran:cup"
 
 
 async def test_the_code_drives_and_observes_the_robot(env, pair):

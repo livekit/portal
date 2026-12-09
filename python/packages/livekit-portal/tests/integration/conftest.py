@@ -23,7 +23,7 @@ import datetime
 import os
 import pathlib
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import numpy as np
 import pytest
@@ -133,6 +133,8 @@ class Pair:
         self.room = new_room()
         self.schema: Any = BASIC
         self.robot_kwargs: dict = {}
+        # Declares the robot's RPCs, before it connects.
+        self.declare: Optional[Callable[[Robot], None]] = None
         self.operator_kwargs: dict = {}
         self.robot: Optional[Robot] = None
         self.operator: Optional[Operator] = None
@@ -147,8 +149,8 @@ class Pair:
             await self.robot.disconnect()
         robot = Robot(self.schema if schema is None else schema, **{**self.robot_kwargs, **kwargs})
         self._peers.append(robot)
-        for rpc in robot.get_schema().rpcs:
-            robot.register_rpc_method(rpc, lambda data, rpc=rpc: f"{rpc}:{data.payload}")
+        if self.declare is not None:
+            self.declare(robot)
         await robot.connect(URL, self.token("robot"))
         self.robot = robot
         return robot

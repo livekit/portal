@@ -37,7 +37,7 @@ export interface PortalOptions {
 
 /** An operator's or observer's schemas, as YAML text. Both optional. */
 export interface Schemas {
-  /** This peer's own schema (`role:`, `meta`, `rpcs`), stored in the room for others to read. */
+  /** This peer's own schema (`role:`, `meta`), stored in the room for others to read. */
   schema?: string;
   /** The robot this peer expects: one whose wire format differs is rejected. */
   robotSchema?: string;

@@ -18,7 +18,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use livekit_portal_core::error::{PortalError, PortalResult};
-use livekit_portal_core::types::{Action, Options, Values};
+use livekit_portal_core::types::{Action, Options, Values, VideoFrameData};
 use livekit_portal_core::{
     PortalCore, RobotCore, RobotInit, RobotSchema, SendState, SendVideoFrame,
 };
@@ -27,8 +27,6 @@ use crate::peer::Peer;
 
 pub struct Robot {
     peer: Peer,
-    schema: Arc<RobotSchema>,
-    yaml: Arc<str>,
 }
 
 impl Deref for Robot {
@@ -43,8 +41,7 @@ impl Robot {
     /// `yaml` is the robot's schema, stored in the room at connect.
     pub fn new(yaml: impl Into<String>, options: Options) -> PortalResult<Self> {
         let core = RobotCore::new(RobotInit { yaml: yaml.into(), options })?;
-        let (schema, yaml) = (core.schema().clone(), core.yaml().clone());
-        Ok(Self { peer: Peer::new(PortalCore::Robot(core)), schema, yaml })
+        Ok(Self { peer: Peer::new(PortalCore::Robot(core)) })
     }
 
     pub fn from_file(path: impl AsRef<Path>, options: Options) -> PortalResult<Self> {
@@ -56,13 +53,18 @@ impl Robot {
         Self::new(yaml, options)
     }
 
-    pub fn schema(&self) -> &Arc<RobotSchema> {
-        &self.schema
+    /// With the RPCs declared so far.
+    pub fn schema(&self) -> Arc<RobotSchema> {
+        self.robot_core(|robot| robot.schema().clone())
     }
 
-    /// The schema as written, comments included.
-    pub fn raw_schema(&self) -> &str {
-        &self.yaml
+    /// The schema as stored: as written, comments included, with the RPCs declared so far.
+    pub fn raw_schema(&self) -> Arc<str> {
+        self.robot_core(|robot| robot.yaml().clone())
+    }
+
+    fn robot_core<T>(&self, f: impl FnOnce(&RobotCore<VideoFrameData>) -> T) -> T {
+        self.shared.with_core(|core, _| f(core.robot().expect("a robot's core")))
     }
 
     /// `values` may span several groups; each group whose fields are all

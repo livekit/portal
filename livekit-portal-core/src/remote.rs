@@ -55,7 +55,7 @@ pub struct RemoteInit {
     pub role: Role,
     /// A robot whose groups or fields differ from this is rejected instead of misread.
     pub expected_yaml: Option<String>,
-    /// This peer's own schema: `meta` and `rpcs`.
+    /// This peer's own schema, `meta` only: RPCs are declared in code.
     pub own_yaml: Option<String>,
     pub options: Options,
 }
@@ -78,7 +78,7 @@ struct Live<F> {
 
 pub struct RemoteCore<F> {
     pub(crate) base: Base<F>,
-    expected: Option<RobotSchema>,
+    expected: Option<Box<RobotSchema>>,
     live: Option<Live<F>>,
     /// The robot and the schema name it announces.
     announced: Option<(PeerId, String)>,
@@ -100,7 +100,7 @@ impl<F: FramePayload> RemoteCore<F> {
         if role == Role::Robot {
             return Err(PortalError::WrongRole(role));
         }
-        let expected = expected_yaml.as_deref().map(RobotSchema::parse).transpose()?;
+        let expected = expected_yaml.as_deref().map(RobotSchema::parse).transpose()?.map(Box::new);
         let mut base = Base::new(role, options);
         base.own_schema = own_yaml.map(|yaml| OwnSchema::parse(yaml, role)).transpose()?;
         Ok(Self {

@@ -86,6 +86,7 @@ views:
 | `observation_sync: false` | `views: []`. |
 | `state_reliable`, `action_reliable` | Gone. State and actions are lossy. Send what must arrive over [RPC](reference/api.md#rpc). |
 | `raw`, `png`, `mjpeg` video | Gone. Video is WebRTC only: `h264`, `vp8`, `vp9`, `av1`, `h265`. |
+| `rpcs:`, `agent_callable` | Gone: a `rpcs:` section is an error. RPCs are declared in code with `@robot.rpc`, and every one is offered to agents. To keep one from an agent, pass it a subset of `get_rpc_tools()`. |
 
 - The shortest port keeps the flat lists and deletes the removed keys. The
   fields form one group named `default` at 30 Hz, with one view named `default`.
@@ -94,8 +95,6 @@ views:
 - A view may name its `tick`: the entry of `include` that times its
   observations. The default is the first state group.
 - `stall_behavior` is rejected on an action group.
-- Every RPC under `rpcs:` is offered to agents as a tool. There is no
-  `agent_callable` key.
 
 See [Schema](reference/schema.md) and [Tuning](05-tuning.md).
 
@@ -191,6 +190,11 @@ robot first. See [Recording](04-recording.md).
 | `raw_values`, `raw_state` | Gone. Values are typed. |
 | `on_drop(cb)` with a list of state dicts | `on_observation_dropped(cb)` with an `ObservationDrop`: `view`, `timestamp_us`, `stream`. |
 | `sync.states_dropped`, `stale_observations_emitted`, `match_delta_us_*`, the `buffers` group | `sync.observations_dropped`, `held_observations_emitted`, `sample_age_us_*`. See [Metrics](reference/api.md#metrics). |
+| `register_rpc_method(name, handler)`, `unregister_rpc_method` | `@peer.rpc` on a type-hinted function, before `connect`. In Rust, `register_rpc(RpcMethod { .. })`. See [RPC](reference/api.md#rpc). |
+| A handler taking `RpcInvocationData` and returning a string | Keyword arguments checked against the type hints; the return value is sent as JSON. A parameter typed `RpcInvocationData` still gets the call. |
+| `perform_rpc(name, json.dumps(args), destination=...)` | `participant.call(name, **args)`, which parses the reply. `perform_rpc` stays for raw text. |
+| `RpcError.Error(code, message, data)` | `RpcError(code, message, data=None)`. |
+| `PortalError.RpcWithoutHandler` | Gone: a declared RPC always has its handler. |
 
 ## 8. Re-record before converting
 

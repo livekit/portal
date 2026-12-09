@@ -46,24 +46,33 @@ telemetry:
   - { name: battery, dtype: f32 }
 views:
   - { name: policy, rate: 10, include: [arm, base] }
-rpcs:
-  - name: home
-    params: { type: object, properties: { speed: { type: number } } }
-    meta: { description: "Go home." }
-  - name: calibrate
 """
+
+
+def _declare(robot) -> None:
+    @robot.rpc
+    def home(speed: float = 1.0) -> str:
+        """Go home."""
+        return f"home:{speed}"
+
+    @robot.rpc
+    def calibrate() -> None:
+        pass
 
 
 async def test_the_schema_is_fetched_from_the_room(pair):
     pair.schema = YAML
+    pair.declare = _declare
     await pair.start()
     found = pair.found
 
     assert found.identity == "robot"
-    assert found.get_raw_schema() == YAML, "comments and all"
+    raw = found.get_raw_schema()
+    assert raw == pair.robot.get_raw_schema() and raw.startswith(YAML), "comments and all"
     assert found.get_schema() == pair.robot.get_schema()
     assert found.get_schema().state["arm"].fields["j1"].meta == {"unit": "rad"}
-    assert found.schema_name == ffi.schema_name(YAML)
+    assert list(found.get_schema().rpcs) == ["home", "calibrate"]
+    assert found.schema_name == ffi.schema_name(raw)
     assert pair.operator.get_robot_participant() is found
     assert pair.operator.get_views() == [View("policy", 10.0, ["arm", "base"])]
     assert pair.operator.is_time_synced()
@@ -71,6 +80,7 @@ async def test_the_schema_is_fetched_from_the_room(pair):
 
 async def test_declared_rpcs_become_tools(pair, monkeypatch):
     pair.schema = YAML
+    pair.declare = _declare
     await pair.start()
     # A stand-in for `livekit.agents.function_tool`, which is not installed.
     agents = types.ModuleType("livekit.agents")
@@ -78,7 +88,7 @@ async def test_declared_rpcs_become_tools(pair, monkeypatch):
     monkeypatch.setitem(sys.modules, "livekit.agents", agents)
     (spec, call), _ = pair.found.get_rpc_tools()
     assert spec["name"] == "home"
-    assert await call({"speed": 2}) == 'home:{"speed": 2}'
+    assert await call({"speed": 2}) == '"home:2.0"'
 
 
 @pytest.mark.parametrize(
@@ -104,7 +114,6 @@ OFF_THE_WIRE = [
     ("rate: 50", "rate: 25"),
     ("meta: { unit: rad }", "meta: { unit: deg }"),
     ("  - { name: policy, rate: 10, include: [arm, base] }", "  - { name: mine, rate: 1, include: [arm] }"),
-    ("  - name: calibrate\n", ""),
 ]
 
 

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -27,7 +28,10 @@ pub const DEFAULT_VIEW: &str = "default";
 const DEFAULT_GROUP: &str = "default";
 const DEFAULT_RATE: f64 = 30.0;
 const MAX_TRACK_NAME_LEN: usize = 256;
-const RESERVED_RPC_PREFIX: &str = "portal.";
+pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_RPC_NAME_LEN: usize = 64;
+const NO_RPCS_SECTION: &str = "`rpcs` is not a schema section: declare RPCs in code, with the \
+     `rpc` decorator in Python or `register_rpc` in Rust";
 
 /// Free-form data Portal carries and never reads.
 pub type Meta = serde_json::Map<String, serde_json::Value>;
@@ -170,12 +174,81 @@ impl View {
     }
 }
 
+/// An RPC a peer declared in code. Its schema as stored lists it under `rpcs`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rpc {
     pub name: String,
-    /// JSON Schema of the payload.
-    pub params: Option<serde_json::Value>,
-    pub meta: Meta,
+    pub description: String,
+    /// JSON Schema of the payload, a JSON object of the arguments.
+    pub params: serde_json::Value,
+    /// How long a caller waits for the reply.
+    pub timeout: Duration,
+    /// Any caller but the active operator is refused.
+    pub active_operator_only: bool,
+}
+
+impl Rpc {
+    pub fn validate(&self) -> Result<(), String> {
+        let name = &self.name;
+        let allowed = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+        if name.is_empty() || name.len() > MAX_RPC_NAME_LEN || !name.chars().all(allowed) {
+            return Err(format!(
+                "RPC name `{name}`: use letters, digits, `_` and `-`, at most {MAX_RPC_NAME_LEN}"
+            ));
+        }
+        if !self.params.is_object() {
+            return Err(format!("RPC `{name}`: `params` must be a JSON Schema object"));
+        }
+        if self.timeout.is_zero() {
+            return Err(format!("RPC `{name}`: `timeout` must be above 0"));
+        }
+        Ok(())
+    }
+
+    /// Its entry under `rpcs`, every key written.
+    pub fn to_json(&self) -> serde_json::Value {
+        let secs = self.timeout.as_secs_f64();
+        // Whole seconds are written as an integer, as a person would.
+        let timeout = match self.timeout.subsec_nanos() {
+            0 => serde_json::json!(self.timeout.as_secs()),
+            _ => serde_json::json!(secs),
+        };
+        serde_json::json!({
+            "name": self.name,
+            "description": self.description,
+            "params": self.params,
+            "timeout": timeout,
+            "active_operator_only": self.active_operator_only,
+        })
+    }
+}
+
+/// A peer's schema as written, and the RPCs it declared in code.
+pub struct DeclaredRpcs<'a> {
+    pub written: &'a str,
+    pub role: Role,
+    pub rpcs: &'a [Rpc],
+}
+
+impl DeclaredRpcs<'_> {
+    /// The schema as stored: as written, with the RPCs appended, one JSON line each.
+    pub fn stored_yaml(&self) -> String {
+        if self.rpcs.is_empty() {
+            return self.written.to_string();
+        }
+        let mut yaml = self.written.to_string();
+        if !yaml.is_empty() && !yaml.ends_with('\n') {
+            yaml.push('\n');
+        }
+        yaml.push_str(&format!(
+            "\n# Added by Portal from the {}'s code.\nrpcs:\n",
+            self.role.name()
+        ));
+        for rpc in self.rpcs {
+            yaml.push_str(&format!("  - {}\n", rpc.to_json()));
+        }
+        yaml
+    }
 }
 
 /// Whose schema it is. Every schema names it, so one passed in the wrong place fails at once.
@@ -232,8 +305,16 @@ pub struct RobotSchema {
 }
 
 impl RobotSchema {
+    /// A robot's schema as stored, RPCs included.
     pub fn parse(yaml: &str) -> Result<Self, SchemaError> {
         let raw = parse_raw(yaml)?;
+        check_role(raw.role, &[Role::Robot])?;
+        Self::try_from(raw)
+    }
+
+    /// A robot's schema as written for it: its RPCs are declared in code.
+    pub fn parse_written(yaml: &str) -> Result<Self, SchemaError> {
+        let raw = written(parse_raw(yaml)?)?;
         check_role(raw.role, &[Role::Robot])?;
         Self::try_from(raw)
     }
@@ -330,7 +411,7 @@ impl RobotSchema {
             "telemetry": self.telemetry.iter().map(field).collect::<Vec<_>>(),
             "videos": self.videos.iter().map(video).collect::<Vec<_>>(),
             "views": self.views.iter().map(view).collect::<Vec<_>>(),
-            "rpcs": self.rpcs.iter().map(rpc_json).collect::<Vec<_>>(),
+            "rpcs": self.rpcs.iter().map(Rpc::to_json).collect::<Vec<_>>(),
         })
     }
 
@@ -350,8 +431,17 @@ pub struct ParticipantSchema {
 }
 
 impl ParticipantSchema {
+    /// As written for an operator or observer: its RPCs are declared in code.
+    pub fn parse_written(yaml: &str) -> Result<Self, SchemaError> {
+        Self::from_raw(written(parse_raw(yaml)?)?)
+    }
+
+    /// As stored, RPCs included.
     pub fn parse(yaml: &str) -> Result<Self, SchemaError> {
-        let raw = parse_raw(yaml)?;
+        Self::from_raw(parse_raw(yaml)?)
+    }
+
+    fn from_raw(raw: RawConfig) -> Result<Self, SchemaError> {
         let role = check_role(raw.role, &[Role::Operator, Role::Observer])?;
         let robot_only = [
             ("state", raw.state.is_empty()),
@@ -363,17 +453,15 @@ impl ParticipantSchema {
         if let Some((section, _)) = robot_only.into_iter().find(|(_, absent)| !absent) {
             return invalid(format!(
                 "it has a `{section}` section, which only a robot's schema may have; an operator's \
-                 or observer's schema holds `meta` and `rpcs`. To check the robot this peer \
-                 expects, pass the file as the robot schema instead"
+                 or observer's schema holds only `meta`. To check the robot this peer expects, \
+                 pass the file as the robot schema instead"
             ));
         }
-        let rpcs: Vec<Rpc> = raw.rpcs.into_iter().map(Rpc::try_from).collect::<Result<_, _>>()?;
-        check_unique(rpcs.iter().map(|r| &r.name), "rpcs")?;
-        Ok(Self { role, meta: raw.meta, rpcs })
+        Ok(Self { role, meta: raw.meta, rpcs: rpcs(raw.rpcs)? })
     }
 
     pub fn to_json(&self) -> serde_json::Value {
-        let rpcs: Vec<_> = self.rpcs.iter().map(rpc_json).collect();
+        let rpcs: Vec<_> = self.rpcs.iter().map(Rpc::to_json).collect();
         let (version, role) = (SCHEMA_VERSION, self.role.name());
         serde_json::json!({ "version": version, "role": role, "meta": self.meta, "rpcs": rpcs })
     }
@@ -383,21 +471,30 @@ impl ParticipantSchema {
     }
 }
 
-fn rpc_json(rpc: &Rpc) -> serde_json::Value {
-    serde_json::json!({ "name": rpc.name, "params": rpc.params, "meta": rpc.meta })
-}
-
 fn rpc_tools(rpcs: &[Rpc]) -> serde_json::Value {
     let tools = rpcs.iter().map(|rpc| {
-        let description = rpc.meta.get("description").and_then(|d| d.as_str()).unwrap_or("");
-        let empty = serde_json::json!({ "type": "object", "properties": {} });
         serde_json::json!({
             "name": rpc.name,
-            "description": description,
-            "parameters": rpc.params.clone().unwrap_or(empty),
+            "description": rpc.description,
+            "parameters": rpc.params,
         })
     });
     serde_json::Value::Array(tools.collect())
+}
+
+/// Only Portal writes `rpcs`, from the RPCs declared in code.
+fn written(raw: RawConfig) -> Result<RawConfig, SchemaError> {
+    match raw.rpcs {
+        Some(_) => invalid(NO_RPCS_SECTION.to_string()),
+        None => Ok(raw),
+    }
+}
+
+fn rpcs(raw: Option<Vec<RawRpc>>) -> Result<Vec<Rpc>, SchemaError> {
+    let rpcs: Vec<Rpc> =
+        raw.unwrap_or_default().into_iter().map(Rpc::try_from).collect::<Result<_, _>>()?;
+    check_unique(rpcs.iter().map(|r| &r.name), "rpcs")?;
+    Ok(rpcs)
 }
 
 fn parse_raw(yaml: &str) -> Result<RawConfig, SchemaError> {
@@ -466,7 +563,7 @@ struct RawConfig {
     #[serde(default)]
     views: Option<Vec<View>>,
     #[serde(default)]
-    rpcs: Vec<RawRpc>,
+    rpcs: Option<Vec<RawRpc>>,
 }
 
 /// A group, or a bare field of the flat form.
@@ -507,9 +604,13 @@ struct RawVideo {
 #[serde(deny_unknown_fields)]
 struct RawRpc {
     name: String,
-    params: Option<serde_json::Value>,
     #[serde(default)]
-    meta: Meta,
+    description: String,
+    params: Option<serde_json::Value>,
+    /// Seconds.
+    timeout: Option<f64>,
+    #[serde(default)]
+    active_operator_only: bool,
 }
 
 impl TryFrom<RawConfig> for RobotSchema {
@@ -523,10 +624,9 @@ impl TryFrom<RawConfig> for RobotSchema {
             telemetry: fields("telemetry", raw.telemetry)?,
             videos: raw.videos.into_iter().map(Video::try_from).collect::<Result<_, _>>()?,
             views: Vec::new(),
-            rpcs: raw.rpcs.into_iter().map(Rpc::try_from).collect::<Result<_, _>>()?,
+            rpcs: rpcs(raw.rpcs)?,
         };
         check_unique(config.videos.iter().map(|v| &v.name), "videos")?;
-        check_unique(config.rpcs.iter().map(|r| &r.name), "rpcs")?;
         if let Some(video) = config.videos.iter().find(|v| config.state_group(&v.name).is_some()) {
             return invalid(format!(
                 "'{}' names both a camera and a state group; a view could not tell them apart",
@@ -697,17 +797,23 @@ impl TryFrom<RawRpc> for Rpc {
     type Error = SchemaError;
 
     fn try_from(raw: RawRpc) -> Result<Self, SchemaError> {
-        check_name(&raw.name, "rpc")?;
-        if raw.name.starts_with(RESERVED_RPC_PREFIX) {
-            return invalid(format!(
-                "rpc '{}': names starting with `portal.` are reserved",
-                raw.name
-            ));
-        }
-        if raw.params.as_ref().is_some_and(|p| !p.is_object()) {
-            return invalid(format!("rpc '{}': `params` must be a JSON Schema object", raw.name));
-        }
-        Ok(Rpc { name: raw.name, params: raw.params, meta: raw.meta })
+        let timeout = match raw.timeout {
+            None => DEFAULT_RPC_TIMEOUT,
+            Some(secs) => Duration::try_from_secs_f64(secs).map_err(|_| {
+                SchemaError::Invalid(format!("RPC `{}`: `timeout` must be above 0", raw.name))
+            })?,
+        };
+        let rpc = Rpc {
+            name: raw.name,
+            description: raw.description,
+            params: raw
+                .params
+                .unwrap_or_else(|| serde_json::json!({ "type": "object", "properties": {} })),
+            timeout,
+            active_operator_only: raw.active_operator_only,
+        };
+        rpc.validate().map_err(SchemaError::Invalid)?;
+        Ok(rpc)
     }
 }
 
@@ -785,8 +891,10 @@ views:
 
 rpcs:
   - name: move_to
+    description: "Move the end effector to (x, y), metres."
     params: { type: object, properties: { x: { type: number }, y: { type: number } } }
-    meta: { description: "Move the end effector to (x, y), metres." }
+    timeout: 2.5
+    active_operator_only: true
   - name: set_joint_limits
 "#;
 
@@ -812,8 +920,13 @@ rpcs:
         assert_eq!(config.view("nav").unwrap().include, ["base", "front"]);
 
         let move_to = &config.rpcs[0];
-        assert_eq!(move_to.params.as_ref().unwrap()["type"], "object");
-        assert!(config.rpcs[1].params.is_none());
+        assert_eq!(move_to.params["properties"]["x"]["type"], "number");
+        assert_eq!(move_to.timeout, Duration::from_millis(2500));
+        assert!(move_to.active_operator_only);
+        let limits = &config.rpcs[1];
+        assert_eq!(limits.params, serde_json::json!({ "type": "object", "properties": {} }));
+        assert_eq!((limits.timeout, limits.active_operator_only), (DEFAULT_RPC_TIMEOUT, false));
+        assert_eq!(limits.description, "");
     }
 
     #[test]
@@ -877,8 +990,11 @@ rpcs:
             ),
             ("version: 2\nrole: robot\nvideos:\n  - { name: cam, codec: mjpeg }\n".to_string(), "unknown variant `mjpeg`, expected one of h264, vp8"),
             ("version: 2\nrole: robot\nvideos:\n  - { name: cam, codec: h264, width: 640 }\n".to_string(), "`width` and `height` together"),
-            ("version: 2\nrole: robot\nrpcs:\n  - { name: portal.x }\n".to_string(), "reserved"),
+            ("version: 2\nrole: robot\nrpcs:\n  - { name: portal.x }\n".to_string(), "RPC name `portal.x`: use letters"),
             ("version: 2\nrole: robot\nrpcs:\n  - { name: go, params: 3 }\n".to_string(), "JSON Schema object"),
+            ("version: 2\nrole: robot\nrpcs:\n  - { name: go, timeout: 0 }\n".to_string(), "`timeout` must be above 0"),
+            ("version: 2\nrole: robot\nrpcs:\n  - { name: go, timeout: -1 }\n".to_string(), "`timeout` must be above 0"),
+            ("version: 2\nrole: robot\nrpcs:\n  - { name: go, meta: {} }\n".to_string(), "unknown field `meta`"),
             (group("{ group: g, max_age_m: 5, fields: [{ name: a, dtype: u8 }] }"), "max_age_m"),
             ("version: 2\nrole: robot\nobservation_sync: true\n".to_string(), "observation_sync"),
             (
@@ -933,12 +1049,12 @@ rpcs:
     }
 
     #[test]
-    fn a_participant_schema_is_meta_and_rpcs() {
-        let yaml = "version: 2\nrole: operator\nmeta: { description: policy }\nrpcs:\n  - { name: run_task, meta: { description: Run. } }\n";
+    fn a_participant_schema_is_meta_and_its_stored_rpcs() {
+        let yaml = "version: 2\nrole: operator\nmeta: { description: policy }\nrpcs:\n  - { name: run_task, description: Run. }\n";
         let schema = ParticipantSchema::parse(yaml).unwrap();
         assert_eq!((schema.role, &schema.meta["description"]), (Role::Operator, &"policy".into()));
         assert_eq!(schema.rpc_tools()[0]["name"], "run_task");
-        assert_eq!(schema.to_json()["rpcs"][0]["meta"]["description"], "Run.");
+        assert_eq!(schema.to_json()["rpcs"][0]["description"], "Run.");
         assert_eq!(
             ParticipantSchema::parse("version: 2\nrole: observer\n").unwrap().role,
             Role::Observer
@@ -958,7 +1074,7 @@ rpcs:
                 "version: 2\nrole: operator\nrpcs:\n  - { name: go }\n  - { name: go }\n",
                 "'go' is declared twice",
             ),
-            ("version: 2\nrole: operator\nrpcs:\n  - { name: portal.x }\n", "reserved"),
+            ("version: 2\nrole: operator\nrpcs:\n  - { name: portal.x }\n", "use letters, digits"),
             ("version: 2\n", "`role` is missing: add `role: operator` or `role: observer`"),
             (
                 "version: 2\nrole: robot\n",
@@ -1005,7 +1121,7 @@ rpcs:
     fn json_form_fills_in_defaults() {
         let schema = RobotSchema::parse(
             "version: 2\nrole: robot\nstate:\n  - { name: j1, dtype: f32, meta: { unit: rad } }\n\
-             rpcs:\n  - { name: home, meta: { description: Go home } }\n  \
+             rpcs:\n  - { name: home, description: Go home }\n  \
              - { name: stop }\n",
         )
         .unwrap();
@@ -1021,6 +1137,9 @@ rpcs:
         assert_eq!(tools[0]["name"], "home");
         assert_eq!(tools[0]["description"], "Go home");
         assert_eq!(tools[0]["parameters"]["type"], "object");
+        let home = &json["rpcs"][0];
+        assert_eq!(home["timeout"], 10);
+        assert_eq!(home["active_operator_only"], false);
     }
 
     #[test]
@@ -1092,5 +1211,92 @@ rpcs:
         let empty = RobotSchema::default();
         assert_eq!(ours.wire_differences(&empty).len(), 4);
         assert_eq!(empty.wire_differences(&ours)[0], "state group 'arm': only on the other side");
+    }
+
+    fn rpc(name: &str) -> Rpc {
+        Rpc {
+            name: name.to_string(),
+            description: "Move: (x, y) # not a comment".to_string(),
+            params: serde_json::json!({
+                "type": "object",
+                "properties": { "x": { "type": "number", "description": "m\n\"quoted\"" } },
+                "required": ["x"],
+            }),
+            timeout: Duration::from_millis(1500),
+            active_operator_only: true,
+        }
+    }
+
+    #[test]
+    fn rpc_names_are_tool_names() {
+        let named = |name: &str| rpc(name).validate();
+        for ok in ["move_to", "a", "A-b_9", &"x".repeat(64)] {
+            assert!(named(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", &"x".repeat(65), "arm.move_to", "move to", "bewegung_ü", "portal.x"] {
+            let got = named(bad).unwrap_err();
+            assert_eq!(
+                got,
+                format!("RPC name `{bad}`: use letters, digits, `_` and `-`, at most 64")
+            );
+        }
+        let no_params = Rpc { params: serde_json::json!(null), ..rpc("go") };
+        assert!(no_params.validate().unwrap_err().contains("JSON Schema object"));
+        let no_time = Rpc { timeout: Duration::ZERO, ..rpc("go") };
+        assert!(no_time.validate().unwrap_err().contains("`timeout` must be above 0"));
+    }
+
+    #[test]
+    fn a_written_schema_has_no_rpcs_section() {
+        let refused = "`rpcs` is not a schema section: declare RPCs in code";
+        for yaml in [
+            "version: 2\nrole: robot\nrpcs:\n  - { name: go }\n",
+            "version: 2\nrole: robot\nrpcs: []\n",
+        ] {
+            assert!(RobotSchema::parse_written(yaml).unwrap_err().to_string().contains(refused));
+            assert!(RobotSchema::parse(yaml).is_ok());
+        }
+        let operator = "version: 2\nrole: operator\nrpcs:\n  - { name: go }\n";
+        assert!(
+            ParticipantSchema::parse_written(operator).unwrap_err().to_string().contains(refused)
+        );
+        assert!(ParticipantSchema::parse(operator).is_ok());
+        assert!(RobotSchema::parse_written("version: 2\nrole: robot\n").is_ok());
+    }
+
+    #[test]
+    fn declared_rpcs_are_appended_and_read_back() {
+        let rpcs = [rpc("move_to"), Rpc { timeout: DEFAULT_RPC_TIMEOUT, ..rpc("stop") }];
+        for written in [
+            "version: 2\nrole: robot\n# the arm\nstate:\n  - { name: j1, dtype: f32 }\n",
+            "version: 2\nrole: robot\nstate:\n  - { name: j1, dtype: f32 }",
+            "version: 2\nrole: robot\nstate:\n  - { name: j1, dtype: f32 } # last",
+            "version: 2\nrole: robot\nmeta:\n  notes: |\n    a block scalar\n",
+            "version: 2\nrole: robot",
+        ] {
+            let yaml = DeclaredRpcs { written, role: Role::Robot, rpcs: &rpcs }.stored_yaml();
+            assert!(yaml.starts_with(written), "{yaml}");
+            assert!(
+                yaml.contains("\n# Added by Portal from the robot's code.\nrpcs:\n  - {\"name\":")
+            );
+            let schema = RobotSchema::parse(&yaml).unwrap_or_else(|e| panic!("{e}:\n{yaml}"));
+            assert_eq!(schema.rpcs, rpcs);
+            assert!(RobotSchema::parse_written(&yaml).is_err());
+        }
+        assert!(
+            DeclaredRpcs { written: "", role: Role::Robot, rpcs: &rpcs }
+                .stored_yaml()
+                .starts_with("\n# Added by Portal")
+        );
+        let unchanged =
+            DeclaredRpcs { written: "version: 2\nrole: robot", role: Role::Robot, rpcs: &[] };
+        assert_eq!(unchanged.stored_yaml(), "version: 2\nrole: robot");
+
+        let entry = rpcs[1].to_json();
+        assert_eq!(
+            (entry["timeout"].as_u64(), &entry["active_operator_only"]),
+            (Some(10), &true.into())
+        );
+        assert_eq!(rpcs[0].to_json()["timeout"], 1.5);
     }
 }

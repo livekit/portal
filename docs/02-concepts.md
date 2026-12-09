@@ -31,9 +31,9 @@ control but cannot send actions. Any role can send keypoints and telemetry.
 ## The schema
 
 The robot describes itself in one yaml, the **schema**: its state and action
-groups, cameras, views, telemetry fields and RPCs. Only the robot loads the
-file. It stores the yaml in the room, and operators and observers fetch it when
-they find the robot.
+groups, cameras, views and telemetry fields. Only the robot loads the file. It
+stores the yaml in the room, with the [RPCs](#rpc) it declares in code, and
+operators and observers fetch it when they find the robot.
 
 ```python
 robot = Robot("portal.yaml")
@@ -44,11 +44,11 @@ await op.connect(url, token)
 found = await op.find_robot_participant()     # fetches it, syncs to the robot's clock
 
 found.get_schema()        # parsed: groups, fields, views, rpcs, meta
-found.get_raw_schema()    # the yaml as written, comments included
+found.get_raw_schema()    # the yaml as written, comments included, RPCs appended
 ```
 
-`meta:` is free-form and can sit on the schema, a group, a field, a camera or
-an RPC. Portal carries it and never reads it, so it is the place for units,
+`meta:` is free-form and can sit on the schema, a group, a field or a camera.
+Portal carries it and never reads it, so it is the place for units,
 limits and descriptions. `get_raw_schema()` is a description of the robot you
 can hand to a model as context.
 
@@ -208,24 +208,22 @@ supervisor, end to end.
 
 Observations and actions flow continuously and may be lost. A command that
 happens once and needs an answer, such as homing or calibration, goes over RPC.
-The robot registers a handler and any participant calls it by name:
+A peer declares its RPCs in code, as functions, and any participant calls them
+with keyword arguments:
 
 ```python
-robot.register_rpc_method("home", lambda data: "homed")   # on the robot
+@robot.rpc                                                    # on the robot, before connect
+async def move_to(x: float, y: float, speed: Annotated[float, "m/s"] = 0.1) -> str:
+    """Move the end effector to (x, y), in metres."""
+    return "done"
 
-reply = await op.perform_rpc("home")                        # on the operator
+reply = await found.call("move_to", x=0.2, y=0.1)             # on the operator: "done"
 ```
 
-The robot declares its RPCs in the schema, so everyone who fetches the schema
-knows what it can call. Every declared RPC is also a tool an LLM agent can
-call:
-
-```yaml
-rpcs:
-  - name: move_to
-    params: { type: object, properties: { x: { type: number } } }
-    meta: { description: "Move the gripper to x, in meters." }
-```
+The name is the function's, the description its docstring, and the parameters
+its type hints. Portal adds every RPC to the schema it stores, so everyone who
+fetches the schema knows what it can call, and checks each call's arguments
+against the hints. Every RPC is also a tool an LLM agent can call:
 
 ```python
 found = await op.find_robot_participant()
@@ -233,12 +231,12 @@ tools = found.get_rpc_tools()            # LiveKit Agents function tools
 specs = found.get_rpc_tool_schemas()     # {name, description, parameters} dicts
 ```
 
-A robot must register a handler for every RPC it declares before it connects.
-RPC does not pass through the active-operator gate: if a command is only for
-the operator in control, check the caller in the handler. To keep a method
-away from agents, leave it out of `rpcs:`; it still works by name.
+RPC does not pass through the active-operator gate unless it asks to:
+`@robot.rpc(active_operator_only=True)` refuses any other caller. To keep an
+RPC from an agent, pass the agent a subset of the tools. Operators and
+observers declare RPCs the same way, such as a policy's `run_task`.
 
-See [RPC in the API reference](reference/api.md#rpc) for payloads, errors and
+See [RPC in the API reference](reference/api.md#rpc) for types, errors and
 timeouts.
 
 ## Recording

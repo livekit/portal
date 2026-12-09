@@ -28,12 +28,18 @@ ROBOT = schema(
     [group("arm", {"a": "f32"}, rate=50)],
     telemetry=[{"name": "battery", "dtype": "f32"}],
     videos=[video("cam")],
-    rpcs=[{"name": "home"}],
 )
+
+
+def _home(robot) -> None:
+    @robot.rpc
+    def home(word: str) -> str:
+        return f"home:{word}"
 
 
 async def test_with_the_same_key_everything_flows(pair):
     pair.schema = ROBOT
+    pair.declare = _home
     pair.robot_kwargs = pair.operator_kwargs = {"e2ee_key": KEY_A}
     await pair.start()
     observer = await pair.add(Observer(e2ee_key=KEY_A, action_subscription="all"), "observer")
@@ -61,7 +67,7 @@ async def test_with_the_same_key_everything_flows(pair):
     assert await pair.operator.send_keypoint("mark", {"n": 1}) == ["observer"]
     assert await wait_for(lambda: keypoints)
     assert (keypoints[0].type, keypoints[0].payload) == ("mark", {"n": 1})
-    assert await pair.operator.perform_rpc("home", "now") == "home:now"
+    assert await pair.found.call("home", word="now") == "home:now"
 
 
 @pytest.mark.parametrize(

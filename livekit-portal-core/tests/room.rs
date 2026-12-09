@@ -14,12 +14,15 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use std::time::Duration;
+
 use livekit_portal_core::wire::{GroupKind, TELEMETRY_TRACK, schema_name, track_name};
 use livekit_portal_core::{
-    ActionSubscription, Connect, Event, FramePayload, Input, OpId, Options, Output, PerformRpc,
-    PortalCore, PortalError, Presence, RPC_NO_ROBOT, RemoteCore, RemoteInit, RobotCore, RobotInit,
-    Role, RpcId, RpcRequest, SET_ACTIVE_OPERATOR_RPC, SendAction, SendKeypoint, SendState,
-    SendTelemetry, SendVideoFrame, Source, Step, TypedValue, Values, View,
+    ActionSubscription, Connect, DEFAULT_RPC_TIMEOUT, Event, FramePayload, Input, OpId, Options,
+    Output, ParticipantSchema, PerformRpc, PortalCore, PortalError, Presence, RPC_NO_ROBOT,
+    RPC_NOT_AUTHORIZED, RemoteCore, RemoteInit, RobotCore, RobotInit, RobotSchema, Role, Rpc,
+    RpcId, RpcRequest, SET_ACTIVE_OPERATOR_RPC, SendAction, SendKeypoint, SendState, SendTelemetry,
+    SendVideoFrame, Source, Step, TypedValue, Values, View,
 };
 
 const MS: u64 = 1_000;
@@ -120,6 +123,21 @@ struct Room {
     next_rpc: u64,
     /// Random latency and loss, for `randomized_rooms_settle`.
     chaos: Option<Chaos>,
+    /// The robot's active operator, as its `ActiveOperatorChanged` events tell it.
+    robot_pointer: Option<String>,
+    /// Calls to a declared RPC that reached its handler.
+    handled: Vec<Handled>,
+    /// Calls to a declared RPC refused before its handler.
+    refused: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Handled {
+    callee: String,
+    method: String,
+    caller: String,
+    /// When the request arrived.
+    robot_pointer: Option<String>,
 }
 
 /// xorshift64*: deterministic, so a failing seed replays.
@@ -168,6 +186,9 @@ impl Room {
     }
 
     fn join(&mut self, id: &str, mut core: Core) {
+        if matches!(core, Core::Robot(_)) {
+            self.robot_pointer = None;
+        }
         let presence = core.local_presence();
         let peers = self.peers.iter().map(|(p, peer)| (p.clone(), peer.presence.clone())).collect();
         let connect =
@@ -200,7 +221,9 @@ impl Room {
     }
 
     fn leave(&mut self, id: &str) {
-        self.peers.remove(id);
+        if matches!(self.peers.remove(id).map(|p| p.core), Some(Core::Robot(_))) {
+            self.robot_pointer = None;
+        }
         self.blobs.retain(|(peer, _), _| peer != id);
         self.queue.retain(|(_, _, to, _)| to != id);
         let pending: Vec<RpcId> = self.rpcs.keys().copied().collect();
@@ -350,7 +373,15 @@ impl Room {
                         self.send(&caller, Delivery::RpcResponse { id: op, result });
                     }
                 }
-                Output::Emit(event) => self.peers.get_mut(from).unwrap().events.push(event),
+                Output::Emit(event) => {
+                    let peer = self.peers.get_mut(from).unwrap();
+                    if let (Core::Robot(_), Event::ActiveOperatorChanged(pointer)) =
+                        (&peer.core, &event)
+                    {
+                        self.robot_pointer = pointer.clone();
+                    }
+                    peer.events.push(event)
+                }
                 Output::ScheduleWake { at_us } => self.peers.get_mut(from).unwrap().wake_us = at_us,
             }
         }
@@ -441,6 +472,24 @@ impl Room {
                 self.step(to, Input::VideoFrame { peer: &peer, track: &track, frame })
             }
             Delivery::RpcRequest { id, method, from, payload } => {
+                let Some(callee) = self.peers.get(to) else {
+                    return;
+                };
+                // A declared RPC is the driver's: it asks the core, then runs the handler.
+                if callee.core.declared_rpcs().iter().any(|rpc| rpc.name == method) {
+                    let result = callee.core.authorize_rpc(&method, &from).map(|()| {
+                        self.handled.push(Handled {
+                            callee: to.into(),
+                            method: method.clone(),
+                            caller: from.clone(),
+                            robot_pointer: self.robot_pointer.clone(),
+                        });
+                        format!("{method} done")
+                    });
+                    self.refused += usize::from(result.is_err());
+                    self.execute(to, vec![Output::RpcReply { id, result }]);
+                    return;
+                }
                 let request = RpcRequest { id, method: &method, from: &from, payload: &payload };
                 self.step(to, Input::RpcRequest(request))
             }
@@ -888,10 +937,41 @@ const POLICY_YAML: &str = r#"
 version: 2
 role: operator
 meta: { description: "A pick and place policy." }
-rpcs:
-  - name: run_task
-    meta: { description: "Run the policy on a task." }
 "#;
+
+fn rpc(name: &str) -> Rpc {
+    Rpc {
+        name: name.into(),
+        description: format!("Run {name}."),
+        params: serde_json::json!({
+            "type": "object",
+            "properties": { "x": { "type": "number" } },
+            "required": ["x"],
+        }),
+        timeout: DEFAULT_RPC_TIMEOUT,
+        active_operator_only: false,
+    }
+}
+
+fn remote_core(role: Role, own_yaml: Option<&str>) -> Core {
+    let own_yaml = own_yaml.map(str::to_string);
+    let init = RemoteInit { role, expected_yaml: None, own_yaml, options: Options::default() };
+    Core::Remote(RemoteCore::new(init).unwrap())
+}
+
+fn robot_core(yaml: &str) -> Core {
+    Core::Robot(
+        RobotCore::new(RobotInit { yaml: yaml.into(), options: Options::default() }).unwrap(),
+    )
+}
+
+/// The policy, with `run_task` declared in code.
+fn policy_core(role: Role) -> Core {
+    let yaml = POLICY_YAML.replace("role: operator", &format!("role: {}", role.name()));
+    let mut core = remote_core(role, Some(&yaml));
+    core.declare_rpc(rpc("run_task")).unwrap();
+    core
+}
 
 fn identities(room: &mut Room, id: &str, role: Role) -> Vec<(String, Vec<String>)> {
     let participants = room.core(id).get_participants(role);
@@ -909,21 +989,10 @@ fn operators_and_observers_describe_themselves_to_every_peer() {
     let mut room = Room::new();
     room.robot("robot", YAML);
     room.remote("human", Role::Operator, Options::default());
-    let init = RemoteInit {
-        role: Role::Operator,
-        expected_yaml: None,
-        own_yaml: Some(POLICY_YAML.into()),
-        options: Options::default(),
-    };
-    let policy = RemoteCore::new(init).unwrap();
-    assert_eq!(Core::Remote(policy).declared_rpcs(), ["run_task"]);
-    let init = RemoteInit {
-        role: Role::Operator,
-        expected_yaml: None,
-        own_yaml: Some(POLICY_YAML.into()),
-        options: Options::default(),
-    };
-    room.join("policy", Core::Remote(RemoteCore::new(init).unwrap()));
+    let policy = policy_core(Role::Operator);
+    assert_eq!(policy.declared_rpcs(), [rpc("run_task")]);
+    let (stored, _) = policy.get_own_schema().unwrap();
+    room.join("policy", policy);
     room.remote("recorder", Role::Observer, Options::default());
     room.run_for(100 * MS);
 
@@ -938,7 +1007,9 @@ fn operators_and_observers_describe_themselves_to_every_peer() {
     assert_eq!(identities(&mut room, "human", Role::Observer), [("recorder".into(), vec![])]);
     let policy = &room.core("human").get_participants(Role::Operator)[0];
     assert_eq!(policy.schema.as_ref().unwrap().meta["description"], "A pick and place policy.");
-    assert_eq!(policy.yaml.as_deref(), Some(POLICY_YAML));
+    assert_eq!(policy.yaml.as_deref(), Some(&*stored));
+    assert!(stored.starts_with(POLICY_YAML));
+    assert_eq!(policy.schema.as_ref().unwrap().rpcs, [rpc("run_task")]);
 
     room.events("human");
     room.leave("policy");
@@ -954,25 +1025,13 @@ fn operators_and_observers_describe_themselves_to_every_peer() {
 /// fetched again; the stale failure must not stand for the new fetch.
 #[test]
 fn a_failure_from_before_a_rejoin_does_not_reject_it() {
-    let observer_yaml = POLICY_YAML.replace("role: operator", "role: observer");
-    let remote = |own_yaml: Option<String>| {
-        let options = Options::default();
-        RemoteCore::<Frame>::new(RemoteInit {
-            role: Role::Observer,
-            expected_yaml: None,
-            own_yaml,
-            options,
-        })
-        .unwrap()
-    };
-    let robot_presence =
-        RobotCore::<Frame>::new(RobotInit { yaml: YAML.into(), options: Options::default() })
-            .unwrap()
-            .local_presence();
-    let policy_presence = remote(Some(observer_yaml.clone())).local_presence();
+    let robot_presence = robot_core(YAML).local_presence();
+    let policy = policy_core(Role::Observer);
+    let observer_yaml = policy.get_own_schema().unwrap().0.to_string();
+    let policy_presence = policy.local_presence();
     let policy_name = policy_presence.schema.clone().unwrap();
 
-    let mut obs = Core::Remote(remote(None));
+    let mut obs = remote_core(Role::Observer, None);
     let now_us = EPOCH_US;
     let connect =
         Connect { local_peer: "obs".into(), active_operator: None, peers: vec![], now_us };
@@ -1250,13 +1309,25 @@ fn clocks_sync_to_the_robot() {
 fn randomized_rooms_settle() {
     let seeds: u64 =
         std::env::var("PORTAL_RANDOM_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(200);
+    let (mut handled, mut refused) = (0, 0);
     for seed in 0..seeds {
         eprintln!("seed {seed}");
-        random_room(seed);
+        let room = random_room(seed);
+        handled += room.handled.iter().filter(|h| h.method == "drive").count();
+        refused += room.refused;
     }
+    eprintln!("`drive`: {handled} calls handled, {refused} refused");
+    assert!(handled > 0 && refused > 0, "{handled} handled, {refused} refused");
 }
 
-fn random_room(seed: u64) {
+/// The robot of `random_room`, with an RPC for the active operator only.
+fn driving_robot() -> Core {
+    let mut robot = robot_core(YAML);
+    robot.declare_rpc(Rpc { active_operator_only: true, ..rpc("drive") }).unwrap();
+    robot
+}
+
+fn random_room(seed: u64) -> Room {
     const REMOTES: [(&str, Role); 3] =
         [("op1", Role::Operator), ("op2", Role::Operator), ("obs", Role::Observer)];
     let mut rng = Rng::new(seed);
@@ -1276,7 +1347,7 @@ fn random_room(seed: u64) {
                 if room.peers.contains_key("robot") {
                     room.leave("robot");
                 } else {
-                    room.robot("robot", YAML);
+                    room.join("robot", driving_robot());
                 }
                 calls.remove("robot");
             }
@@ -1325,7 +1396,8 @@ fn random_room(seed: u64) {
             5 if !present.is_empty() => {
                 let from = pick(&mut rng, &present);
                 let to = if rng.chance(50) { None } else { Some(pick(&mut rng, &present)) };
-                let method = ["estop", "portal.set_active_operator", "ping"][rng.below(3) as usize];
+                let methods = ["estop", "portal.set_active_operator", "ping", "drive", "drive"];
+                let method = methods[rng.below(5) as usize];
                 let rpc = PerformRpc {
                     to,
                     method: method.into(),
@@ -1431,4 +1503,231 @@ fn random_room(seed: u64) {
             );
         }
     }
+    for handled in &room.handled {
+        assert_eq!(
+            handled.robot_pointer.as_ref(),
+            Some(&handled.caller),
+            "seed {seed}: {handled:?} ran for a caller that was not the active operator"
+        );
+    }
+    room
+}
+
+#[test]
+fn rpcs_declared_in_code_are_added_to_the_stored_schema() {
+    // No trailing newline, and a comment last.
+    let written = "version: 2\nrole: robot\n# the arm\nstate:\n  - { name: j1, dtype: f32 } # rad";
+    let mut robot = robot_core(written);
+    let Core::Robot(core) = &robot else { unreachable!() };
+    assert_eq!((&**core.yaml(), core.schema_name()), (written, schema_name(written).as_str()));
+
+    robot.declare_rpc(rpc("move_to")).unwrap();
+    let Core::Robot(core) = &robot else { unreachable!() };
+    let stored = core.yaml().to_string();
+    let entry = r#"{"name":"move_to","description":"Run move_to.","params":{"type":"object","properties":{"x":{"type":"number"}},"required":["x"]},"timeout":10,"active_operator_only":false}"#;
+    assert_eq!(
+        stored,
+        format!("{written}\n\n# Added by Portal from the robot's code.\nrpcs:\n  - {entry}\n")
+    );
+    assert_eq!(core.schema_name(), schema_name(&stored));
+    assert_ne!(core.schema_name(), schema_name(written));
+    assert_eq!(RobotSchema::parse(&stored).unwrap().rpcs, [rpc("move_to")]);
+    assert_eq!(core.schema().rpcs, [rpc("move_to")]);
+    assert_eq!(core.schema().state[0].fields[0].name, "j1");
+
+    // Any change to an RPC is a new schema.
+    for changed in [
+        Rpc { timeout: Duration::from_secs(2), ..rpc("move_to") },
+        Rpc { active_operator_only: true, ..rpc("move_to") },
+        Rpc { description: "Other.".into(), ..rpc("move_to") },
+        rpc("move_by"),
+    ] {
+        let mut other = robot_core(written);
+        other.declare_rpc(changed).unwrap();
+        let Core::Robot(other) = &other else { unreachable!() };
+        assert_ne!(other.schema_name(), schema_name(&stored));
+    }
+
+    let error = robot.declare_rpc(Rpc { description: "Again.".into(), ..rpc("move_to") });
+    assert_eq!(error.unwrap_err().to_string(), "RPC `move_to` is declared twice");
+    let Core::Robot(core) = &robot else { unreachable!() };
+    assert_eq!(&**core.yaml(), stored, "a refused RPC changes nothing");
+
+    robot.declare_rpc(rpc("stop")).unwrap();
+    let Core::Robot(core) = &robot else { unreachable!() };
+    let stored = core.yaml().to_string();
+    let names: Vec<_> = core.schema().rpcs.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["move_to", "stop"]);
+    assert_eq!(stored.matches("# Added by Portal").count(), 1);
+
+    // The final text is what is stored and announced.
+    let connect = Connect {
+        local_peer: "robot".into(),
+        active_operator: None,
+        peers: vec![],
+        now_us: EPOCH_US,
+    };
+    let out = robot.connect(connect).unwrap();
+    let defined = out.iter().find_map(|o| match o {
+        Output::DefineSchema { name, yaml } => Some((name.clone(), yaml.to_string())),
+        _ => None,
+    });
+    assert_eq!(defined, Some((schema_name(&stored), stored.clone())));
+    assert_eq!(robot.local_presence().schema, Some(schema_name(&stored)));
+    let tagged = out.iter().find_map(|o| match o {
+        Output::OpenTrack { schema, .. } => Some(schema.clone()),
+        _ => None,
+    });
+    assert_eq!(tagged, Some(schema_name(&stored)));
+}
+
+#[test]
+fn rpc_names_are_checked_when_declared() {
+    let mut robot = robot_core(YAML);
+    for bad in ["", &"x".repeat(65), "arm.move_to", "move to", "bewegung_ü"] {
+        let error = robot.declare_rpc(rpc(bad)).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            format!("RPC name `{bad}`: use letters, digits, `_` and `-`, at most 64")
+        );
+    }
+    robot.declare_rpc(rpc(&"x".repeat(64))).unwrap();
+    robot.declare_rpc(rpc("A-b_9")).unwrap();
+    let error = robot.declare_rpc(Rpc { params: serde_json::json!([]), ..rpc("go") });
+    assert!(error.unwrap_err().to_string().contains("JSON Schema object"));
+    assert_eq!(robot.declared_rpcs().len(), 2);
+}
+
+#[test]
+fn rpcs_are_declared_before_connect_and_never_in_the_yaml() {
+    let refused = "`rpcs` is not a schema section: declare RPCs in code";
+    let with_rpcs = format!("{YAML}rpcs:\n  - {{ name: go }}\n");
+    let error = RobotCore::<Frame>::new(RobotInit { yaml: with_rpcs, options: Options::default() });
+    assert!(error.err().unwrap().to_string().contains(refused));
+    let own_yaml = Some(format!("{POLICY_YAML}rpcs: []\n"));
+    let init = RemoteInit {
+        role: Role::Operator,
+        expected_yaml: None,
+        own_yaml,
+        options: Options::default(),
+    };
+    assert!(RemoteCore::<Frame>::new(init).err().unwrap().to_string().contains(refused));
+
+    for mut core in [robot_core(YAML), remote_core(Role::Operator, None)] {
+        let connect = Connect {
+            local_peer: "me".into(),
+            active_operator: None,
+            peers: vec![],
+            now_us: EPOCH_US,
+        };
+        core.connect(connect).unwrap();
+        let error = core.declare_rpc(rpc("late")).unwrap_err();
+        assert_eq!(error.to_string(), "RPCs are declared before connect");
+        core.disconnect();
+        assert!(matches!(core.declare_rpc(rpc("late")), Err(PortalError::RpcAfterConnect)));
+        assert!(core.declared_rpcs().is_empty());
+    }
+}
+
+#[test]
+fn an_operator_with_rpcs_and_no_schema_gets_one() {
+    for role in [Role::Operator, Role::Observer] {
+        let mut room = Room::new();
+        room.robot("robot", YAML);
+        let mut policy = remote_core(role, None);
+        assert!(policy.get_own_schema().is_none());
+        assert_eq!(policy.local_presence().schema, None);
+        policy.declare_rpc(rpc("run_task")).unwrap();
+        let (yaml, schema) = policy.get_own_schema().unwrap();
+        let name = role.name();
+        assert!(
+            yaml.starts_with(&format!(
+                "version: 2\nrole: {name}\n\n# Added by Portal from the {name}'s code.\nrpcs:\n  - {{"
+            )),
+            "{yaml}"
+        );
+        assert_eq!((schema.role, &schema.rpcs[..]), (role, &[rpc("run_task")][..]));
+        assert_eq!(ParticipantSchema::parse(&yaml).unwrap(), *schema);
+        assert_eq!(policy.local_presence().schema, Some(schema_name(&yaml)));
+        room.join("policy", policy);
+        room.remote("reader", Role::Observer, Options::default());
+        room.run_for(100 * MS);
+
+        let seen = &room.core("reader").get_participants(role)[0];
+        assert_eq!((seen.identity.as_str(), seen.yaml.as_deref()), ("policy", Some(&*yaml)));
+        assert_eq!(seen.schema.as_ref().unwrap().rpc_tools()[0]["name"], "run_task");
+    }
+}
+
+/// Calls `method` on the robot and runs the room until the answer is back.
+fn call_robot(room: &mut Room, from: &str, method: &str) -> Result<String, u32> {
+    let rpc = PerformRpc {
+        to: Some("robot".into()),
+        method: method.into(),
+        payload: r#"{"x": 1}"#.into(),
+        timeout_ms: None,
+        now_us: room.now_us,
+    };
+    let (id, out) = room.core(from).perform_rpc(rpc).unwrap();
+    room.execute(from, out);
+    room.run_for(50 * MS);
+    let events = room.events(from);
+    let answer = events.iter().find_map(|e| match e {
+        Event::RpcResult { id: got, result } if *got == id => Some(result.clone()),
+        _ => None,
+    });
+    answer.expect("answered").map_err(|e| e.code)
+}
+
+#[test]
+fn an_rpc_for_the_active_operator_only_refuses_everyone_else() {
+    let mut room = Room::new();
+    room.join("robot", driving_robot());
+    for (id, role) in [("op1", Role::Operator), ("op2", Role::Operator), ("obs", Role::Observer)] {
+        room.remote(id, role, Options::default());
+    }
+    room.run_for(100 * MS);
+    let not_authorized = Err(RPC_NOT_AUTHORIZED);
+
+    // With no active operator, everyone is refused.
+    for caller in ["op1", "op2", "obs"] {
+        assert_eq!(call_robot(&mut room, caller, "drive"), not_authorized, "{caller}");
+    }
+    let robot = room.core("robot");
+    let refusal = robot.authorize_rpc("drive", "agent").unwrap_err();
+    assert_eq!(
+        (refusal.code, refusal.message.as_str()),
+        (RPC_NOT_AUTHORIZED, "drive is for the active operator only")
+    );
+    assert!(room.handled.is_empty());
+
+    room.set_active_operator("obs", "op1");
+    room.run_for(100 * MS);
+    assert_eq!(room.robot_pointer.as_deref(), Some("op1"));
+    assert_eq!(call_robot(&mut room, "op1", "drive"), Ok("drive done".into()));
+    for caller in ["op2", "obs"] {
+        assert_eq!(call_robot(&mut room, caller, "drive"), not_authorized, "{caller}");
+    }
+    // A caller with no Portal role, such as an agent.
+    let request = RpcId(999);
+    room.rpcs.insert(request, ("agent".into(), OpId(7), "robot".into()));
+    let from_agent = Delivery::RpcRequest {
+        id: request,
+        method: "drive".into(),
+        from: "agent".into(),
+        payload: "{}".into(),
+    };
+    room.deliver("robot", from_agent);
+    assert!(room.core("robot").authorize_rpc("drive", "agent").is_err());
+
+    room.set_active_operator("obs", "op2");
+    room.run_for(100 * MS);
+    assert_eq!(call_robot(&mut room, "op1", "drive"), not_authorized);
+    assert_eq!(call_robot(&mut room, "op2", "drive"), Ok("drive done".into()));
+
+    // Only the two calls from the active operator ran; Portal's own method is not checked.
+    let ran: Vec<_> = room.handled.iter().map(|h| h.caller.as_str()).collect();
+    assert_eq!(ran, ["op1", "op2"]);
+    assert_eq!(room.refused, 7);
+    assert!(room.core("robot").authorize_rpc(SET_ACTIVE_OPERATOR_RPC, "agent").is_ok());
 }

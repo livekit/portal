@@ -36,10 +36,11 @@ pub use livekit_portal_core::types::{
     TimeSyncSource, TypedValue, Values, VideoFrameData,
 };
 pub use livekit_portal_core::{
-    Codec, DType, Field, Group, Meta, PROTOCOL_VERSION, ParticipantSchema, RobotSchema, Rpc,
-    SET_ACTIVE_OPERATOR_RPC, SchemaError, StallBehavior, Video, View,
+    Codec, DEFAULT_RPC_TIMEOUT, DType, Field, Group, Meta, PROTOCOL_VERSION, ParticipantSchema,
+    RPC_NOT_AUTHORIZED, RobotSchema, Rpc, SET_ACTIVE_OPERATOR_RPC, SchemaError, StallBehavior,
+    Video, View,
 };
-pub use peer::{Participant, Peer};
+pub use peer::{Participant, Peer, RpcMethod};
 pub use remote::{Observer, Operator, Remote, RobotParticipant, Schemas};
 pub use robot::Robot;
 pub use sinks::ObservationDrop;

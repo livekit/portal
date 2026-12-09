@@ -66,13 +66,14 @@ See [Troubleshooting](../../../docs/06-troubleshooting.md#nothing-is-arriving).
 
 ## API usage
 
-- **Robot:** Builds `Robot("portal.yaml")` and registers the `say` RPC the
-  schema declares. Calls `send_state` once per tick with every field. Portal
+- **Robot:** Builds `Robot("portal.yaml")` and declares the `say` RPC with
+  `@robot.rpc`; Portal adds it to the schema it stores. Calls `send_state` once per tick with every field. Portal
   splits the fields into groups and sends `arm` at 30 Hz and `status` at 1 Hz.
   Reads the active operator's latest action with `get_action()`, which leaves
   out a group older than its `max_age_ms`.
 - **Teleoperator:** Takes no schema. Reads the views and action fields from
-  `robot.get_schema()`, claims control with `set_active_operator`, reads the
+  `robot.get_schema()`, claims control with `set_active_operator`, calls
+  `say` with `robot.call`, reads the
   `teleop` view with `get_observation()`, and calls `send_action`. Passes
   `in_reply_to_ts_us` to enable end-to-end latency measurement.
 - **Observer:** Records with `record_to(RrdSink(...))`,
@@ -99,8 +100,8 @@ Set connection details and runtime options in `.env`.
 | `PORTAL_TAKE_SECONDS` | `5` | Length of each take the observer marks. |
 | `PORTAL_RECORDING_DIR` | `data/sessions` | Where the observer writes `.rrd` archives. |
 
-Set groups, rates, cameras, views, and RPCs in `portal.yaml`. See
-[Schema](../../../docs/reference/schema.md).
+Set groups, rates, cameras and views in `portal.yaml`, and RPCs in
+`robot.py`. See [Schema](../../../docs/reference/schema.md).
 
 ## Related examples and docs
 

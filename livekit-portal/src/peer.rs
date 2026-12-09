@@ -36,8 +36,8 @@ use livekit_portal_core::rpc::{RpcError, RpcHandler, RpcInvocationData};
 use livekit_portal_core::types::*;
 use livekit_portal_core::{
     Connect, Event, Input, OpId, Output, Packet, ParticipantInfo, ParticipantSchema, PerformRpc,
-    PortalCore, Presence, RpcId, RpcRequest, SET_ACTIVE_OPERATOR_RPC, SendKeypoint, SendTelemetry,
-    Step,
+    PortalCore, Presence, Rpc, RpcId, RpcRequest, SET_ACTIVE_OPERATOR_RPC, SendKeypoint,
+    SendTelemetry, Step,
 };
 use parking_lot::Mutex;
 use tokio::runtime::Handle;
@@ -291,9 +291,15 @@ async fn set_attributes(
     Err(e.to_string())
 }
 
-fn register_handler(lp: &LocalParticipant, method: String, handler: RpcHandler) {
-    lp.register_rpc_method(method, move |data| {
-        let handler = handler.clone();
+/// The core refuses a caller the RPC is not for before the handler runs.
+fn register_handler(
+    lp: &LocalParticipant,
+    method: String,
+    handler: RpcHandler,
+    shared: Weak<Shared>,
+) {
+    lp.register_rpc_method(method.clone(), move |data| {
+        let (handler, shared, method) = (handler.clone(), shared.clone(), method.clone());
         Box::pin(async move {
             let data = RpcInvocationData {
                 request_id: data.request_id,
@@ -301,10 +307,33 @@ fn register_handler(lp: &LocalParticipant, method: String, handler: RpcHandler) 
                 payload: data.payload,
                 response_timeout: data.response_timeout,
             };
-            let result = handler(data).await;
+            let not_connected = || RpcError::new(RPC_NOT_CONNECTED, "not connected", None);
+            let authorized = shared.upgrade().ok_or_else(not_connected).and_then(|shared| {
+                shared.with_core(|core, _| core.authorize_rpc(&method, &data.caller_identity))
+            });
+            let result = match authorized {
+                Ok(()) => handler(data).await,
+                Err(e) => Err(e),
+            };
             result.map_err(|e| livekit::prelude::RpcError::new(e.code, e.message, e.data))
         })
     });
+}
+
+/// An RPC this peer offers, declared before `connect`. Every one is listed in the schema it
+/// stores, so other peers and agents can call it.
+pub struct RpcMethod {
+    /// Letters, digits, `_` and `-`, at most 64.
+    pub name: String,
+    pub description: String,
+    /// JSON Schema of the payload, a JSON object of the arguments.
+    pub params: serde_json::Value,
+    /// How long a caller waits; `DEFAULT_RPC_TIMEOUT` is usual.
+    pub timeout: Duration,
+    /// Any caller but the active operator is refused with `RPC_NOT_AUTHORIZED`.
+    pub active_operator_only: bool,
+    /// Gets the payload as sent.
+    pub handler: RpcHandler,
 }
 
 /// One participant of a Portal session. `Robot`, `Operator` and `Observer`
@@ -316,7 +345,7 @@ pub struct Peer {
     // Holds the event loop.
     lifecycle: tokio::sync::Mutex<Option<AbortOnDrop>>,
     pub(crate) video_publishers: Mutex<HashMap<String, Arc<VideoPublisher>>>,
-    // Kept across connections and applied again on each connect.
+    // Registered with the room on each connect.
     rpc_handlers: Mutex<HashMap<String, RpcHandler>>,
 }
 
@@ -380,12 +409,6 @@ impl Peer {
             return Err(PortalError::AlreadyConnected);
         }
         let role = self.shared.role();
-        let declared = self.shared.with_core(|core, _| core.declared_rpcs());
-        if let Some(method) =
-            declared.into_iter().find(|method| !self.rpc_handlers.lock().contains_key(method))
-        {
-            return Err(PortalError::RpcWithoutHandler { method });
-        }
 
         static OTHER_SDKS_VALUE: &str = concat!("portal:", env!("CARGO_PKG_VERSION"));
         let mut options = RoomOptions::default();
@@ -448,10 +471,6 @@ impl Peer {
                 });
                 self.rpc_handlers.lock().insert(SET_ACTIVE_OPERATOR_RPC.to_string(), handler);
             }
-            // Under the lock, so a method unregistered meanwhile stays unregistered.
-            for (method, handler) in self.rpc_handlers.lock().iter() {
-                register_handler(&lp, method.clone(), handler.clone());
-            }
 
             let peers = room
                 .remote_participants()
@@ -468,6 +487,11 @@ impl Peer {
                     now_us,
                 })
             })?;
+            // After the core's connect, which ends declaring: `register_rpc` declares under this
+            // lock, so every RPC declared is here.
+            for (method, handler) in self.rpc_handlers.lock().iter() {
+                register_handler(&lp, method.clone(), handler.clone(), Arc::downgrade(shared));
+            }
 
             // The schema is stored before the robot announces its name, so
             // whoever reads the name can fetch it.
@@ -726,22 +750,20 @@ impl Peer {
         self.shared.sinks.active_operator_changed.set(move |id| callback(id.as_deref()));
     }
 
-    /// Before or after `connect`. A robot must register every RPC its
-    /// schema declares before it connects.
-    pub fn register_rpc_method(&self, method: &str, handler: RpcHandler) {
-        self.rpc_handlers.lock().insert(method.to_string(), handler.clone());
-        if let Some(conn) = self.shared.conn() {
-            // Registering starts a negotiation that spawns a task.
-            let _guard = conn.runtime.enter();
-            register_handler(&conn.room.local_participant(), method.to_string(), handler);
-        }
+    /// Before the first `connect`: the RPC is added to the schema this peer stores.
+    pub fn register_rpc(&self, method: RpcMethod) -> PortalResult<()> {
+        let RpcMethod { name, description, params, timeout, active_operator_only, handler } =
+            method;
+        let mut handlers = self.rpc_handlers.lock();
+        let rpc = Rpc { name: name.clone(), description, params, timeout, active_operator_only };
+        self.shared.with_core(|core, _| core.declare_rpc(rpc))?;
+        handlers.insert(name, handler);
+        Ok(())
     }
 
-    pub fn unregister_rpc_method(&self, method: &str) {
-        self.rpc_handlers.lock().remove(method);
-        if let Some(conn) = self.shared.conn() {
-            conn.room.local_participant().unregister_rpc_method(method.to_string());
-        }
+    /// The RPCs this peer declared, as listed in the schema it stores.
+    pub fn get_rpcs(&self) -> Vec<Rpc> {
+        self.shared.with_core(|core, _| core.declared_rpcs().to_vec())
     }
 
     /// With no destination the call goes to the robot for an operator or

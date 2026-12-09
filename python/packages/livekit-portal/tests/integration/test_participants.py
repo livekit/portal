@@ -16,25 +16,26 @@ from __future__ import annotations
 
 import pytest
 
-from livekit.portal import Observer, Operator, ParticipantSchema, PortalError, Robot, Role
+from livekit.portal import Observer, Operator, ParticipantSchema, PortalError, Robot, Role, RpcInvocationData
 
-from .conftest import URL, wait_for
+from .conftest import wait_for
 
 
 POLICY = """\
 version: 2
 role: operator
 meta: { description: "A pick and place policy." }   # what an agent reads
-rpcs:
-  - name: run_task
-    params: { type: object, properties: { prompt: { type: string } }, required: [prompt] }
-    meta: { description: "Run the policy on a task." }
 """
 
 
 def _policy() -> Operator:
     policy = Operator(schema=POLICY)
-    policy.register_rpc_method("run_task", lambda data: f"ran:{data.payload}")
+
+    @policy.rpc
+    def run_task(prompt: str, call: RpcInvocationData) -> str:
+        """Run the policy on a task."""
+        return f"ran:{prompt}"
+
     return policy
 
 
@@ -46,7 +47,7 @@ async def test_an_operator_describes_itself_to_every_peer(pair):
     for reader in (pair.robot, pair.operator, recorder):
         found = await reader.find_operator_participant("policy")
         assert (found.identity, found.role) == ("policy", Role.OPERATOR)
-        assert found.get_raw_schema() == POLICY
+        assert found.get_raw_schema().startswith(POLICY + "\n# Added by Portal from the operator's code.")
         schema = found.get_schema()
         assert schema.meta == {"description": "A pick and place policy."}
         assert schema.rpcs["run_task"].params["required"] == ["prompt"]
@@ -62,7 +63,8 @@ async def test_an_operator_describes_itself_to_every_peer(pair):
     assert observer.get_schema() == ParticipantSchema(role="observer", meta={"job": "record"}, rpcs={})
     assert [p.identity for p in recorder.get_observer_participants()] == []
 
-    assert await pair.operator.perform_rpc("run_task", "cup", destination="policy") == "ran:cup"
+    found = await pair.operator.find_operator_participant("policy")
+    assert await found.call("run_task", prompt="cup") == "ran:cup"
 
 
 async def test_a_participant_that_leaves_is_no_longer_listed(pair):
@@ -75,12 +77,12 @@ async def test_a_participant_that_leaves_is_no_longer_listed(pair):
         await pair.operator.find_operator_participant("policy", timeout=0.2)
 
 
-async def test_an_operator_must_handle_the_rpcs_it_declares(pair):
-    policy = Operator(schema=POLICY)
-    pair._peers.append(policy)
-    with pytest.raises(PortalError.RpcWithoutHandler, match="'run_task' is declared"):
-        await policy.connect(URL, pair.token("policy"))
-    assert policy.get_schema().rpcs.keys() == {"run_task"} and policy.get_raw_schema() == POLICY
+async def test_an_operator_stores_the_schema_with_its_rpcs(pair):
+    policy = _policy()
+    stored = policy.get_raw_schema()
+    assert policy.get_schema().rpcs.keys() == {"run_task"} and stored.startswith(POLICY)
+    await pair.add(policy, "policy", find=False)
+    assert policy.get_raw_schema() == stored
 
 
 async def test_a_robot_schema_is_not_an_operators_schema():

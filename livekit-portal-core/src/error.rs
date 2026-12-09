@@ -98,8 +98,11 @@ pub enum PortalError {
     #[error("field '{field}' is declared {} but was sent {got}", expected.name())]
     DtypeMismatch { field: String, expected: DType, got: String },
 
-    #[error("rpc '{method}' is declared in the schema but has no handler registered")]
-    RpcWithoutHandler { method: String },
+    #[error("RPCs are declared before connect")]
+    RpcAfterConnect,
+
+    #[error("{0}")]
+    InvalidRpc(String),
 
     #[error("{0}")]
     Rpc(RpcError),

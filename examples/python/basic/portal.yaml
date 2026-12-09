@@ -37,7 +37,3 @@ videos:
 views:
   - { name: teleop, rate: 30, include: [arm, status, cam1] }
   - { name: policy, rate: 10, include: [arm, cam1] }
-
-rpcs:
-  - name: say
-    meta: { description: "Print a message on the robot." }

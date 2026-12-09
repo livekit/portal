@@ -385,7 +385,7 @@ pub struct ParticipantInfo {
     pub role: Role,
     /// The yaml exactly as the participant wrote it.
     pub yaml: Option<String>,
-    /// The parsed schema: `meta` and `rpcs`.
+    /// The parsed schema: `meta`, and `rpcs` declared in code.
     pub schema_json: Option<String>,
     /// Its RPCs as a JSON list of tool definitions; `[]` without a schema.
     pub rpc_tools_json: String,
@@ -553,7 +553,8 @@ portal_errors! {
         SchemaFile,
         SchemaMismatch, SchemaFetch, RobotRejected, NoTelemetrySchema, UnknownGroup, UnknownField,
         MissingFields, UnknownView, InvalidView, UnknownVideoTrack, WrongFrameSize,
-        InvalidFrameDimensions, WrongRole, DtypeMismatch, RpcWithoutHandler, Rpc, TimeSyncTimeout,
+        InvalidFrameDimensions, WrongRole, DtypeMismatch, RpcAfterConnect, InvalidRpc, Rpc,
+        TimeSyncTimeout,
     }
     own { InvalidKeypoint }
 }
@@ -598,6 +599,17 @@ impl From<RpcError> for core::RpcError {
             RpcError::Error { code, message, data } => core::RpcError::new(code, message, data),
         }
     }
+}
+
+/// An RPC this peer declares, as listed in the schema it stores.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct RpcMethod {
+    pub name: String,
+    pub description: String,
+    /// JSON Schema of the payload, a JSON object of the arguments.
+    pub params_json: String,
+    pub timeout_ms: u64,
+    pub active_operator_only: bool,
 }
 
 /// The host's handler for one RPC method.
@@ -645,8 +657,8 @@ pub fn schema_rpc_tools(yaml: String) -> PortalResult<String> {
     Ok(schema.rpc_tools().to_string())
 }
 
-/// An operator's or observer's own schema as one JSON document: `meta` and
-/// `rpcs`. Fails on a robot's schema.
+/// An operator's or observer's schema as one JSON document: `meta`, and the
+/// `rpcs` it declared in code. Fails on a robot's schema.
 #[uniffi::export]
 pub fn participant_schema_to_json(yaml: String) -> PortalResult<String> {
     let schema = core::ParticipantSchema::parse(&yaml).map_err(core::PortalError::from)?;
@@ -700,7 +712,7 @@ pub struct Portal {
 #[uniffi::export(async_runtime = "tokio")]
 impl Portal {
     /// `schema_yaml` describes this peer. A robot must pass it. An operator or
-    /// observer may pass one holding `meta` and `rpcs`.
+    /// observer may pass one holding `meta`. RPCs are declared with `register_rpc`.
     ///
     /// `robot_schema_yaml` is for an operator or observer: the robot it
     /// expects. A robot whose schema differs on the wire is then rejected.
@@ -886,8 +898,8 @@ impl Portal {
         Ok(self.inner.remote()?.get_video_frame(&track_name).as_ref().map(Into::into))
     }
 
-    /// This peer's own schema, as read at construction. `None` for an operator or observer
-    /// built without one.
+    /// This peer's own schema, with the RPCs declared so far. `None` for an operator or
+    /// observer with neither a schema nor RPCs.
     pub fn get_own_schema(&self) -> Option<OwnSchema> {
         match &self.inner {
             Inner::Robot(robot) => Some(OwnSchema {
@@ -1008,16 +1020,24 @@ impl Portal {
         Ok((&self.inner.peer().find_observer_participant(&identity, timeout).await?).into())
     }
 
-    pub fn register_rpc_method(&self, method: String, handler: Arc<dyn RpcHandler>) {
+    /// Before the first `connect`: the RPC is added to the schema this peer stores.
+    pub fn register_rpc(
+        &self,
+        method: RpcMethod,
+        handler: Arc<dyn RpcHandler>,
+    ) -> PortalResult<()> {
+        let RpcMethod { name, description, params_json, timeout_ms, active_operator_only } = method;
+        let params = serde_json::from_str(&params_json).map_err(|e| {
+            PortalError::InvalidRpc(format!("RPC `{name}`: `params` is not JSON: {e}"))
+        })?;
         let handler: core::RpcHandler = Arc::new(move |data: core::RpcInvocationData| {
             let handler = handler.clone();
             Box::pin(async move { handler.handle(data.into()).await.map_err(Into::into) })
         });
-        self.inner.peer().register_rpc_method(&method, handler);
-    }
-
-    pub fn unregister_rpc_method(&self, method: String) {
-        self.inner.peer().unregister_rpc_method(&method);
+        let timeout = Duration::from_millis(timeout_ms);
+        let method =
+            core::RpcMethod { name, description, params, timeout, active_operator_only, handler };
+        Ok(self.inner.peer().register_rpc(method)?)
     }
 
     pub async fn perform_rpc(

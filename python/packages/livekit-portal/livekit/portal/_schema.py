@@ -81,10 +81,15 @@ class View:
 
 @dataclass(frozen=True)
 class Rpc:
+    """An RPC a peer declared in code, as its stored schema lists it."""
+
     name: str
-    params: Optional[Dict[str, Any]] = None
-    """JSON Schema of the payload."""
-    meta: Dict[str, Any] = field(default_factory=dict)
+    description: str
+    params: Dict[str, Any]
+    """JSON Schema of the arguments, a JSON object."""
+    timeout: float
+    """Seconds a caller waits."""
+    active_operator_only: bool
 
 
 @dataclass(frozen=True)
@@ -153,9 +158,10 @@ class ParticipantSchema:
 
 
 def schema_text(schema: SchemaSource) -> str:
-    """A dict is written out as JSON, which is yaml too."""
+    """A dict is written one top-level key per line, each value as JSON: yaml
+    that the RPCs declared in code can be appended to."""
     if isinstance(schema, Mapping):
-        return json.dumps(schema, indent=2)
+        return "".join(f"{json.dumps(key)}: {json.dumps(value)}\n" for key, value in schema.items())
     if isinstance(schema, os.PathLike):
         with open(schema, encoding="utf-8") as f:
             return f.read()

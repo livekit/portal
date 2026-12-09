@@ -20,6 +20,7 @@ and hops its callbacks onto the asyncio loop.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import numbers
 import weakref
@@ -30,6 +31,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Union
 import numpy as np
 
 from . import livekit_portal_ffi as _ffi
+from . import _rpc
 from ._frame import frame_bytes_to_numpy_rgb
 from ._recording import (
     DEFAULT_MAX_QUEUED_FRAMES,
@@ -67,7 +69,16 @@ TimeSyncMetrics = _ffi.TimeSyncMetrics
 PolicyMetrics = _ffi.PolicyMetrics
 PortalError = _ffi.PortalError
 RpcInvocationData = _ffi.RpcInvocationData
-RpcError = _ffi.RpcError
+
+
+class RpcError(_ffi.RpcError):
+    """Raise it in an RPC to answer the caller with `code` and `message`."""
+
+    def __init__(self, code: int, message: str, data: Optional[str] = None) -> None:
+        super().__init__(code, message)
+        self.code = code
+        self.message = message
+        self.data = data
 
 PROTOCOL_VERSION = "4"
 
@@ -297,27 +308,44 @@ def _safely_call(cb: Callable[..., Any], *args: Any) -> None:
         traceback.print_exc()
 
 
-class _RpcHandlerAdapter(_ffi.RpcHandler):
-    """`RpcError.Error` reaches the caller as is; any other exception becomes
-    an application error (code 1500)."""
+# LiveKit's code for an application error.
+_RPC_APPLICATION_ERROR = 1500
 
-    def __init__(self, callback: Callable[[RpcInvocationData], Any]) -> None:
+
+def _application_error(message: str) -> _ffi.RpcError:
+    return _ffi.RpcError.Error(code=_RPC_APPLICATION_ERROR, message=message, data=None)
+
+
+class _RpcHandlerAdapter(_ffi.RpcHandler):
+    """Calls the function with the payload's arguments and answers with its
+    return value as JSON. `RpcError` reaches the caller as raised; anything
+    else that goes wrong is an application error."""
+
+    def __init__(self, declared: _rpc.Declared) -> None:
         super().__init__()
-        self._callback = callback
+        self._declared = declared
 
     async def handle(self, data: RpcInvocationData) -> str:
+        declared = self._declared
         try:
-            result = self._callback(data)
-            if asyncio.iscoroutine(result):
-                return await result
-            return result  # type: ignore[return-value]
-        except (_ffi.RpcError, asyncio.CancelledError):
+            kwargs = declared.arguments(data)
+        except _rpc.InvalidArguments as e:
+            raise _application_error(f"invalid arguments for {declared.name}: {e}") from None
+        try:
+            result = declared.fn(**kwargs)
+            if inspect.isawaitable(result):
+                result = await result
+        except RpcError as e:
+            raise _ffi.RpcError.Error(code=e.code, message=e.message, data=e.data) from e
+        except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
-            raise _ffi.RpcError.Error(
-                code=1500, message=f"handler raised {type(e).__name__}: {e}", data=None
-            ) from e
+            raise _application_error(f"handler raised {type(e).__name__}: {e}") from e
+        try:
+            return _rpc.to_json(result)
+        except (TypeError, ValueError) as e:
+            raise _application_error(f"{declared.name} returned a value JSON cannot hold: {e}") from None
 
 
 class _Peer:
@@ -346,7 +374,6 @@ class _Peer:
         self._inner = _ffi.Portal(
             self._role, own, expected, options, self._dispatcher
         )
-        self._own_schema = self._inner.get_own_schema()
 
     async def connect(self, url: str, token: str) -> None:
         """Join the room. The token needs `canUpdateOwnMetadata`: a peer
@@ -458,14 +485,45 @@ class _Peer:
     def on_active_operator_changed(self, callback: Callable[[Optional[str]], Any]) -> None:
         self._dispatcher.callbacks["active_operator_changed"] = callback
 
-    def register_rpc_method(self, method: str, handler: Callable[[RpcInvocationData], Any]) -> None:
-        """`handler` is a `def` or `async def` returning `str`, run on this
-        peer's asyncio loop. A robot registers every RPC its schema declares
-        before it connects."""
-        self._inner.register_rpc_method(method, _RpcHandlerAdapter(handler))
+    def rpc(
+        self,
+        fn: Optional[Callable[..., Any]] = None,
+        *,
+        name: Optional[str] = None,
+        description: Optional[str] = None,
+        timeout: float = 10.0,
+        active_operator_only: bool = False,
+    ) -> Any:
+        """Declare an RPC, before `connect`: `@peer.rpc` or `@peer.rpc(...)`
+        on a `def` or `async def`, run on this peer's asyncio loop.
 
-    def unregister_rpc_method(self, method: str) -> None:
-        self._inner.unregister_rpc_method(method)
+        Its name is the function's, its description the docstring, and its
+        parameters the type hints: `bool`, `int`, `float`, `str`, `list[T]`,
+        `dict`, `Optional[T]`, `Literal[...]`, or a dataclass or `TypedDict`
+        for an object. `Annotated[T, "text"]` describes one; a default makes
+        it optional. A parameter typed `RpcInvocationData` gets the call
+        itself. A call's arguments are checked against the hints, and the
+        return value is sent back as JSON. `raise RpcError(code, message)`
+        answers with that code.
+
+        `timeout` is how many seconds a caller waits. With
+        `active_operator_only`, any other caller is refused with
+        `NOT_AUTHORIZED` (2003). The RPC is listed in the schema this peer
+        stores, so every other peer and agent can call it."""
+
+        def declare(fn: Callable[..., Any]) -> Callable[..., Any]:
+            declared = _rpc.Declared.from_function(fn, name, description)
+            method = _ffi.RpcMethod(
+                name=declared.name,
+                description=declared.description,
+                params_json=json.dumps(declared.params),
+                timeout_ms=max(0, round(timeout * 1000)),
+                active_operator_only=active_operator_only,
+            )
+            self._inner.register_rpc(method, _RpcHandlerAdapter(declared))
+            return fn
+
+        return declare if fn is None else declare(fn)
 
     async def perform_rpc(
         self,
@@ -506,14 +564,15 @@ class Robot(_Peer):
             time_sync_source=time_sync_source,
             _clock_skew_us=_clock_skew_us,
         )
-        self._schema = RobotSchema._from_json(self._own_schema.schema_json)
 
     def get_schema(self) -> RobotSchema:
-        return self._schema
+        """With the RPCs declared so far."""
+        return RobotSchema._from_json(self._inner.get_own_schema().schema_json)
 
     def get_raw_schema(self) -> str:
-        """The schema as written, comments included."""
-        return self._own_schema.yaml
+        """The schema as stored: as written, comments included, with the
+        RPCs declared so far appended."""
+        return self._inner.get_own_schema().yaml
 
     def send_state(
         self,
@@ -599,14 +658,50 @@ def _function_tools(
     return [function_tool(tool(spec["name"]), raw_schema=spec) for spec in specs]
 
 
-def _rpc_tools(owner: "_Peer", identity: str, specs: List[Dict[str, Any]]) -> List[Any]:
-    async def call(name: str, arguments: Dict[str, Any]) -> str:
-        return await owner.perform_rpc(name, json.dumps(arguments), destination=identity)
+class _Callee:
+    """A peer whose RPCs can be called: with keyword arguments, or as agent
+    tools. Each call waits the RPC's declared `timeout`."""
 
-    return _function_tools(specs, call, "get_rpc_tool_schemas()")
+    _owner: "_Peer"
+    identity: str
+    get_schema: Callable[[], Any]
+    _tool_schemas: Callable[[], List[Dict[str, Any]]]
+
+    async def _perform(self, method: str, arguments: Dict[str, Any]) -> str:
+        """The reply as sent: JSON text."""
+        schema = self.get_schema()
+        rpc = None if schema is None else schema.rpcs.get(method)
+        timeout = 10.0 if rpc is None else rpc.timeout
+        payload = json.dumps(arguments)
+        return await self._owner.perform_rpc(
+            method, payload, destination=self.identity, response_timeout_ms=round(timeout * 1000)
+        )
+
+    async def call(self, method: str, /, **arguments: Any) -> Any:
+        """Call one of its RPCs with keyword arguments; returns the reply
+        parsed from JSON. An error the RPC answers with raises
+        `PortalError.Rpc`."""
+        reply = await self._perform(method, arguments)
+        return json.loads(reply) if reply else None
+
+    def get_rpc_tool_schemas(self, prefix: str = "") -> List[Dict[str, Any]]:
+        """Every RPC it declared, as `{name, description, parameters}` tool
+        definitions, each name after `prefix`. Empty if it declared none."""
+        return [{**spec, "name": prefix + spec["name"]} for spec in self._tool_schemas()]
+
+    def get_rpc_tools(self, prefix: str = "") -> List[Any]:
+        """One LiveKit Agents function tool per RPC it declared, named after
+        `prefix`, which keeps two peers' tools apart. Calling a tool calls
+        the RPC with its arguments and returns the reply text. Needs
+        `livekit-agents`."""
+
+        async def call(name: str, arguments: Dict[str, Any]) -> str:
+            return await self._perform(name[len(prefix):], arguments)
+
+        return _function_tools(self.get_rpc_tool_schemas(prefix), call, "get_rpc_tool_schemas()")
 
 
-class Participant:
+class Participant(_Callee):
     """An operator or observer, as any other peer sees it."""
 
     def __init__(self, info: _ffi.ParticipantInfo, owner: "_Peer") -> None:
@@ -630,21 +725,15 @@ class Participant:
         return None if text is None else ParticipantSchema._from_json(text)
 
     def get_raw_schema(self) -> Optional[str]:
-        """The yaml as the participant wrote it, comments included."""
+        """The yaml as the participant wrote it, comments included, with
+        its RPCs appended."""
         return self._info.yaml
 
-    def get_rpc_tool_schemas(self) -> List[Dict[str, Any]]:
-        """Every RPC its schema declares, as `{name, description,
-        parameters}` tool definitions. Empty without a schema."""
+    def _tool_schemas(self) -> List[Dict[str, Any]]:
         return json.loads(self._info.rpc_tools_json)
 
-    def get_rpc_tools(self) -> List[Any]:
-        """One LiveKit Agents function tool per RPC its schema declares.
-        Needs `livekit-agents`."""
-        return _rpc_tools(self._owner, self.identity, self.get_rpc_tool_schemas())
 
-
-class RobotParticipant:
+class RobotParticipant(_Callee):
     def __init__(self, info: _ffi.RobotInfo, owner: "_Remote") -> None:
         self._info = info
         self._owner = owner
@@ -665,27 +754,19 @@ class RobotParticipant:
         return self._schema
 
     def get_raw_schema(self) -> str:
-        """The yaml as the robot wrote it, comments included: what to hand
-        a model as context."""
+        """The yaml as the robot wrote it, comments included, with its RPCs
+        appended: what to hand a model as context."""
         return self._info.yaml
 
-    def get_rpc_tool_schemas(self) -> List[Dict[str, Any]]:
-        """Every RPC the schema declares, as `{name, description,
-        parameters}` tool definitions."""
+    def _tool_schemas(self) -> List[Dict[str, Any]]:
         return json.loads(_ffi.schema_rpc_tools(self._info.yaml))
-
-    def get_rpc_tools(self) -> List[Any]:
-        """One LiveKit Agents function tool per RPC the schema declares. Calling
-        a tool performs the RPC on the robot with the arguments as a JSON
-        payload. Needs `livekit-agents`."""
-        return _rpc_tools(self._owner, self.identity, self.get_rpc_tool_schemas())
 
 
 class _Remote(_Peer):
-    """`schema` describes this peer: its `meta` and the `rpcs` it offers,
-    as a path, yaml text or a dict. It is stored in the room at connect,
-    for every other peer to read. Every RPC it declares must be registered
-    before `connect`.
+    """`schema` describes this peer, its `meta`, as a path, yaml text or a
+    dict. It is stored in the room at connect, with the RPCs declared with
+    `@peer.rpc`, for every other peer to read. One with RPCs and no schema
+    gets one made from its role.
 
     `robot_schema` is the robot this peer expects: with it,
     `find_robot_participant` rejects a robot whose schema differs on the
@@ -713,8 +794,6 @@ class _Remote(_Peer):
             action_subscription=action_subscription,
             _clock_skew_us=_clock_skew_us,
         )
-        own = self._own_schema
-        self._schema = None if own is None else ParticipantSchema._from_json(own.schema_json)
         self._robot: Optional[RobotParticipant] = None
         # Weak: Rust holds the dispatcher, so a strong reference back to this
         # peer would keep it, and its connection, alive after it is dropped.
@@ -722,12 +801,16 @@ class _Remote(_Peer):
         self._dispatcher.robot_hook = lambda robot: (method := hook()) and method(robot)
 
     def get_schema(self) -> Optional[ParticipantSchema]:
-        """This peer's own schema, `None` if it was built without one."""
-        return self._schema
+        """This peer's own schema, with the RPCs declared so far. `None`
+        with neither a schema nor RPCs."""
+        own = self._inner.get_own_schema()
+        return None if own is None else ParticipantSchema._from_json(own.schema_json)
 
     def get_raw_schema(self) -> Optional[str]:
-        """This peer's own schema as written, comments included."""
-        return None if self._own_schema is None else self._own_schema.yaml
+        """This peer's own schema as stored: as written, comments included,
+        with the RPCs declared so far appended."""
+        own = self._inner.get_own_schema()
+        return None if own is None else own.yaml
 
     def _set_robot(self, info: Optional[_ffi.RobotInfo]) -> Optional[RobotParticipant]:
         robot = None if info is None else RobotParticipant(info, self)

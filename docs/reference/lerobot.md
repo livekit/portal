@@ -103,14 +103,15 @@ older than the action group's `max_age_ms`.
 
 ### Writing the schema by hand
 
-For several groups at their own rates, views, RPCs or `meta`, pass a schema
-instead:
+For several groups at their own rates, views or `meta`, pass a schema
+instead. RPCs are functions, declared under their keys as `@robot.rpc` takes
+them:
 
 ```python
 teleop = LiveKitTeleoperator(
     LiveKitTeleoperatorConfig(url=..., token=..., schema="portal.yaml"),
     robot=robot,
-    rpc_handlers={"home": home},              # one per RPC the schema declares
+    rpc_handlers={"home": home},              # home is type-hinted, with a docstring
 )
 ```
 

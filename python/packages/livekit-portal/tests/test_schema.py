@@ -77,7 +77,9 @@ def test_raw_schema_is_the_text_as_written(tmp_path):
     path.write_text(YAML)
     assert Robot(YAML).get_raw_schema() == YAML
     assert "# shoulder" in Robot(path).get_raw_schema()
-    assert json.loads(Robot(AS_DICT).get_raw_schema()) == AS_DICT
+    raw = Robot(AS_DICT).get_raw_schema()
+    assert raw.splitlines()[:2] == ['"version": 2', '"role": "robot"']
+    assert RobotSchema.parse(raw) == Robot(YAML).get_schema()
 
 
 def test_a_missing_file_and_a_wrong_type_fail_plainly(tmp_path):
@@ -126,6 +128,9 @@ def test_the_full_example_parses():
     assert schema.views == {"policy": View("policy", 10.0, ["arm.left", "front"])}
     rpc = schema.rpcs["move_to"]
     assert rpc.params["properties"] == {"x": {"type": "number"}}
+    assert (rpc.description, rpc.timeout, rpc.active_operator_only) == (
+        "Move the end effector to x, in metres.", 10, False,
+    )
 
 
 def test_an_empty_views_list_means_no_views():
@@ -158,14 +163,12 @@ def test_meta_is_kept_wherever_it_is_written():
                 }
             ],
             "telemetry": [{"name": "battery", "dtype": "f32", "meta": {"unit": "V"}}],
-            "rpcs": [{"name": "home", "meta": {"description": "Go home."}}],
         }
     )
     assert schema.meta == {"robot": "so101"}
     assert schema.state["arm"].meta == {"side": "left"}
     assert schema.state["arm"].fields["j"].meta == {"unit": "rad"}
     assert schema.telemetry["battery"].meta == {"unit": "V"}
-    assert schema.rpcs["home"].meta == {"description": "Go home."}
 
 
 INVALID = {
@@ -205,12 +208,14 @@ def test_the_schema_name_is_a_hash_of_the_text():
     assert ffi.schema_name(YAML.replace("# shoulder", "# elbow")) != name
 
 
+# As stored: Portal writes `rpcs` from the RPCs declared in code.
 TOOLS = _with(
     rpcs=[
         {
             "name": "move_to",
+            "description": "Move the arm.",
             "params": {"type": "object", "properties": {"x": {"type": "number"}}},
-            "meta": {"description": "Move the arm."},
+            "timeout": 2,
         },
         {"name": "home"},
     ]
@@ -239,6 +244,8 @@ def test_every_declared_rpc_becomes_a_tool_schema():
         {"name": "home", "description": "", "parameters": {"type": "object", "properties": {}}},
     ]
     assert list(robot.get_schema().rpcs) == ["move_to", "home"]
+    assert robot.get_schema().rpcs["move_to"].timeout == 2
+    assert robot.get_schema().rpcs["home"].timeout == 10
 
 
 def test_rpc_tools_need_livekit_agents(monkeypatch):

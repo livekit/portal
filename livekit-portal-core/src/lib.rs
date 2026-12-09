@@ -35,16 +35,16 @@ use std::sync::Arc;
 
 pub use livekit_portal_wire as wire;
 pub use livekit_portal_wire::{
-    Codec, DType, Field, Group, Meta, PROTOCOL_VERSION, ParticipantSchema, RobotSchema, Rpc,
-    SchemaError, StallBehavior, Video, View,
+    Codec, DEFAULT_RPC_TIMEOUT, DType, Field, Group, Meta, PROTOCOL_VERSION, ParticipantSchema,
+    RobotSchema, Rpc, SchemaError, StallBehavior, Video, View,
 };
 
 pub use base::{SendKeypoint, SendTelemetry};
 pub use error::{PortalError, PortalResult};
 pub use frame::FramePayload;
 pub use io::{
-    Connect, Event, Input, OpId, Output, Packet, ParticipantInfo, RPC_NO_ROBOT, RobotInfo, RpcId,
-    RpcRequest, SET_ACTIVE_OPERATOR_RPC, Step,
+    Connect, Event, Input, OpId, Output, Packet, ParticipantInfo, RPC_NO_ROBOT, RPC_NOT_AUTHORIZED,
+    RobotInfo, RpcId, RpcRequest, SET_ACTIVE_OPERATOR_RPC, Step,
 };
 pub use keypoint::Keypoint;
 pub use metrics::{
@@ -171,18 +171,35 @@ impl<F: FramePayload> PortalCore<F> {
         self.base().own_schema.as_ref().map(|own| (own.yaml.clone(), own.schema.clone()))
     }
 
-    /// Every RPC this peer's schema declares.
-    pub fn declared_rpcs(&self) -> Vec<String> {
+    /// Before the first connect only: it is added to the schema this peer stores.
+    pub fn declare_rpc(&mut self, rpc: Rpc) -> PortalResult<()> {
         match self {
-            PortalCore::Robot(robot) => {
-                robot.schema().rpcs.iter().map(|r| r.name.clone()).collect()
-            }
+            PortalCore::Robot(robot) => robot.declare_rpc(rpc),
+            PortalCore::Remote(remote) => remote.base.declare_own_rpc(rpc),
+        }
+    }
+
+    /// The RPCs this peer declared.
+    pub fn declared_rpcs(&self) -> &[Rpc] {
+        match self {
+            PortalCore::Robot(robot) => &robot.schema().rpcs,
             PortalCore::Remote(remote) => {
-                let own = remote.base.own_schema.as_ref();
-                own.map(|o| o.schema.rpcs.iter().map(|r| r.name.clone()).collect())
-                    .unwrap_or_default()
+                remote.base.own_schema.as_ref().map_or(&[], |own| &own.schema.rpcs)
             }
         }
+    }
+
+    /// Checked before a declared RPC's handler runs: one for the active operator only refuses
+    /// anyone else.
+    pub fn authorize_rpc(&self, method: &str, caller: &str) -> Result<(), RpcError> {
+        let rpc = self.declared_rpcs().iter().find(|r| r.name == method);
+        if rpc.is_some_and(|r| r.active_operator_only)
+            && self.base().roster.active_operator.as_deref() != Some(caller)
+        {
+            let message = format!("{method} is for the active operator only");
+            return Err(RpcError::new(RPC_NOT_AUTHORIZED, message, None));
+        }
+        Ok(())
     }
 
     pub fn options(&self) -> &Options {

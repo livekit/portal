@@ -57,8 +57,8 @@ impl RobotParticipant {
 /// The schemas an operator or observer is built with. Both are yaml text.
 #[derive(Debug, Clone, Default)]
 pub struct Schemas {
-    /// The schema describing this peer: `meta` and `rpcs`. Stored in the room
-    /// at connect, for every other peer to read.
+    /// The schema describing this peer, `meta` only. Stored in the room at
+    /// connect, with the RPCs declared in code, for every other peer to read.
     pub schema: Option<String>,
     /// The robot this peer expects. A robot whose schema differs on the wire
     /// is rejected, with the differences listed.
@@ -90,7 +90,7 @@ impl Remote {
         self.shared.with_core(|core, _| core.get_own_schema()).map(|(_, schema)| schema)
     }
 
-    /// This peer's own schema as it was written.
+    /// This peer's own schema as written, with the RPCs declared so far.
     pub fn get_raw_schema(&self) -> Option<Arc<str>> {
         self.shared.with_core(|core, _| core.get_own_schema()).map(|(yaml, _)| yaml)
     }

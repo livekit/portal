@@ -210,14 +210,16 @@ A free-form annotation, broadcast as a **reliable** data packet on
 
 ## RPC
 
-Beyond the one reserved method, RPC is plain LiveKit RPC. Payloads are UTF-8
-strings, opaque to Portal, JSON by convention. Method names starting with
-`portal.` are reserved.
+Beyond the one reserved method, RPC is plain LiveKit RPC. Method names starting
+with `portal.` are reserved.
 
-The schema's `rpcs:` list describes the robot's methods: `name`, a JSON Schema
-of the payload in `params`, and `meta`. Every entry is meant to be offered to
-an agent as a tool, with `meta.description` as the tool description. The list is a
-description only: calls are ordinary LiveKit RPC to the robot participant.
+A peer's stored schema ends with an `rpcs:` list that Portal writes from the
+RPCs declared in code, one JSON object per line: `name`, `description`,
+`params` (the JSON Schema of the payload), `timeout` in seconds and
+`active_operator_only`. See [Schema](schema.md#rpcs-declared-in-code). The
+payload of a declared RPC is a JSON object of its arguments, and the reply is
+JSON. A peer refuses a call to an `active_operator_only` RPC from anyone but
+the robot's active operator with code `2003`.
 
 See [RPC](api.md#rpc) for the SDK-level surface.
 

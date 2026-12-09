@@ -1,7 +1,9 @@
 # Schema
 
 The schema is the robot's yaml. It declares the robot's state and action
-groups, cameras, views, telemetry fields and RPCs.
+groups, cameras, views and telemetry fields. RPCs are not in it: they are
+[declared in code](#rpcs-declared-in-code), and Portal adds them to the schema
+it stores.
 
 - **Only the robot loads it.** On connect the robot stores the yaml in the
   room, and operators and observers fetch it with `find_robot_participant()`.
@@ -66,16 +68,6 @@ videos:
 views:
   - { name: balance, rate: 100, include: [arm] }
   - { name: policy, rate: 10, include: [arm, base, front, wrist], tick: front }
-
-rpcs:
-  - name: move_to
-    params:
-      type: object
-      properties:
-        x: { type: number }
-      required: [x]
-    meta: { description: "Move the gripper to x, in meters." }
-  - name: home
 ```
 
 Fields listed straight under `state:` or `action:`, as bare
@@ -88,15 +80,14 @@ either all groups or all bare fields.
 |---|---|---|---|
 | `version` | int | **required** | Version of the schema format. Currently `2`. Any other value is rejected. |
 | `role` | string | **required** | Whose schema it is: `robot`, `operator` or `observer`. A schema passed where another role's is needed is rejected at construction, for example a robot's passed as an operator's own `schema=`. |
-| `meta` | map | `{}` | Free-form, here and on a group, field, camera or RPC. Portal carries it and never reads it, except an RPC's `meta.description`. Use it for descriptions, units, limits and frames of reference. |
+| `meta` | map | `{}` | Free-form, here and on a group, field or camera. Portal carries it and never reads it. Use it for descriptions, units, limits and frames of reference. |
 | `state` | list | `[]` | State groups, sent by the robot. |
 | `action` | list | `[]` | Action groups, sent by operators. |
 | `telemetry` | list | `[]` | Telemetry fields. |
 | `videos` | list | `[]` | Cameras, sent by the robot. |
 | `views` | list | one view of everything | Observations offered to every operator and observer. |
-| `rpcs` | list | `[]` | RPCs the robot answers. |
 
-An unknown key at any level is an error.
+An unknown key at any level is an error, and so is `rpcs`: Portal writes it.
 
 ## `state` and `action`
 
@@ -182,40 +173,51 @@ A view is an observation a consumer can ask for.
 
 The rule a view follows is in [Synchronization](synchronization.md).
 
-## `rpcs`
+## RPCs declared in code
 
-| Key | Type | Default | Description |
-|---|---|---|---|
-| `name` | string | **required** | The RPC method name. Unique. Names starting with `portal.` are reserved. Every RPC listed is offered to LiveKit agents as a tool. |
-| `params` | map | none | JSON Schema of the payload. Must be an object. Portal does not check payloads against it. |
-| `meta` | map | `{}` | Free-form. `meta.description` becomes the tool description. |
+A peer declares its RPCs in code before `connect`: `@robot.rpc` in Python,
+`register_rpc` in Rust. See [RPC](api.md#rpc). At `connect`, Portal stores the
+schema with one line per RPC appended, so `get_raw_schema()`, other peers and
+agents see one schema:
 
-Declaring an RPC does not register it: the robot must call
-`register_rpc_method` for each one before `connect`. See [RPC](api.md#rpc).
+```yaml
+# Added by Portal from the robot's code.
+rpcs:
+  - {"name":"move_to","description":"Move the end effector to (x, y), in metres.","params":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"}},"required":["x","y"]},"timeout":10,"active_operator_only":false}
+```
+
+| Key | Description |
+|---|---|
+| `name` | Letters, digits, `_` and `-`, at most 64, so every name is a valid tool name. Unique. |
+| `description` | What the RPC does, for an agent. |
+| `params` | JSON Schema of the payload, a JSON object of the arguments. |
+| `timeout` | Seconds a caller waits. |
+| `active_operator_only` | Any caller other than the active operator is refused. |
+
+The schema's name is the hash of this final text. A `rpcs:` section in a
+schema you write is an error.
 
 ## An operator's or observer's schema
 
-The same format with `role: operator` or `role: observer` and two sections,
-`meta` and `rpcs`. The other sections say what is on the wire, and only the
-robot does that.
+The same format with `role: operator` or `role: observer` and one section,
+`meta`. The other sections say what is on the wire, and only the robot does
+that.
 
 ```yaml
 version: 2
 role: operator
 meta: { description: "Pi0 policy, fine-tuned on tabletop pick and place." }
-rpcs:
-  - name: run_task
-    params: { type: object, properties: { prompt: { type: string } }, required: [prompt] }
-    meta: { description: "Run the policy on a task until it reports done." }
 ```
 
 Pass it as `Operator(schema="policy.yaml")`. Other peers read it from
-[`get_operator_participants()`](api.md#operators-and-observers).
+[`get_operator_participants()`](api.md#operators-and-observers). An operator
+or observer that declares RPCs and passes no schema gets one made from
+`version: 2`, its `role:` and the RPCs.
 
 ## Schema ID
 
 The schema's name is `portal/` followed by the first 8 bytes, in hex, of the
-SHA-256 of the yaml text. Every data track is tagged with it, and the robot
+SHA-256 of the stored yaml text, RPCs included. Every data track is tagged with it, and the robot
 announces it. Any change to the file, a comment included, gives a new ID.
 
 ## Checking against a local schema
@@ -234,6 +236,7 @@ the entry at fault:
 unsupported schema version 1; this build supports version 2
 yaml parse error: unknown field `tolerance`, expected one of version, role, meta, state, action, telemetry, videos, views, rpcs
 invalid schema: it is an operator's schema (`role: operator`), and `role: robot` is needed here
+invalid schema: `rpcs` is not a schema section: declare RPCs in code, with the `rpc` decorator in Python or `register_rpc` in Rust
 yaml parse error: error: line 3 column 24: unknown variant `float64`, expected one of f64, f32, i32, i16, i8, u32, u16, u8, bool
 yaml parse error: error: line 3 column 23: unknown variant `theora`, expected one of h264, vp8, vp9, av1, h265
 invalid schema: state: mixes groups with bare fields; use one form

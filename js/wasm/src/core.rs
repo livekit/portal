@@ -483,11 +483,6 @@ impl Core {
         js::to_value(&found.iter().map(|p| JsParticipant::from(p.as_ref())).collect::<Vec<_>>())
     }
 
-    #[wasm_bindgen(js_name = declaredRpcs)]
-    pub fn declared_rpcs(&self) -> Vec<String> {
-        self.inner.declared_rpcs()
-    }
-
     pub fn identity(&self) -> Option<String> {
         self.inner.identity().map(str::to_string)
     }

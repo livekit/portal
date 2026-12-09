@@ -62,7 +62,8 @@ class LiveKitTeleoperator(Teleoperator):
 
     The Portal schema comes from the local ``robot``'s features, else from
     ``config.motors`` + ``config.camera_names``, else from ``config.schema``.
-    ``rpc_handlers`` needs a handler for each RPC ``config.schema`` declares.
+    ``rpc_handlers`` are declared as RPCs under their keys, as ``@robot.rpc``
+    takes them: type-hinted, with a docstring.
     """
 
     config_class = LiveKitTeleoperatorConfig
@@ -213,7 +214,7 @@ class LiveKitTeleoperator(Teleoperator):
         try:
             self._portal = PortalRobot(self._schema_source)
             for method, handler in self._rpc_handlers.items():
-                self._portal.register_rpc_method(method, handler)
+                self._portal.rpc(name=method)(handler)
             self._run(self._portal.connect(self.config.url, self.config.token))
         except BaseException:
             self._portal = None

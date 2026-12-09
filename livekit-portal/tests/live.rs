@@ -22,8 +22,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use livekit_portal::{
-    Observer, Operator, Options, PortalError, Robot, RpcHandler, Schemas, Source, TypedValue,
-    Values, View,
+    DEFAULT_RPC_TIMEOUT, Observer, Operator, Options, PortalError, RPC_NOT_AUTHORIZED, Robot,
+    RpcHandler, RpcMethod, Schemas, Source, TypedValue, Values, View,
 };
 
 const SCHEMA: &str = r#"
@@ -56,9 +56,6 @@ videos:
 views:
   - { name: fast, rate: 50, include: [arm] }
   - { name: policy, rate: 10, include: [arm, base, front] }
-
-rpcs:
-  - name: home
 "#;
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -91,11 +88,22 @@ fn values(pairs: &[(&str, TypedValue)]) -> Values {
     pairs.iter().map(|(name, value)| (name.to_string(), *value)).collect()
 }
 
+fn rpc(name: &str, handler: RpcHandler) -> RpcMethod {
+    RpcMethod {
+        name: name.into(),
+        description: format!("{name}, for the test."),
+        params: serde_json::json!({ "type": "object", "properties": {} }),
+        timeout: DEFAULT_RPC_TIMEOUT,
+        active_operator_only: false,
+        handler,
+    }
+}
+
 fn robot() -> Robot {
     let robot = Robot::new(SCHEMA, Options::default()).unwrap();
     let home: RpcHandler =
         Arc::new(|data| Box::pin(async move { Ok(format!("homed:{}", data.payload)) }));
-    robot.register_rpc_method("home", home);
+    robot.register_rpc(rpc("home", home)).unwrap();
     robot
 }
 
@@ -135,8 +143,10 @@ async fn a_session_end_to_end() {
     op.connect(&url, &token(&room, "op")).await.unwrap();
     let found = op.find_robot_participant(WAIT).await.unwrap();
     assert_eq!(found.identity(), "robot");
-    assert_eq!(found.get_raw_schema(), SCHEMA, "comments and all");
-    assert_eq!(found.get_schema(), robot.schema());
+    assert_eq!(found.get_raw_schema(), &*robot.raw_schema());
+    assert!(found.get_raw_schema().starts_with(SCHEMA), "comments and all");
+    assert_eq!(found.get_schema(), &robot.schema());
+    assert_eq!(found.get_schema().rpcs[0].description, "home, for the test.");
     assert!(found.get_raw_schema().contains("# shoulder"));
     assert!(op.is_time_synced());
     let names: Vec<_> = op.get_views().into_iter().map(|v| v.name).collect();
@@ -277,13 +287,35 @@ async fn a_robot_with_another_schema_is_rejected() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_robot_must_handle_the_rpcs_it_declares() {
+async fn an_rpc_for_the_active_operator_only_refuses_others() {
     let Some(url) = url() else {
         return;
     };
-    let robot = Robot::new(SCHEMA, Options::default()).unwrap();
-    let result = robot.connect(&url, &token(&room("rpc"), "robot")).await;
-    assert!(matches!(result, Err(PortalError::RpcWithoutHandler { method }) if method == "home"));
+    let room = room("rpc");
+    let robot = robot();
+    let drive: RpcHandler = Arc::new(|data| Box::pin(async move { Ok(data.caller_identity) }));
+    robot.register_rpc(RpcMethod { active_operator_only: true, ..rpc("drive", drive) }).unwrap();
+    robot.connect(&url, &token(&room, "robot")).await.unwrap();
+    let late: RpcHandler = Arc::new(|_| Box::pin(async move { Ok(String::new()) }));
+    let refused = robot.register_rpc(rpc("late", late));
+    assert!(matches!(refused, Err(PortalError::RpcAfterConnect)));
+    assert_eq!(robot.get_rpcs().len(), 2);
+
+    let op = Operator::new(Options::default()).unwrap();
+    op.connect(&url, &token(&room, "op")).await.unwrap();
+    let found = op.find_robot_participant(WAIT).await.unwrap();
+    assert!(found.get_schema().rpcs[1].active_operator_only);
+    let call = || op.perform_rpc(None, "drive", "{}".into(), None);
+    match call().await {
+        Err(PortalError::Rpc(e)) => assert_eq!(e.code, RPC_NOT_AUTHORIZED, "{e}"),
+        other => panic!("not refused: {other:?}"),
+    }
+    op.set_active_operator(Some("op".into())).await.unwrap();
+    until("the pointer", || robot.get_active_operator().as_deref() == Some("op")).await;
+    assert_eq!(call().await.unwrap(), "op");
+
+    op.disconnect().await.unwrap();
+    robot.disconnect().await.unwrap();
 }
 
 async fn control_survives_a_reconnect(full: bool) {

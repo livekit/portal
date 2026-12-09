@@ -8,7 +8,7 @@ The [Rust crate](#rust) mirrors it. For a running application, start with the
 The usual order of calls:
 
 1. Construct a `Robot`, `Operator` or `Observer`.
-1. Register callbacks and RPC handlers.
+1. Register callbacks and declare RPCs.
 1. `connect` to a LiveKit room.
 1. Operator and observer: `find_robot_participant`.
 1. Send and receive.
@@ -27,7 +27,7 @@ Observer(*, schema=None, robot_schema=None, e2ee_key=None, time_sync_source="por
 
 | Argument | Default | Meaning |
 |---|---|---|
-| `schema` | required on `Robot` | The schema describing this peer: a path, the yaml text, or a dict of the same shape. Every key is in [Schema](schema.md). An operator's or observer's holds `meta` and `rpcs` only, see [Operators and observers](#operators-and-observers). |
+| `schema` | required on `Robot` | The schema describing this peer: a path, the yaml text, or a dict of the same shape. Every key is in [Schema](schema.md). An operator's or observer's holds `meta` only, see [Operators and observers](#operators-and-observers). |
 | `robot_schema` | `None` | Operator and observer: the robot this peer expects, see [Find the robot](#find-the-robot). |
 | `e2ee_key` | `None` | Shared-key encryption. See [E2EE](e2ee.md). |
 | `time_sync_source` | `"portal"` | Where `get_time_us()` comes from. See [Time sync](#time-sync). |
@@ -46,14 +46,13 @@ peer.role                    # Role.ROBOT | Role.OPERATOR | Role.OBSERVER
 
 - The token needs `can_update_own_metadata=True`: every role sets its
   `lk.portal.role` and `lk.portal.version` attributes on connect.
-- `connect` stores the peer's schema in the room, if it has one. That needs
-  participant data blobs enabled on the server.
+- `connect` stores the peer's schema in the room, with the RPCs it declared,
+  if it has either. That needs participant data blobs enabled on the server.
 - `Observer.disconnect()` also stops a recording.
 
 | Error | When |
 |---|---|
 | `AlreadyConnected` | `connect` on a connected peer. |
-| `RpcWithoutHandler` | The peer's schema declares an RPC with no registered handler. |
 | `Room` | Bad token, missing metadata grant, or data blobs off on the server. |
 
 ### Read the schema
@@ -68,12 +67,13 @@ schema.state["arm"].fields["joint1"].meta    # {"unit": "rad"}
 schema.action["arm"].max_age_ms              # 200.0
 schema.videos["front"].codec                 # "h264"
 schema.views["policy"].include               # ["arm", "base", "front"]
-schema.rpcs["home"].params                   # JSON Schema, or None
+schema.rpcs["home"].params                   # JSON Schema of its arguments
 schema.state_fields()                        # every state field, across groups
 schema.action_fields()
 ```
 
-`get_raw_schema()` returns the yaml as written, comments included.
+`get_raw_schema()` returns the yaml as written, comments included, with the
+[RPCs declared in code](schema.md#rpcs-declared-in-code) appended.
 `RobotSchema.parse(source)` parses without connecting and raises
 `PortalError.Schema`.
 
@@ -95,7 +95,8 @@ fetched and the clock has synced once.
 | `identity` | The robot's identity in the room. |
 | `schema_name` | `portal/<hash of the yaml>`. |
 | `get_schema()`, `get_raw_schema()` | The parsed schema, and the yaml text unchanged. |
-| `get_rpc_tools()`, `get_rpc_tool_schemas()` | See [RPC](#rpc). |
+| `call(method, **arguments)` | Calls one of its RPCs. See [RPC](#rpc). |
+| `get_rpc_tools(prefix="")`, `get_rpc_tool_schemas(prefix="")` | See [RPCs as agent tools](#rpcs-as-agent-tools). |
 
 | Error | When |
 |---|---|
@@ -280,25 +281,31 @@ The handoff tutorial is [Control handoffs](../03-control-handoffs.md).
 ## Operators and observers
 
 Every role reads the others. An operator or observer may describe itself with
-a schema of its own, holding `meta` and `rpcs`.
+a schema of its own, holding `meta`, and with the RPCs it declares.
 
 ```python
 policy = Operator(schema="policy.yaml", robot_schema="robot.yaml")
-policy.register_rpc_method("run_task", run_task)     # every declared RPC, before connect
+
+@policy.rpc
+async def run_task(prompt: str) -> str:
+    """Run the policy on a task until it reports done."""
+
 await policy.connect(url, token)
 
 for peer in op.get_operator_participants():
     peer.identity                 # "policy-v1"
-    peer.get_schema()             # ParticipantSchema, or None if it declared none
-    peer.get_raw_schema()         # the yaml as written
+    peer.get_schema()             # ParticipantSchema, or None if it declared nothing
+    peer.get_raw_schema()         # the yaml as stored, RPCs appended
     peer.get_rpc_tools()          # its RPCs as agent tools, see RPC
 
 policy = await op.find_operator_participant("policy-v1")
-await op.perform_rpc("run_task", payload, destination=policy.identity)
+await policy.call("run_task", prompt="pick up the cup")
 ```
 
 - A participant that announced a schema is listed once the schema has arrived.
   One without a schema is listed at once.
+- One with RPCs and no `schema=` gets a schema made from `version: 2`, its
+  `role:` and the RPCs.
 - `op.get_schema()` and `op.get_raw_schema()` on an operator or observer return
   its own schema.
 - A schema with `state`, `action`, `telemetry`, `videos` or `views` is a
@@ -372,82 +379,126 @@ peer.get_telemetry(sender)       # latest from that peer, or None
 
 ## RPC
 
-For commands that need a reply. Every role registers and calls.
+For commands that need a reply. Every role declares and calls.
 
 ```text
-peer.register_rpc_method(method, handler)
-peer.unregister_rpc_method(method)
+@peer.rpc                                     # or @peer.rpc(name=, description=, timeout=10.0, active_operator_only=False)
+await participant.call(method, **arguments) -> Any
 await peer.perform_rpc(method, payload="", destination=None, response_timeout_ms=None) -> str
 ```
 
 ```python
-from livekit.portal import PortalError, RpcError
+from dataclasses import dataclass
+from typing import Annotated
+
+from livekit.portal import PortalError, RpcError, RpcInvocationData
 
 
-def home(data):
+@robot.rpc
+async def move_to(x: float, y: float, speed: Annotated[float, "m/s"] = 0.1) -> str:
+    """Move the end effector to (x, y), in metres."""
     if hardware.calibrating:
-        raise RpcError.Error(4001, "cannot home while calibrating", None)
-    hardware.home()
-    return "ok"
+        raise RpcError(4001, "cannot move while calibrating")
+    await hardware.move_to(x, y, speed)
+    return "done"
 
 
-robot.register_rpc_method("home", home)
+@dataclass
+class Pose:
+    x: float
+    y: float
+    yaw: Annotated[float, "rad"] = 0.0
 
+
+@robot.rpc(active_operator_only=True, timeout=60)
+async def follow(path: list[Pose]) -> int:
+    """Drive through each pose in turn. Returns the number reached."""
+    return await hardware.follow(path)
+
+
+@robot.rpc
+def stop(call: RpcInvocationData) -> None:
+    """Stop all motion now."""
+    print(f"stopped by {call.caller_identity}")
+
+
+await robot.connect(url, token)
+
+found = await op.find_robot_participant()
 try:
-    reply = await op.perform_rpc("home")
+    reply = await found.call("move_to", x=0.2, y=0.1)          # "done"
 except PortalError.Rpc as e:
     print(f"robot refused: {e}")
 ```
 
-- A handler is `def` or `async def`, takes an `RpcInvocationData` and must
-  return a string. Register before or after `connect`: the set is applied on
-  every connect.
-- The payload is a UTF-8 string Portal never reads. JSON is the convention.
-- `RpcError.Error(code, message, data)` takes all three arguments and arrives
-  at the caller as `PortalError.Rpc`, with the code and message only in
-  `str(e)`. Any other exception becomes code `1500` with the message
-  `handler raised <type>: <text>`. Codes 1001 to 1999 belong to the LiveKit
-  SDK.
-- Names starting with `portal.` are reserved.
+**Declaring.** `@peer.rpc` works on `Robot`, `Operator` and `Observer`, on a
+`def` or an `async def`, before `connect` only: after it,
+`PortalError.RpcAfterConnect`. The RPC is added to the schema the peer stores,
+so every other peer and agent sees it. See
+[RPCs declared in code](schema.md#rpcs-declared-in-code).
 
-| `RpcInvocationData` | |
-|---|---|
-| `payload` | The caller's string. |
-| `caller_identity` | Who called. |
-| `request_id` | The same on both sides. |
-| `response_timeout_ms` | How long the caller will wait. |
+| Option | Default | |
+|---|---|---|
+| `name` | the function's name | Letters, digits, `_` and `-`, at most 64. Unique per peer. A bad one raises `PortalError.InvalidRpc`. |
+| `description` | the docstring | What an agent reads. |
+| `timeout` | `10.0` | Seconds a caller waits: `call()`, the agent tools and the code environment. |
+| `active_operator_only` | `False` | Any caller other than the active operator is refused with code `2003` before the function runs. |
 
-**Default destination.** An operator or observer calls the robot. The robot
-calls the active operator. Otherwise the one other Portal peer, else `NoPeer`
-or `AmbiguousPeer`: pass `destination`.
+**Parameters** come from the type hints: `bool`, `int`, `float`, `str`,
+`list[T]`, `dict`, `Optional[T]`, `Literal[...]`, and a dataclass or
+`TypedDict` for a nested object. A default makes a parameter optional.
+`Annotated[T, "text"]` describes one. A parameter typed `RpcInvocationData`
+gets the call itself (`caller_identity`, `payload`, `request_id`,
+`response_timeout_ms`) and is not an argument. Anything else, a missing hint,
+`*args` or `**kwargs` raise `TypeError` at the decorator:
+``move_to: parameter `frame` has a type an RPC cannot take: Frame``.
+
+**A call.** The payload is a JSON object of the arguments. Portal checks it
+against the hints, builds dataclasses from their objects, and calls the
+function with keyword arguments. A payload that does not fit is answered with
+code `1500`: ``invalid arguments for move_to: `x` must be a number``. An
+integer is accepted for a `float`, a `bool` is not a number, and `null` is
+accepted only for an `Optional`.
+
+**The reply** is the return value as JSON: `None` is `null`, and numpy values
+and dataclasses are converted. `call()` parses it back. A value JSON cannot
+hold is answered with code `1500`.
+
+**Errors.** `raise RpcError(code, message, data=None)` answers with that code.
+Any other exception answers with code `1500` and the message
+`handler raised <type>: <text>`. The caller gets `PortalError.Rpc`, with the
+code and message in `str(e)`. Codes 1001 to 1999 belong to the LiveKit SDK.
+
+**Raw calls.** `perform_rpc` sends a string and returns the reply text as
+sent. An operator or observer calls the robot by default, the robot the active
+operator, otherwise the one other Portal peer, else `NoPeer` or
+`AmbiguousPeer`: pass `destination`.
 
 **Limits**, from the LiveKit SDK: `RpcError.message` 256 bytes and
 `RpcError.data` 15 KB. Payloads between Portal peers have no 15 KB cap. To a
 peer on the legacy RPC transport, a request over 15 KB fails with code `1402`
 and a response with `1504`.
 
-### Declared RPCs as agent tools
+### RPCs as agent tools
 
-A robot lists its RPCs under [`rpcs:`](schema.md) in the schema. Each declared
-RPC is a tool an LLM can call.
+Every RPC a peer declares is a tool an LLM can call.
 
 ```python
 found = await op.find_robot_participant()
 
-tools = found.get_rpc_tools()            # LiveKit Agents function tools
-specs = found.get_rpc_tool_schemas()     # [{"name", "description", "parameters"}]
+tools = found.get_rpc_tools(prefix="robot_")           # LiveKit Agents function tools
+specs = found.get_rpc_tool_schemas()                   # [{"name", "description", "parameters"}]
+agent = Agent(instructions="...", tools=tools + policy.get_rpc_tools(prefix="policy_"))
 ```
 
-- `get_rpc_tools()` needs `livekit-agents` installed. Calling a tool performs
-  the RPC on the robot with the arguments as a JSON payload. The handler's
-  string is the tool's result.
-- `description` comes from the RPC's `meta.description`, `parameters` from
-  `params`. Portal does not check payloads against `params`.
-- A robot must register a handler for every declared RPC before `connect`.
-- An undeclared method still works with `perform_rpc`. It is not offered as a
-  tool.
-- The operator or observer that built the tools makes the calls, so
-  `caller_identity` is that peer.
+- `get_rpc_tools()` needs `livekit-agents` installed. Calling a tool calls the
+  RPC with the tool's arguments and waits its `timeout`. The reply text is the
+  tool's result.
+- `prefix` goes before each tool's name, to keep two peers' tools apart, such
+  as a robot's `stop` and a policy's. The call goes to the RPC's own name.
+- To keep an RPC from an agent, pass the agent a subset of the tools.
+- The peer that built the tools makes the calls, so `caller_identity` is that
+  peer.
 
 ## Code environment
 
@@ -486,7 +537,7 @@ livekit-portal code-env --url ... --token ...   # the same tools over MCP, on st
 | In the code | |
 |---|---|
 | `operator` | A connected `Operator`. |
-| `robot` | One async method per RPC the robot declares: `await robot.home()`. |
+| `robot` | One async method per RPC the robot declares: `await robot.home()`. It waits the RPC's `timeout` and returns the reply text. |
 | `operators` | The other operators by identity, each with its declared RPCs. |
 | `send_output(value, name=None)` | Pushes text, JSON, a camera frame or an observation into `outputs`. |
 | `tools=` | Each function, under its own name. |
@@ -658,7 +709,8 @@ tags are in [Troubleshooting](../06-troubleshooting.md).
 | `SchemaFile` | Rust `Robot::from_file`: the file cannot be read. Python raises `OSError` from `open`. |
 | `SchemaMismatch`, `SchemaFetch` | Why a robot was rejected. In Python they arrive inside `RobotRejected`. |
 | `NoParticipant` | `find_operator_participant` or `find_observer_participant` timed out. |
-| `RpcWithoutHandler` | `connect` with a declared RPC and no handler. |
+| `RpcAfterConnect` | `@peer.rpc` or `register_rpc` after `connect`. |
+| `InvalidRpc` | An RPC name that is not letters, digits, `_` and `-`, at most 64, or declared twice; a `timeout` not above 0. |
 | `NoTelemetrySchema` | `send_telemetry` with no telemetry fields in the schema. |
 | `UnknownGroup`, `UnknownField` | A group or field name the schema does not declare. |
 | `MissingFields` | A sent group lacks some of its fields. |
@@ -699,11 +751,12 @@ Method names match Python. The differences:
 | `Robot(schema)` | `Robot::new(yaml, options)`, `Robot::from_file(path, options)` |
 | `Operator(schema=..., robot_schema=...)` | `Operator::with_schemas(Schemas { schema, robot_schema }, options)` |
 | `robot.get_schema()`, `get_raw_schema()` | `robot.schema()`, `robot.raw_schema()` |
+| `@peer.rpc` | `peer.register_rpc(RpcMethod { name, description, params, timeout, active_operator_only, handler })`. `params` is the JSON Schema; the handler gets the raw JSON payload. |
 | Keyword arguments | `Options { e2ee_key, time_sync_source, action_subscription, .. }` |
 | `add_view(name, rate, include, tick=...)` | `add_view(View { name, rate, include, tick })` |
 | `get_action()` on an operator or observer | `get_actions()`, and `get_action(group)` |
 | `bool`, `int`, `float` values | `TypedValue`, in a `Values` map (an `IndexMap`, in schema order). `TypedValue::F64` goes into any numeric field, whole for an integer one. |
-| `record_to`, `get_rpc_tools` | Python only |
+| `record_to`, `call`, `get_rpc_tools` | Python only |
 
 | Crate | Holds |
 |---|---|

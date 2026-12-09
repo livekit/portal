@@ -16,7 +16,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use livekit_portal_wire::{
-    Field, ParticipantSchema, SchemaError, TELEMETRY_TRACK, decode_group, schema_name,
+    DeclaredRpcs, Field, ParticipantSchema, Rpc, SCHEMA_VERSION, SchemaError, TELEMETRY_TRACK,
+    decode_group, schema_name,
 };
 use serde_json::{Map, Value};
 
@@ -43,14 +44,16 @@ struct TelemetryLink {
 
 /// An operator's or observer's own schema.
 pub(crate) struct OwnSchema {
+    /// As written; `yaml` adds the RPCs declared in code.
+    written: String,
     pub name: String,
     pub yaml: Arc<str>,
     pub schema: Arc<ParticipantSchema>,
 }
 
 impl OwnSchema {
-    pub fn parse(yaml: String, role: Role) -> PortalResult<Self> {
-        let schema = ParticipantSchema::parse(&yaml)?;
+    pub fn parse(written: String, role: Role) -> PortalResult<Self> {
+        let schema = ParticipantSchema::parse_written(&written)?;
         if schema.role != role {
             let (theirs, ours) = (schema.role.name(), role.name());
             return Err(SchemaError::Invalid(format!(
@@ -58,8 +61,18 @@ impl OwnSchema {
             ))
             .into());
         }
-        Ok(Self { name: schema_name(&yaml), yaml: yaml.into(), schema: Arc::new(schema) })
+        let yaml: Arc<str> = written.as_str().into();
+        Ok(Self { name: schema_name(&written), yaml, schema: Arc::new(schema), written })
     }
+}
+
+/// The RPCs a peer declared in code, with `rpc` added.
+pub(crate) fn add_rpc(declared: &[Rpc], rpc: Rpc) -> PortalResult<Vec<Rpc>> {
+    rpc.validate().map_err(PortalError::InvalidRpc)?;
+    if declared.iter().any(|r| r.name == rpc.name) {
+        return Err(PortalError::InvalidRpc(format!("RPC `{}` is declared twice", rpc.name)));
+    }
+    Ok(declared.iter().cloned().chain([rpc]).collect())
 }
 
 /// An RPC to a known peer.
@@ -86,6 +99,8 @@ pub(crate) struct Base<F> {
     pub clock: ClockSync,
     pub roster: Roster,
     pub local_peer: Option<PeerId>,
+    /// The stored schema is written once, so RPCs are declared before the first connect.
+    pub rpcs_sealed: bool,
     pub own_schema: Option<OwnSchema>,
     /// Per operator or observer: its role and the schema name it announces.
     announced: HashMap<PeerId, (Role, Option<String>)>,
@@ -123,6 +138,7 @@ impl<F> Base<F> {
             clock,
             roster: Roster::default(),
             local_peer: None,
+            rpcs_sealed: false,
             own_schema: None,
             announced: HashMap::new(),
             fetches: HashMap::new(),
@@ -147,6 +163,7 @@ impl<F> Base<F> {
         }
         self.now_us = now_us;
         self.local_peer = Some(local_peer);
+        self.rpcs_sealed = true;
         if self.role == Role::Robot && active_operator.is_some() {
             self.roster.active_operator = active_operator;
         }
@@ -293,6 +310,24 @@ impl<F> Base<F> {
             self.participants.values().filter(|info| info.role == role).cloned().collect();
         found.sort_by(|a, b| a.identity.cmp(&b.identity));
         found
+    }
+
+    /// An operator's or observer's: one without a schema gets one made from its role.
+    pub fn declare_own_rpc(&mut self, rpc: Rpc) -> PortalResult<()> {
+        if self.rpcs_sealed {
+            return Err(PortalError::RpcAfterConnect);
+        }
+        let role = self.role;
+        let (written, declared) = match &self.own_schema {
+            Some(own) => (own.written.clone(), own.schema.rpcs.as_slice()),
+            None => (format!("version: {SCHEMA_VERSION}\nrole: {}\n", role.name()), &[][..]),
+        };
+        let rpcs = add_rpc(declared, rpc)?;
+        let yaml = DeclaredRpcs { written: &written, role, rpcs: &rpcs }.stored_yaml();
+        let schema = Arc::new(ParticipantSchema::parse(&yaml)?);
+        let (name, yaml) = (schema_name(&yaml), yaml.into());
+        self.own_schema = Some(OwnSchema { written, name, yaml, schema });
+        Ok(())
     }
 
     /// Stores this peer's own schema, for whoever reads its name.

@@ -144,21 +144,22 @@ def _signature(parameters: Dict[str, Any]) -> inspect.Signature:
     return inspect.Signature(params)
 
 
-def _rpc_function(perform: Callable[..., Any], identity: str, spec: Dict[str, Any]) -> Callable[..., Any]:
+def _rpc_function(participant: Any, spec: Dict[str, Any]) -> Callable[..., Any]:
     name, parameters = spec["name"], spec.get("parameters") or {}
     required = list(parameters.get("required", []))
+    identity = participant.identity
 
-    async def call(**kwargs: Any) -> str:
+    async def call(**kwargs: Any) -> Any:
         missing = [arg for arg in required if arg not in kwargs]
         if missing:
             raise TypeError(f"{name}() missing required argument {missing[0]!r}")
-        return await perform(name, json.dumps(kwargs) if kwargs else "", destination=identity)
+        return await participant.call(name, **kwargs)
 
     call.__name__ = call.__qualname__ = name
     described = spec.get("description") or "No description."
     properties = parameters.get("properties")
     schema = f"\n\nArguments (JSON Schema):\n{json.dumps(properties, indent=2)}" if properties else ""
-    call.__doc__ = f"{described}{schema}\n\nCalls the RPC on '{identity}' and returns its reply, a string."
+    call.__doc__ = f"{described}{schema}\n\nCalls the RPC on '{identity}' and returns its reply, parsed from JSON."
     call.__signature__ = _signature(parameters)  # type: ignore[attr-defined]
     return call
 
@@ -167,22 +168,21 @@ class Rpcs:
     """One async method per RPC a participant declares: `await x.name(arg=1)`.
     A name that is not a Python identifier is reached as `x["name"]`."""
 
-    def __init__(self, perform: Callable[..., Any], label: str, find: Callable[[], Any]) -> None:
-        self._perform = perform
+    def __init__(self, label: str, find: Callable[[], Any]) -> None:
         self._label = label
         self._find = find
 
-    def _specs(self) -> tuple[str, List[Dict[str, Any]]]:
+    def _specs(self) -> tuple[Any, List[Dict[str, Any]]]:
         participant = self._find()
         if participant is None:
             raise RuntimeError(f"{self._label} is not in the room")
-        return participant.identity, participant.get_rpc_tool_schemas()
+        return participant, participant.get_rpc_tool_schemas()
 
     def __getitem__(self, name: str) -> Callable[..., Any]:
-        identity, specs = self._specs()
+        participant, specs = self._specs()
         for spec in specs:
             if spec["name"] == name:
-                return _rpc_function(self._perform, identity, spec)
+                return _rpc_function(participant, spec)
         declared = ", ".join(spec["name"] for spec in specs) or "none"
         raise AttributeError(f"{self._label} declares no RPC {name!r}; it declares: {declared}")
 
@@ -218,7 +218,7 @@ class Operators(Mapping):
             present = ", ".join(p.identity for p in self._list()) or "none"
             raise KeyError(f"no operator {identity!r} in the room; present: {present}")
         label = f"operator '{identity}'"
-        return Rpcs(self._operator.perform_rpc, label, lambda: self._find(identity))
+        return Rpcs(label, lambda: self._find(identity))
 
     def __iter__(self) -> Iterator[str]:
         return iter([p.identity for p in self._list()])
@@ -311,7 +311,7 @@ class Worker:
             __name__="__portal__",
             asyncio=asyncio,
             operator=operator,
-            robot=Rpcs(operator.perform_rpc, "the robot", operator.get_robot_participant),
+            robot=Rpcs("the robot", operator.get_robot_participant),
             operators=Operators(operator),
             send_output=self.send_output,
         )

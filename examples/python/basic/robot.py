@@ -6,19 +6,19 @@ from livekit.portal import Robot, RpcInvocationData
 from _common import HERE, Settings, arm_state, camera_frame, print_metrics, ticks
 
 
-def say(data: RpcInvocationData) -> str:
-    print(f"[robot] {data.caller_identity} says: {data.payload}")
-    return "ok"
-
-
 async def main() -> None:
     settings = Settings.from_env()
     robot = Robot(HERE / "portal.yaml")
     cam = robot.get_schema().videos["cam1"]
 
     robot.on_active_operator_changed(lambda who: print(f"[robot] in control: {who}"))
-    # Every RPC the schema declares needs a handler before connecting.
-    robot.register_rpc_method("say", say)
+
+    # Declared before connecting; Portal adds it to the schema the others fetch.
+    @robot.rpc
+    def say(text: str, call: RpcInvocationData) -> str:
+        """Print a message on the robot."""
+        print(f"[robot] {call.caller_identity} says: {text}")
+        return "ok"
 
     await robot.connect(settings.url, settings.token("robot"))
 

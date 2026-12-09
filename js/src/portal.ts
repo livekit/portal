@@ -222,8 +222,6 @@ export class Portal {
     if (this.room) throw new Error('already connected');
     await loadWasm();
     const core = (this.core ??= new Core({ role: this.role, ...this.schemas, options: this.options }));
-    const missing = core.declaredRpcs().find((method) => !this.rpcHandlers.has(method));
-    if (missing) throw new Error(`rpc '${missing}' is declared in the schema but has no handler registered`);
     const own = core.ownSchema() as { schema: { videos?: unknown[] } } | null;
     if (this.role === 'robot' && own?.schema.videos?.length) {
       throw new Error('a browser robot cannot publish video tracks yet');
@@ -389,7 +387,8 @@ export class Portal {
 
   // --- RPC ------------------------------------------------------------------
 
-  /** Before or after `connect`. A peer must register every RPC its schema declares before it connects. */
+  // TODO: declare RPCs in code, listed in the stored schema, as `register_rpc` does in Rust and `@peer.rpc` in Python.
+  /** Before or after `connect`. The RPC is not listed in this peer's schema. */
   registerRpcMethod(method: string, handler: RpcHandler): void {
     this.rpcHandlers.set(method, handler);
     this.room?.unregisterRpcMethod(method);

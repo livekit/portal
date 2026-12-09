@@ -119,10 +119,6 @@ videos:
 
 views:                       # an observation a consumer can ask for
   - { name: policy, rate: 10, include: [arm, cam1] }
-
-rpcs:
-  - name: home
-    meta: { description: "Move every joint to its home position." }
 ```
 
 ## Write the robot
@@ -158,8 +154,11 @@ async def main() -> None:
     # Only the active operator's actions reach this callback.
     robot.on_action(lambda action: print(f"[robot] action from {action.sender}: {action.values}"))
 
-    # Every RPC the schema declares needs a handler before connect.
-    robot.register_rpc_method("home", lambda data: "homed")
+    # RPCs are declared in code before connect, and added to the stored schema.
+    @robot.rpc
+    def home() -> str:
+        """Move every joint to its home position."""
+        return "homed"
 
     await robot.connect(os.environ["LIVEKIT_URL"], mint("robot"))
 
@@ -222,7 +221,7 @@ async def main() -> None:
     # this is the most common first-run mistake.
     await op.set_active_operator(op.identity)
 
-    print("[operator] home ->", await op.perform_rpc("home"))
+    print("[operator] home ->", await robot.call("home"))
 
     try:
         await asyncio.sleep(60)

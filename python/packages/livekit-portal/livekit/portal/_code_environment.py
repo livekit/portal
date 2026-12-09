@@ -88,8 +88,9 @@ How to work
 - Move in small steps, and check the state or a frame after each one before continuing.
 - Put your own loops, conditions and checks in the code instead of asking for one step
   per run.
-- If a run is going wrong, interrupt it. A motion started by an RPC may continue after
-  an interrupt, so call the robot's stop RPC if it has one.
+- If a run is going wrong, interrupt it. Interrupting stops your code, not the robot: a
+  motion started by an RPC may continue. If the schema describes a stop or emergency
+  stop, call it.
 - Respect the limits and units in the schema and in the user's notes.
 
 Additional tools in the environment

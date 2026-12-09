@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import gc
 from typing import Optional, Union
 
 import numpy as np
@@ -70,6 +71,9 @@ class VideoFrameData:
         assert handle is not None
         data = bytearray(self.width * self.height * 3)
         handle.read_rgb(data)
+        # UniFFI lends the bytearray through a ctypes reference cycle that pins
+        # it until a collection; the youngest generation frees it (~20 us).
+        gc.collect(0)
         self._data = data
         self._handle = None
         return data

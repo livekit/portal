@@ -177,6 +177,20 @@ def test_a_received_frame_is_converted_once_when_its_data_is_first_read():
     assert reads == [6]
 
 
+def test_reading_a_frame_leaves_no_ctypes_cycle_pinning_its_buffer():
+    import ctypes
+
+    size = 3 * 64 * 64
+    # As the generated FFI lends the bytearray to Rust.
+    read_rgb = lambda out: ffi._UniffiFfiConverterByMutRefBytes.lower(out)  # noqa: E731
+    handle = SimpleNamespace(
+        width=lambda: 64, height=lambda: 64, timestamp_us=lambda: 0, source=lambda: Source.LIVE, read_rgb=read_rgb
+    )
+    VideoFrameData._wrap(handle).data
+    pinned = [o for o in gc.get_objects() if isinstance(o, ctypes.Array) and len(o) == size]
+    assert pinned == []
+
+
 def test_frame_bytes_read_as_rows_of_rgb_pixels():
     data = bytes(range(2 * 4 * 3))
     pixels = frame_bytes_to_numpy_rgb(data, 4, 2)

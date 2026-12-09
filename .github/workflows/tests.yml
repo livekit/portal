@@ -46,6 +46,9 @@ jobs:
       - name: Add wasm32 target
         run: rustup target add wasm32-unknown-unknown
 
+      - name: cargo fmt --check
+        run: cargo fmt --all -- --check
+
       - name: cargo test -p livekit-portal-core -p livekit-portal-wire
         run: cargo test -p livekit-portal-core -p livekit-portal-wire --locked
 
@@ -85,22 +88,27 @@ jobs:
       - name: Test
         run: pnpm test
 
+      - name: Install Playwright Chromium
+        run: pnpm exec playwright install --with-deps chromium
+
       - name: Start LiveKit dev server
         uses: livekit/dev-server-action@5d4d5337a875e2d1afd37bed03c601d159dab002 # v1.1.1
         with:
           github-token: ${{ github.token }}
-          version: v1.13.5
+          version: v1.13.11
+          config: |
+            enable_participant_data_blob: true
 
-      # Real peers in Chromium against the dev server (devkey/secret).
+      # Real peers in Chromium against the dev server (devkey/secret). Scenarios
+      # that need a connected browser peer report themselves skipped until
+      # livekit-client can store Portal schemas.
       - name: Browser tests
-        env:
-          PORTAL_TEST_BROWSER_CHANNEL: chrome
         run: pnpm test:browser
 
   rust:
     name: cargo test
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -126,12 +134,31 @@ jobs:
         run: rm -rf target/*/build/yuv-sys-*/out/libyuv
         shell: bash
 
-      # TODO: consider moving to separate job
-      - name: Lint
-        uses: clechasseur/rs-clippy-check@1f566b8b39778a3778838ac8350a1c1effd7b91c # v6.1.2
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # tests/live.rs mints its tokens with the lk CLI.
+      - name: Install lk CLI
+        run: curl -sSL https://get.livekit.io/cli | bash
+
+      # Live tests skip themselves without `PORTAL_LIVE_URL`.
+      - name: Start LiveKit dev server
+        id: livekit
+        uses: livekit/dev-server-action@5d4d5337a875e2d1afd37bed03c601d159dab002 # v1.1.1
+        with:
+          github-token: ${{ github.token }}
+          version: v1.13.11
+          config: |
+            enable_participant_data_blob: true
 
       - name: cargo test --workspace
+        env:
+          PORTAL_LIVE_URL: ws://localhost:7880
         run: cargo test --workspace --locked
+
+      - name: LiveKit server log
+        if: failure()
+        run: cat "${{ steps.livekit.outputs.log-path }}"
 
   python:
     name: pytest

@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import asyncio
-import io
 import json
 import types
 
@@ -192,9 +191,9 @@ for _ in range(50):
 """
         (observed,) = (await env.run_code(code)).outputs
         assert observed.value["groups"] == {"arm": {"j": 0.5}}
-        assert await wait_for(lambda: "arm" in pair.robot.get_action())
-        assert pair.robot.get_action()["arm"].values == {"a": 2.0}
-        assert pair.robot.get_action()["arm"].sender == "agent"
+        assert await wait_for(lambda: pair.robot.get_action("arm"))
+        assert pair.robot.get_action("arm").values == {"a": 2.0}
+        assert pair.robot.get_action("arm").sender == "agent"
     finally:
         streaming.cancel()
 
@@ -383,3 +382,27 @@ async def test_the_schema_is_gone_after_a_disconnect(env):
     await env.disconnect()
     with pytest.raises(RuntimeError, match="no robot"):
         env.get_robot_schema()
+
+
+async def test_a_cancelled_connect_stops_the_process(pair):
+    environment = CodeEnvironment(find_timeout=60)
+    connecting = asyncio.ensure_future(environment.connect(URL, pair.token("agent")))
+    assert await wait_for(lambda: environment._process is not None)
+    process = environment._process
+    connecting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await connecting
+    assert process.returncode is not None and environment._process is None
+
+
+async def test_the_environment_joins_with_the_rooms_key_and_clock(pair):
+    key = b"k" * 32
+    pair.schema = ROBOT
+    await pair.start_robot(e2ee_key=key)
+    environment = CodeEnvironment(e2ee_key=key, time_sync_source="system")
+    await environment.connect(URL, pair.token("agent"))
+    try:
+        result = await environment.run_code("send_output(operator.get_metrics().time_sync.source.name)")
+        assert _values(result) == [("text", "SYSTEM")]
+    finally:
+        await environment.disconnect()

@@ -293,7 +293,12 @@ class Worker:
     async def start(self, config: dict) -> None:
         from . import Operator
 
-        operator = self.operator = Operator(action_subscription=config["action_subscription"])
+        key = config["e2ee_key"]
+        operator = self.operator = Operator(
+            action_subscription=config["action_subscription"],
+            e2ee_key=None if key is None else base64.b64decode(key),
+            time_sync_source=config["time_sync_source"],
+        )
         await operator.connect(config["url"], config["token"])
         robot = await operator.find_robot_participant(timeout=config["find_timeout"])
         operator.on_robot_changed(

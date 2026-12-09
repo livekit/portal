@@ -61,4 +61,4 @@ async def test_state_and_actions_keep_each_value_and_its_python_type(pair):
     action = actions[0]
     assert (action.group, action.sender, action.active) == ("all", "operator", True)
     assert _same(action.values, ACTION), action.values
-    assert _same(pair.robot.get_action()["all"].values, ACTION)
+    assert _same(pair.robot.get_action("all").values, ACTION)

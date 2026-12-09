@@ -18,7 +18,7 @@ import pytest
 
 from livekit.portal import Operator, PortalError, Robot
 
-from .conftest import BASIC, URL
+from .conftest import API_KEY, API_SECRET, BASIC, URL, wait_for
 
 
 async def test_connect_and_its_errors(pair):
@@ -37,3 +37,17 @@ async def test_connect_and_its_errors(pair):
     found = await op.find_robot_participant()
     assert found is op.get_robot_participant() and found.identity == "robot"
     assert op.is_time_synced()
+
+
+async def test_a_peer_the_server_removes_hears_why_and_can_connect_again(pair):
+    from livekit import api
+
+    robot = await pair.start_robot()
+    reasons = []
+    robot.on_disconnected(reasons.append)
+    async with api.LiveKitAPI(URL, API_KEY, API_SECRET) as lk:
+        await lk.room.remove_participant(api.RoomParticipantIdentity(room=pair.room, identity="robot"))
+    assert await wait_for(lambda: reasons)
+    assert reasons == ["PARTICIPANT_REMOVED"]
+    await robot.connect(URL, pair.token("robot"))
+    assert robot.identity == "robot"

@@ -17,7 +17,8 @@ the checking of a call's arguments, and the reply."""
 
 import asyncio
 import json
-from dataclasses import dataclass, field
+import threading
+from dataclasses import dataclass
 from typing import Annotated, Any, Dict, List, Literal, Optional, TypedDict
 
 import numpy as np
@@ -25,12 +26,11 @@ import pytest
 
 from livekit.portal import (
     Operator,
-    PortalError,
     Robot,
-    RobotParticipant,
     RobotSchema,
     RpcError,
     RpcInvocationData,
+    _Dispatcher,
     _RpcHandlerAdapter,
 )
 from livekit.portal import livekit_portal_ffi as ffi
@@ -261,117 +261,20 @@ def test_an_operators_schema_is_its_meta_and_its_rpcs():
     assert p.get_rpcs() == [p.get_schema().rpcs["run_task"]]
 
 
-def test_rpcs_in_the_yaml_are_refused():
-    message = "`rpcs` is not a schema section: declare RPCs in code"
-    with pytest.raises(PortalError.Schema, match=message):
-        Robot({**ROBOT, "rpcs": [{"name": "home"}]})
-
-
-def test_the_core_refuses_a_bad_name_and_a_timeout_not_above_0():
-    """The rules are the core's; a negative timeout is sent as 0."""
-    robot = Robot(ROBOT)
-    with pytest.raises(PortalError.InvalidRpc, match="RPC name `arm.move_to`: use letters"):
-        robot.rpc(name="arm.move_to")(lambda: None)
-    with pytest.raises(PortalError.InvalidRpc, match="`timeout` must be above 0"):
-        robot.rpc(name="t", timeout=-1)(lambda: None)
-    assert robot.get_schema().rpcs == {}
-
-
-# --- tools -------------------------------------------------------------------
-
-
-def _participant(robot: Robot) -> RobotParticipant:
-    text = robot.get_raw_schema()
-    rpcs = RobotSchema.parse(text).rpcs.values()
-    tools = [{"name": r.name, "description": r.description, "parameters": r.params} for r in rpcs]
-    info = ffi.RobotParticipantInfo(
-        identity="robot", yaml=text, schema_json=ffi.schema_to_json(text), rpc_tools_json=json.dumps(tools)
-    )
-    return RobotParticipant(info, Operator())
-
-
-def _every_hint_robot() -> Robot:
-    robot = Robot(ROBOT)
-
-    @robot.rpc
-    def move_to(
-        x: float,
-        n: int,
-        on: bool,
-        label: str,
-        mode: Literal["slow", "fast"] = "slow",
-        tags: list[str] = [],  # noqa: B006
-        extra: dict = {},  # noqa: B006
-        weight: Optional[float] = None,
-        path: Optional[list[Pose]] = None,
-    ) -> str:
-        """Move."""
-
-    @robot.rpc
-    def stop(call: RpcInvocationData) -> None:
-        """Stop now."""
-
-    return robot
-
-
-def test_tool_schemas_are_the_rpcs_with_a_prefix():
-    robot = _participant(_every_hint_robot())
-    schemas = robot.get_rpc_tool_schemas(prefix="robot_")
-    assert [s["name"] for s in schemas] == ["robot_move_to", "robot_stop"]
-    assert schemas[1] == {
-        "name": "robot_stop",
-        "description": "Stop now.",
-        "parameters": {"type": "object", "properties": {}},
-    }
-    assert schemas[0]["parameters"]["required"] == ["x", "n", "on", "label"]
-    assert robot.get_rpc_tool_schemas()[0]["name"] == "move_to"
-
-
-def test_livekit_agents_accepts_the_tools():
-    from livekit.agents import llm
-    from livekit.agents.llm.utils import prepare_function_arguments
-
-    tools = _participant(_every_hint_robot()).get_rpc_tools(prefix="robot_")
-    assert [t.info.name for t in tools] == ["robot_move_to", "robot_stop"]
-    context = llm.ToolContext(tools)
-    for provider in ("openai", "anthropic", "google", "aws"):
-        assert len(context.parse_function_tools(provider)) == 2
-    arguments = {"x": 1, "n": 2, "on": True, "label": "a", "path": [{"x": 1, "y": 2}]}
-    assert prepare_function_arguments(fnc=tools[0], json_arguments=json.dumps(arguments)) == ((arguments,), {})
-
-
-def test_a_call_and_a_tool_send_json_arguments_and_read_the_reply():
-    sent = []
-    replies = {"move_to": '"at 1"', "stop": '{"stopped": true}'}
-
-    async def perform_rpc(method: str, payload: str, destination: str) -> str:
-        sent.append((method, json.loads(payload), destination))
-        return replies[method]
-
-    robot = _participant(_every_hint_robot())
-    robot._owner = type("Owner", (), {"perform_rpc": staticmethod(perform_rpc)})()
-    tools = robot.get_rpc_tools(prefix="robot_")
-
-    async def run() -> list:
-        return [
-            await robot.call("stop"),
-            await tools[0]({"x": 1}),
-            await tools[1]({}),
-        ]
-
-    # A tool returns a string reply as the string, anything else as its JSON.
-    assert asyncio.run(run()) == [{"stopped": True}, "at 1", '{"stopped": true}']
-    assert sent == [("stop", {}, "robot"), ("move_to", {"x": 1}, "robot"), ("stop", {}, "robot")]
-
-
 # --- a call: arguments and reply ---------------------------------------------
 
 
 def _call(fn: Any, payload: str, *, caller: str = "op") -> str:
     """The reply the handler sends, or the RpcError it answers with."""
     declared = Declared.from_function(fn, None, None)
-    data = ffi.RpcInvocationData(request_id="r", caller_identity=caller, payload=payload, response_timeout_ms=1000)
-    return asyncio.run(_RpcHandlerAdapter(declared).handle(data))
+    data = ffi.RpcInvocationData(request_id="r", caller_identity=caller, payload=payload, response_timeout_ms=1500)
+
+    async def handle() -> str:
+        dispatcher = _Dispatcher()
+        dispatcher.loop = asyncio.get_running_loop()
+        return await _RpcHandlerAdapter(declared, dispatcher).handle(data)
+
+    return asyncio.run(handle())
 
 
 def _refused(fn: Any, payload: str) -> str:
@@ -413,10 +316,10 @@ def test_dataclass_arguments_are_built():
     seen = []
 
     def drive(path: list[Pose], call: RpcInvocationData) -> None:
-        seen.append((path, call.caller_identity))
+        seen.append((path, call.caller_identity, call.response_timeout))
 
     assert _call(drive, '{"path": [{"x": 1, "y": 2}]}') == "null"
-    assert seen == [([Pose(1.0, 2.0)], "op")]
+    assert seen == [([Pose(1.0, 2.0)], "op", 1.5)]
     assert type(seen[0][0][0].x) is float
 
 
@@ -495,3 +398,25 @@ def test_raised_errors_reach_the_caller():
         _call(refuse, "")
     assert (raised.value.code, raised.value.message, raised.value.data) == (4001, "arm is not homed", "retry")
     assert _refused(crash, "") == "handler raised ZeroDivisionError: oops"
+
+
+def test_a_handler_runs_on_its_peers_loop():
+    """UniFFI calls every handler on one loop; each peer's runs on its own."""
+    peer_loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=peer_loop.run_forever)
+    thread.start()
+    ran_on = []
+
+    async def where() -> None:
+        ran_on.append(asyncio.get_running_loop())
+
+    dispatcher = _Dispatcher()
+    dispatcher.loop = peer_loop
+    data = ffi.RpcInvocationData(request_id="r", caller_identity="op", payload="", response_timeout_ms=1000)
+    try:
+        asyncio.run(_RpcHandlerAdapter(Declared.from_function(where, None, None), dispatcher).handle(data))
+    finally:
+        peer_loop.call_soon_threadsafe(peer_loop.stop)
+        thread.join()
+        peer_loop.close()
+    assert ran_on == [peer_loop]

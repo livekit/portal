@@ -23,15 +23,17 @@ import asyncio
 import inspect
 import json
 import numbers
-import weakref
+import threading
 import traceback
+import weakref
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Mapping, Optional, Union
+from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Set, TypeVar, Union
 
 import numpy as np
 
 from . import livekit_portal_ffi as _ffi
 from . import _rpc
+from ._rpc import RpcInvocationData
 from ._frame import frame_bytes_to_numpy_rgb
 from ._recording import (
     DEFAULT_MAX_QUEUED_FRAMES,
@@ -66,7 +68,6 @@ RttMetrics = _ffi.RttMetrics
 TimeSyncMetrics = _ffi.TimeSyncMetrics
 PolicyMetrics = _ffi.PolicyMetrics
 PortalError = _ffi.PortalError
-RpcInvocationData = _ffi.RpcInvocationData
 
 
 _CONSTANTS = _ffi.constants()
@@ -231,6 +232,8 @@ class _Dispatcher(_ffi.PortalCallbacks):
 
     def __init__(self) -> None:
         self.loop: Optional[asyncio.AbstractEventLoop] = None
+        # Tasks of async callbacks: the loop holds them only weakly.
+        self.tasks: Set["asyncio.Future[Any]"] = set()
         self.callbacks: Dict[str, Callable[..., Any]] = {}
         self.view_callbacks: Dict[str, Callable[[Observation], Any]] = {}
         self.video_callbacks: Dict[str, Callable[[str, VideoFrameData], Any]] = {}
@@ -238,13 +241,33 @@ class _Dispatcher(_ffi.PortalCallbacks):
         self.tap: Optional[Callable[[str, Any], None]] = None
         # Runs first on a robot change, on the delivering thread.
         self.robot_hook: Optional[Callable[[Optional[_ffi.RobotParticipantInfo]], Any]] = None
+        # Runs on the loop when the server ends the connection, before the callback.
+        self.disconnect_hook: Optional[Callable[[], Any]] = None
 
     def _schedule(self, cb: Callable[..., Any], *args: Any) -> None:
         loop = self.loop
         if loop is None:
-            _safely_call(cb, *args)
+            self._call(cb, *args)
         else:
-            loop.call_soon_threadsafe(_safely_call, cb, *args)
+            loop.call_soon_threadsafe(self._call, cb, *args)
+
+    def _call(self, cb: Callable[..., Any], *args: Any) -> None:
+        """A callback that raises, or a coroutine one whose task does, is
+        reported and the next one still runs."""
+        try:
+            result = cb(*args)
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+            return
+        if inspect.isawaitable(result):
+            task = asyncio.ensure_future(result)
+            self.tasks.add(task)
+            task.add_done_callback(self._task_done)
+
+    def _task_done(self, task: "asyncio.Future[Any]") -> None:
+        self.tasks.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            traceback.print_exception(task.exception())
 
     def _fire(self, name: str, *args: Any) -> None:
         cb = self.callbacks.get(name)
@@ -301,16 +324,38 @@ class _Dispatcher(_ffi.PortalCallbacks):
             hook(robot)
 
     def on_disconnected(self, reason: str) -> None:
+        hook = self.disconnect_hook
+        if hook is not None:
+            self._schedule(hook)
         self._fire("disconnected", reason)
 
 
-def _safely_call(cb: Callable[..., Any], *args: Any) -> None:
+_T = TypeVar("_T")
+
+
+async def _rpc_errors(call: Awaitable[_T]) -> _T:
+    """An error a call is answered with, as `RpcError`."""
     try:
-        result = cb(*args)
-        if asyncio.iscoroutine(result):
-            asyncio.ensure_future(result)
-    except BaseException:  # noqa: BLE001
-        traceback.print_exc()
+        return await call
+    except _ffi.PortalError.Rpc as e:
+        raise RpcError(e.code, e.message, e.data) from None
+
+
+_ffi_loop: Optional[asyncio.AbstractEventLoop] = None
+_ffi_loop_lock = threading.Lock()
+
+
+def _start_ffi_loop() -> None:
+    """UniFFI runs an RPC handler on one process-wide loop. This one only
+    passes each call on to the loop of the peer it is for."""
+    global _ffi_loop
+    with _ffi_loop_lock:
+        if _ffi_loop is not None:
+            return
+        loop = asyncio.new_event_loop()
+        threading.Thread(target=loop.run_forever, name="livekit-portal-rpc", daemon=True).start()
+        _ffi.uniffi_set_default_event_loop(loop)
+        _ffi_loop = loop
 
 
 _RPC_APPLICATION_ERROR = _CONSTANTS.rpc_application_error
@@ -325,11 +370,19 @@ class _RpcHandlerAdapter(_ffi.RpcHandler):
     return value as JSON. `RpcError` reaches the caller as raised; anything
     else that goes wrong is an application error."""
 
-    def __init__(self, declared: _rpc.Declared) -> None:
+    def __init__(self, declared: _rpc.Declared, dispatcher: _Dispatcher) -> None:
         super().__init__()
         self._declared = declared
+        self._dispatcher = dispatcher
 
-    async def handle(self, data: RpcInvocationData) -> str:
+    async def handle(self, data: _ffi.RpcInvocationData) -> str:
+        loop = self._dispatcher.loop
+        if loop is None:
+            raise _application_error("the peer is not connected")
+        answer = asyncio.run_coroutine_threadsafe(self._answer(RpcInvocationData._from_ffi(data)), loop)
+        return await asyncio.wrap_future(answer)
+
+    async def _answer(self, data: RpcInvocationData) -> str:
         declared = self._declared
         try:
             kwargs = declared.arguments(data)
@@ -380,14 +433,19 @@ class _Peer:
     async def connect(self, url: str, token: str) -> None:
         """Join the room. The token needs `canUpdateOwnMetadata`: a peer
         announces its role as participant attributes."""
-        loop = asyncio.get_running_loop()
-        self._dispatcher.loop = loop
-        # RPC handlers run on this loop: UniFFI keeps one, process-wide.
-        _ffi.uniffi_set_default_event_loop(loop)
+        # Callbacks and RPC handlers run on this loop.
+        self._dispatcher.loop = asyncio.get_running_loop()
+        _start_ffi_loop()
         await self._inner.connect(url, token)
 
     async def disconnect(self) -> None:
         await self._inner.disconnect()
+
+    def on_disconnected(self, callback: Callable[[str], Any]) -> None:
+        """Fires when the server or the network ends the connection, with
+        LiveKit's name for the reason, such as `PARTICIPANT_REMOVED`. The
+        peer can `connect` again. `disconnect` does not fire it."""
+        self._dispatcher.callbacks["disconnected"] = callback
 
     @property
     def role(self) -> "Role":
@@ -478,8 +536,9 @@ class _Peer:
 
     async def set_active_operator(self, identity: Optional[str]) -> None:
         """Choose whose actions the robot executes. `None` makes it drop
-        every action. On an operator or observer this asks the robot."""
-        await self._inner.set_active_operator(identity)
+        every action. On an operator or observer this asks the robot, and
+        a refusal raises `RpcError`."""
+        await _rpc_errors(self._inner.set_active_operator(identity))
 
     def on_active_operator_changed(self, callback: Callable[[Optional[str]], Any]) -> None:
         """The active operator is not cleared when it leaves, so the same
@@ -522,7 +581,7 @@ class _Peer:
                 timeout_ms=max(0, round(timeout * 1000)),
                 hidden=hidden,
             )
-            self._inner.register_rpc(method, _RpcHandlerAdapter(declared))
+            self._inner.register_rpc(method, _RpcHandlerAdapter(declared, self._dispatcher))
             return fn
 
         return declare if fn is None else declare(fn)
@@ -535,21 +594,18 @@ class _Peer:
         self,
         method: str,
         payload: str = "",
+        *,
         destination: Optional[str] = None,
-        response_timeout_ms: Optional[int] = None,
+        timeout: Optional[float] = None,
     ) -> str:
         """Call `method` on a peer. Without `destination` the call goes to
         the robot (from an operator or observer) or the active operator
-        (from the robot). Without `response_timeout_ms` it waits the
+        (from the robot). Without `timeout`, in seconds, it waits the
         timeout the peer declared for `method`. An error the RPC answers
         with raises `RpcError`."""
-        call = _ffi.PerformRpc(
-            method=method, payload=payload, destination=destination, timeout_ms=response_timeout_ms
-        )
-        try:
-            return await self._inner.perform_rpc(call)
-        except _ffi.PortalError.Rpc as e:
-            raise RpcError(e.code, e.message, e.data) from None
+        timeout_ms = None if timeout is None else max(0, round(timeout * 1000))
+        call = _ffi.PerformRpc(method=method, payload=payload, destination=destination, timeout_ms=timeout_ms)
+        return await _rpc_errors(self._inner.perform_rpc(call))
 
     def get_raw_schema(self) -> str:
         """This peer's own schema as Portal stores it: as written, comments
@@ -632,7 +688,13 @@ class Robot(_Peer):
         frame = _ffi.SendVideoFrame(video=track_name, rgb=rgb, width=w, height=h, timestamp_us=timestamp_us)
         self._inner.send_video_frame(frame)
 
-    def get_action(self) -> Dict[str, Action]:
+    def get_action(self, group: str) -> Optional[Action]:
+        """The newest action of `group` from the active operator. `None`
+        once it is older than its `max_age`: stop."""
+        raw = self._inner.get_action(group)
+        return None if raw is None else _wrap_action(raw)
+
+    def get_actions(self) -> Dict[str, Action]:
         """The newest action of each group from the active operator. A group
         older than its `max_age` is left out: a missing key means stop."""
         return _wrap_actions(self._inner.get_actions())
@@ -655,16 +717,16 @@ class _Callee:
         with its RPCs appended. What to hand a model as context."""
         return self._info.yaml
 
-    async def _perform(self, method: str, arguments: Dict[str, Any]) -> str:
-        """The reply as sent: JSON text."""
-        return await self._owner.perform_rpc(method, json.dumps(arguments), destination=self.identity)
+    async def _call(self, method: str, arguments: Dict[str, Any]) -> str:
+        """The reply parsed from JSON, as JSON text."""
+        call = _ffi.CallPeer(identity=self.identity, method=method, arguments_json=json.dumps(arguments))
+        return await _rpc_errors(self._owner._inner.call_peer(call))
 
     async def call(self, method: str, /, **arguments: Any) -> Any:
         """Call one of its RPCs with keyword arguments; returns the reply
         parsed from JSON. An error the RPC answers with raises
         `RpcError`."""
-        reply = await self._perform(method, arguments)
-        return json.loads(reply) if reply else None
+        return json.loads(await self._call(method, arguments))
 
     def get_rpc_tool_schemas(self, prefix: str = "") -> List[Dict[str, Any]]:
         """Every RPC it declared, as `{name, description, parameters}` tool
@@ -686,8 +748,8 @@ class _Callee:
 
         def tool(method: str) -> Any:
             async def run(raw_arguments: Dict[str, Any]) -> str:
-                reply = await self._perform(method, raw_arguments)
-                parsed = json.loads(reply) if reply else None
+                reply = await self._call(method, raw_arguments)
+                parsed = json.loads(reply)
                 return parsed if isinstance(parsed, str) else reply
 
             return run
@@ -716,8 +778,17 @@ class Participant(_Callee):
 
 
 class RobotParticipant(_Callee):
+    """The robot, as an operator or observer sees it."""
+
     _info: _ffi.RobotParticipantInfo
     _schema: Optional[RobotSchema] = None
+
+    def __repr__(self) -> str:
+        return f"RobotParticipant({self.identity!r})"
+
+    @property
+    def role(self) -> "Role":
+        return Role.ROBOT
 
     def get_schema(self) -> RobotSchema:
         if self._schema is None:
@@ -752,6 +823,7 @@ class _Remote(_Peer):
             _clock_skew_us=_clock_skew_us,
         )
         self._robot: Optional[RobotParticipant] = None
+        self._raw_state = False
         # Weak: Rust holds the dispatcher, so a strong reference back to this
         # peer would keep it, and its connection, alive after it is dropped.
         hook = weakref.WeakMethod(self._on_robot_changed)
@@ -833,6 +905,7 @@ class _Remote(_Peer):
     def set_raw_state(self, raw_state: bool) -> None:
         """Receive every state group, not only the groups a view reads."""
         self._inner.set_raw_state(raw_state)
+        self._raw_state = raw_state
 
     def on_state(self, callback: Callable[[State], Any]) -> None:
         """Fires for each state group a view reads, or for every group after
@@ -841,7 +914,7 @@ class _Remote(_Peer):
 
     def get_action(self, group: str) -> Optional[Action]:
         """The latest action of `group`."""
-        raw = self._inner.get_actions().get(group)
+        raw = self._inner.get_action(group)
         return None if raw is None else _wrap_action(raw)
 
     def get_actions(self) -> Dict[str, Action]:
@@ -890,7 +963,8 @@ class Observer(_Remote):
 
     async def disconnect(self) -> None:
         """Disconnect, then finish any recording: queued records are written
-        and the sink is closed."""
+        and the sink is closed. A connection the server ends finishes it
+        too."""
         try:
             await super().disconnect()
         finally:
@@ -939,6 +1013,10 @@ class Observer(_Remote):
         )
         self._recorder = recorder
         self._dispatcher.tap = recorder.enqueue
+        # A connection the server ends finishes the recording, as `disconnect` does.
+        owner = weakref.ref(self)
+        self._dispatcher.disconnect_hook = lambda: (peer := owner()) and asyncio.to_thread(peer.stop_recording)
+        # Not `set_raw_state`: `stop_recording` puts back what the user chose.
         self._inner.set_raw_state(True)
         for track in schema.videos:
             self._inner.watch_video(track)
@@ -950,7 +1028,9 @@ class Observer(_Remote):
         if recorder is None:
             return
         self._dispatcher.tap = None
+        self._dispatcher.disconnect_hook = None
         self._recorder = None
+        self._inner.set_raw_state(self._raw_state)
         recorder.stop()
 
     def get_metrics(self) -> PortalMetrics:

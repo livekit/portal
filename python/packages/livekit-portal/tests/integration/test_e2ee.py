@@ -44,7 +44,7 @@ async def test_only_a_peer_with_the_robots_key_can_use_it(pair):
     obs = pair.operator.get_observation()
     cam = obs.frames["cam"]
     assert obs.state == {"j": 0.5} and (cam.width, cam.height, cam.source) == (W, H, Source.LIVE)
-    assert await pump(lambda: pair.operator.send_action({"a": 1.5}), pair.robot.get_action)
+    assert await pump(lambda: pair.operator.send_action({"a": 1.5}), lambda: pair.robot.get_action("arm"))
     # Which of the two it is depends on which timeout fires first.
     with pytest.raises((PortalError.TimeSyncTimeout, PortalError.NoRobot)):
         await stranger.find_robot_participant(timeout=1.5)

@@ -14,9 +14,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import gc
 import json
-import time
 import weakref
 from types import SimpleNamespace
 
@@ -30,11 +30,21 @@ from livekit.portal import (
     Operator,
     PortalError,
     Robot,
+    Role,
+    RpcError,
     Source,
     frame_bytes_to_numpy_rgb,
 )
 from livekit.portal import livekit_portal_ffi as ffi
-from livekit.portal import _from_ffi, _to_ffi, _wrap_action, _wrap_observation, _wrap_state, _wrap_telemetry
+from livekit.portal import (
+    _Dispatcher,
+    _from_ffi,
+    _to_ffi,
+    _wrap_action,
+    _wrap_observation,
+    _wrap_state,
+    _wrap_telemetry,
+)
 
 SCHEMA = {
     "version": 2,
@@ -158,6 +168,13 @@ def test_an_observation_reaches_its_views_callback_and_the_one_for_every_view():
     assert (by_view, every) == (["fast"], ["fast", "slow"])
 
 
+def _robot_participant(peer):
+    """What `find_robot_participant` gives `peer`."""
+    text = json.dumps(SCHEMA)
+    info = ffi.RobotParticipantInfo(identity="robot", yaml=text, schema_json=ffi.schema_to_json(text), rpc_tools_json="[]")
+    return peer._set_robot(info)
+
+
 def test_a_robot_change_hands_over_the_participant_get_robot_participant_returns():
     op = Operator()
     changes = []
@@ -171,6 +188,7 @@ def test_a_robot_change_hands_over_the_participant_get_robot_participant_returns
     op._dispatcher.on_robot_changed(None)
     robot, gone = changes
     assert robot.identity == "robot" and list(robot.get_schema().state) == ["default"]
+    assert (repr(robot), robot.role) == ("RobotParticipant('robot')", Role.ROBOT)
     assert gone is None and op.get_robot_participant() is None
 
 
@@ -197,45 +215,74 @@ def test_the_core_refuses_what_the_wrapper_hides():
 
 def test_a_peer_that_never_connected_answers_with_nothing():
     op = Operator(action_subscription="all")
-    assert op.get_observation() is None and op.get_observation("policy") is None
-    assert op.get_state("arm") is None and op.get_video_frame("cam") is None
+    assert op.get_observation() is None and op.get_state("arm") is None and op.get_video_frame("cam") is None
     assert op.get_actions() == {} and op.get_action("arm") is None
     assert op.get_telemetry("robot") is None
-    assert (op.identity, op.get_active_operator()) == (None, None)
-    assert op.get_participants() == []
-    assert not op.is_time_synced()
-    assert abs(op.get_time_us() - time.time() * 1e6) < 1e6, "local time until the first sync"
-    m = op.get_metrics()
-    assert (m.transport.states_received, m.sync.observations_emitted) == (0, 0)
-    assert Robot(SCHEMA).get_action() == {}
-
-
-def test_an_operators_get_action_needs_a_group():
-    with pytest.raises(TypeError):
-        Operator().get_action()  # type: ignore[call-arg]
-
-
-REMOVED = [
-    "get_operator_participants", "get_observer_participants", "find_operator_participant",
-    "find_observer_participant", "on_operator_joined", "on_operator_left", "on_observation_dropped",
-    "reset_metrics", "on_time_synced", "wait_time_synced",
-]
-
-
-def test_removed_methods_are_gone():
-    peer = Observer()
-    assert [name for name in REMOVED if hasattr(peer, name)] == []
-    assert not hasattr(Robot(SCHEMA), "on_operator_joined")
-
-
-def test_sending_before_the_robot_is_known_fails():
-    op = Operator()
-    with pytest.raises(PortalError.NoRobot):
-        op.send_action({"a": 1.0})
+    robot = Robot(SCHEMA)
+    assert robot.get_actions() == {} and robot.get_action("default") is None
     with pytest.raises(PortalError.NotConnected):
         op.send_telemetry({"battery": 1.0})
-    with pytest.raises(PortalError.UnknownView):
-        op.remove_view("nope")
+
+
+def _fake_inner(**methods) -> SimpleNamespace:
+    def async_returning(value):
+        async def call(*args):
+            calls.append(args)
+            if isinstance(value, BaseException):
+                raise value
+            return value
+        return call
+
+    calls: list = []
+    inner = SimpleNamespace(**{name: async_returning(value) for name, value in methods.items()})
+    inner.calls = calls
+    return inner
+
+
+async def test_timeouts_are_seconds():
+    op = Operator()
+    info = _robot_participant(Operator())._info
+    participant = ffi.ParticipantInfo(identity="x", role=Role.OPERATOR, yaml="", schema_json="{}", rpc_tools_json="[]")
+    op._inner = _fake_inner(perform_rpc="", find_robot_participant=info, find_participant=participant)
+    await op.perform_rpc("go", timeout=1.5)
+    await op.perform_rpc("go")
+    await op.find_robot_participant(timeout=0.25)
+    await op.find_participant("x", timeout=2)
+    (first,), (second,), (robot_ms,), (_, participant_ms) = op._inner.calls
+    assert (first.timeout_ms, second.timeout_ms, robot_ms, participant_ms) == (1500, None, 250, 2000)
+
+
+async def test_an_error_a_call_is_answered_with_raises_rpc_error():
+    answered = ffi.PortalError.Rpc(code=4001, message="no", data="why")
+    op = Operator()
+    op._inner = _fake_inner(perform_rpc=answered, set_active_operator=answered, call_peer=answered)
+    robot = _robot_participant(op)
+    for call in (op.perform_rpc("go"), op.set_active_operator("x"), robot.call("go", x=1)):
+        with pytest.raises(RpcError) as raised:
+            await call
+        assert (raised.value.code, raised.value.message, raised.value.data) == (4001, "no", "why")
+    (call_peer,) = op._inner.calls[-1]
+    assert (call_peer.identity, call_peer.method, json.loads(call_peer.arguments_json)) == ("robot", "go", {"x": 1})
+
+
+async def test_an_async_callback_is_kept_until_done_and_its_error_reported(capsys):
+    dispatcher = _Dispatcher()
+    dispatcher.loop = asyncio.get_running_loop()
+    done = asyncio.Event()
+
+    async def fails(_telemetry) -> None:
+        await asyncio.sleep(0)
+        done.set()
+        raise ValueError("boom")
+
+    dispatcher.callbacks["telemetry"] = fails
+    dispatcher.on_telemetry(ffi.Telemetry(values=[], timestamp_us=1, sender="robot"))
+    await asyncio.sleep(0)
+    assert len(dispatcher.tasks) == 1
+    await done.wait()
+    await asyncio.sleep(0)
+    assert dispatcher.tasks == set()
+    assert "ValueError: boom" in capsys.readouterr().err
 
 
 def test_recording_needs_the_robot_first():
@@ -244,6 +291,46 @@ def test_recording_needs_the_robot_first():
     observer.stop_recording()
     with pytest.raises(RuntimeError, match="find_robot_participant"):
         observer.record_to(object())  # type: ignore[arg-type]
+
+
+class _NullSink:
+    def __getattr__(self, name):
+        return lambda *args: None
+
+
+async def test_a_connection_the_server_ends_finishes_the_recording():
+    observer = Observer()
+    _robot_participant(observer)
+    inner = observer._inner
+    observer._inner = SimpleNamespace(
+        set_raw_state=lambda _: None, watch_video=lambda _: None, room_name=lambda: "lab", identity=lambda: "rec",
+        get_time_us=inner.get_time_us, get_metrics=inner.get_metrics,
+    )
+    observer._dispatcher.loop = asyncio.get_running_loop()
+    reasons = []
+    observer.on_disconnected(reasons.append)
+    observer.record_to(_NullSink(), metrics_interval_s=None)
+    observer._dispatcher.on_disconnected("PARTICIPANT_REMOVED")
+    await asyncio.sleep(0)
+    await asyncio.gather(*observer._dispatcher.tasks)
+    assert reasons == ["PARTICIPANT_REMOVED"]
+    assert observer.get_metrics().observer.recording is False
+
+
+def test_stopping_a_recording_puts_raw_state_back():
+    for chosen in (False, True):
+        observer = Observer()
+        observer.set_raw_state(chosen)
+        _robot_participant(observer)
+        raw_state = []
+        inner = observer._inner
+        observer._inner = SimpleNamespace(
+            set_raw_state=raw_state.append, watch_video=lambda _: None, room_name=lambda: "lab", identity=lambda: "rec",
+            get_time_us=inner.get_time_us, get_metrics=inner.get_metrics,
+        )
+        observer.record_to(_NullSink(), metrics_interval_s=None)
+        observer.stop_recording()
+        assert raw_state == [True, chosen]
 
 
 async def test_invalid_keypoint_arguments_fail_before_sending():

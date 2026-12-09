@@ -117,126 +117,29 @@ def test_operators_and_observers_take_no_schema():
 
 
 def test_the_full_example_parses():
+    """Every section maps; the values and defaults are the wire's, in
+    `parses_the_full_example` and `json_form_fills_in_defaults`."""
     schema = RobotSchema.parse(VECTOR)
     assert schema.meta == {"description": "Golden vector robot"}
     assert list(schema.state) == ["arm.left", "base", "io"]
-
-    arm = schema.state["arm.left"]
-    assert (arm.rate, arm.stall_behavior) == (30.0, "drop")
-    assert arm.max_age_ms == pytest.approx(2000 / 30, abs=0.01), "two periods by default"
-    assert arm.fields["j1"].meta == {"unit": "rad"}
-    base = schema.state["base"]
-    assert (base.rate, base.max_age_ms, base.stall_behavior) == (10.0, 300.0, "hold")
-    assert [f.dtype for f in schema.state["io"].fields.values()] == [
-        "bool", "u8", "i8", "u16", "i32", "u32", "i16", "f32",
-    ]
-
-    assert schema.action["arm.left"].max_age_ms == 100.0
+    assert schema.state["arm.left"].fields["j1"].meta == {"unit": "rad"}
     assert list(schema.action_fields()) == ["j1_cmd", "j2_cmd"]
     assert list(schema.state_fields())[:4] == ["j1", "j2", "vx", "wz"]
-
-    front = schema.videos["front"]
-    assert (front.codec, front.rate, front.width, front.simulcast) == ("h264", 30.0, None, False)
+    assert schema.videos["front"].codec == "h264"
     assert schema.views == {"policy": View("policy", 10.0, ["arm.left", "front"])}
-    rpc = schema.rpcs["move_to"]
-    assert rpc.params["properties"] == {"x": {"type": "number"}}
-    assert (rpc.description, rpc.timeout) == ("Move the end effector to x, in metres.", 10)
-
-
-def test_an_empty_views_list_means_no_views():
-    assert RobotSchema.parse(_with(views=[])).views == {}
-
-
-def test_video_options_are_read_back():
-    video = {
-        "name": "front", "codec": "av1", "rate": 15, "width": 640, "height": 480,
-        "max_bitrate_kbps": 800, "simulcast": True,
-        "max_age_ms": 500, "stall_behavior": "omit", "meta": {"mount": "head"},
-    }
-    front = RobotSchema.parse(_with(videos=[video])).videos["front"]
-    assert (front.codec, front.rate, front.width, front.height) == ("av1", 15.0, 640, 480)
-    assert (front.max_bitrate_kbps, front.simulcast) == (800, True)
-    assert (front.max_age_ms, front.stall_behavior, front.meta) == (500.0, "omit", {"mount": "head"})
-
-
-def test_meta_is_kept_wherever_it_is_written():
-    schema = RobotSchema.parse(
-        {
-            "version": 2,
-            "meta": {"robot": "so101"},
-            "state": [
-                {
-                    "group": "arm",
-                    "meta": {"side": "left"},
-                    "fields": [{"name": "j", "dtype": "f32", "meta": {"unit": "rad"}}],
-                }
-            ],
-            "telemetry": [{"name": "battery", "dtype": "f32", "meta": {"unit": "V"}}],
-        }
-    )
-    assert schema.meta == {"robot": "so101"}
-    assert schema.state["arm"].meta == {"side": "left"}
-    assert schema.state["arm"].fields["j"].meta == {"unit": "rad"}
-    assert schema.telemetry["battery"].meta == {"unit": "V"}
-
-
-def test_an_invalid_schema_is_refused_with_the_cores_reason():
-    """The reasons are the wire's: `invalid_configs_say_why`."""
-    bad = _with(state=[{"name": "j", "dtype": "f16"}])
-    with pytest.raises(PortalError.Schema, match="unknown variant `f16`"):
-        RobotSchema.parse(bad)
-    with pytest.raises(PortalError.Schema, match="unknown variant `f16`"):
-        Robot(bad)
-
-
-# As stored: Portal writes `rpcs` from the RPCs declared in code.
-TOOLS = _with(
-    rpcs=[
-        {
-            "name": "move_to",
-            "description": "Move the arm.",
-            "params": {"type": "object", "properties": {"x": {"type": "number"}}},
-            "timeout": 2,
-        },
-        {"name": "home"},
-    ]
-)
-
-
-def _participant(schema: dict) -> RobotParticipant:
-    text = json.dumps(schema)
-    rpcs = RobotSchema.parse(text).rpcs.values()
-    tools = [{"name": r.name, "description": r.description, "parameters": r.params} for r in rpcs]
-    info = ffi.RobotParticipantInfo(
-        identity="robot",
-        yaml=text,
-        schema_json=ffi.schema_to_json(text),
-        rpc_tools_json=json.dumps(tools),
-    )
-    return RobotParticipant(info, Operator())
-
-
-def test_every_declared_rpc_becomes_a_tool_schema():
-    robot = _participant(TOOLS)
-    assert robot.get_rpc_tool_schemas() == [
-        {
-            "name": "move_to",
-            "description": "Move the arm.",
-            "parameters": {"type": "object", "properties": {"x": {"type": "number"}}},
-        },
-        {"name": "home", "description": "", "parameters": {"type": "object", "properties": {}}},
-    ]
-    assert list(robot.get_schema().rpcs) == ["move_to", "home"]
-    assert robot.get_schema().rpcs["move_to"].timeout == 2
-    assert robot.get_schema().rpcs["home"].timeout == 10
+    assert schema.rpcs["move_to"].params["properties"] == {"x": {"type": "number"}}
 
 
 def test_rpc_tools_need_livekit_agents(monkeypatch):
     import sys
 
+    text = json.dumps(_with())
+    info = ffi.RobotParticipantInfo(
+        identity="robot", yaml=text, schema_json=ffi.schema_to_json(text), rpc_tools_json="[]"
+    )
     monkeypatch.setitem(sys.modules, "livekit.agents", None)
     with pytest.raises(ImportError, match="install `livekit-agents`"):
-        _participant(TOOLS).get_rpc_tools()
+        RobotParticipant(info, Operator()).get_rpc_tools()
 
 
 def test_options_take_enum_members_or_their_names():

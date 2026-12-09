@@ -15,12 +15,15 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import dataclass
-from typing import List
+from typing import List, Optional
 
 import pytest
 
 from livekit.portal import Operator, Robot, RpcError, RpcInvocationData
+
+from .conftest import BASIC
 
 
 @dataclass
@@ -75,3 +78,37 @@ async def test_rpcs_declared_in_python_are_called_across_the_room(pair):
 
     found = await pair.robot.find_participant("policy")
     assert await found.call("run_task", prompt="cup") == "robot:cup"
+
+
+async def test_the_robots_rpcs_are_livekit_agents_tools(pair):
+    from livekit.agents import llm
+    from livekit.agents.llm.utils import prepare_function_arguments
+
+    def declare(robot: Robot) -> None:
+        @robot.rpc
+        def move_to(x: float, label: str = "", path: Optional[List[Pose]] = None) -> str:
+            """Move."""
+            return f"at {x}"
+
+        @robot.rpc
+        def stop() -> dict:
+            """Stop now."""
+            return {"stopped": True}
+
+    pair.schema, pair.declare = BASIC, declare
+    await pair.start(claim=False)
+    robot = pair.found
+    schemas = robot.get_rpc_tool_schemas(prefix="robot_")
+    assert [s["name"] for s in schemas] == ["robot_move_to", "robot_stop"]
+    assert schemas[1] == {"name": "robot_stop", "description": "Stop now.", "parameters": {"type": "object", "properties": {}}}
+    assert robot.get_rpc_tool_schemas()[0]["name"] == "move_to"
+
+    tools = robot.get_rpc_tools(prefix="robot_")
+    assert [t.info.name for t in tools] == ["robot_move_to", "robot_stop"]
+    context = llm.ToolContext(tools)
+    for provider in ("openai", "anthropic", "google", "aws"):
+        assert len(context.parse_function_tools(provider)) == 2
+    arguments = {"x": 1, "path": [{"x": 1, "y": 2}]}
+    assert prepare_function_arguments(fnc=tools[0], json_arguments=json.dumps(arguments)) == ((arguments,), {})
+    # A tool returns a string reply as the string, anything else as its JSON.
+    assert [await tools[0]({"x": 1}), await tools[1]({})] == ["at 1.0", '{"stopped":true}']

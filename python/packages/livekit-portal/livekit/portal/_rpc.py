@@ -38,6 +38,21 @@ _SCALARS: Dict[type, Tuple[str, str]] = {
 _KEY_MARKS = tuple(m for m in (getattr(typing, "Required", None), getattr(typing, "NotRequired", None)) if m)
 
 
+@dataclasses.dataclass(frozen=True)
+class RpcInvocationData:
+    """A call to an RPC this peer declared."""
+
+    request_id: str
+    caller_identity: str
+    payload: str
+    response_timeout: float
+    """Seconds the caller waits."""
+
+    @classmethod
+    def _from_ffi(cls, data: _ffi.RpcInvocationData) -> "RpcInvocationData":
+        return cls(data.request_id, data.caller_identity, data.payload, data.response_timeout_ms / 1000)
+
+
 class InvalidArguments(ValueError):
     pass
 
@@ -253,7 +268,7 @@ class Declared:
             if param.name not in hints:
                 raise TypeError(f"{name}: parameter `{param.name}` has no type hint")
             hint = hints[param.name]
-            if _unwrap(hint)[0] is _ffi.RpcInvocationData:
+            if _unwrap(hint)[0] is RpcInvocationData:
                 call_param = param.name
                 continue
             try:
@@ -279,7 +294,7 @@ class Declared:
             call_param=call_param,
         )
 
-    def arguments(self, data: Any) -> Dict[str, Any]:
+    def arguments(self, data: RpcInvocationData) -> Dict[str, Any]:
         """The keyword arguments of a call. Raises `InvalidArguments`."""
         payload = data.payload
         try:

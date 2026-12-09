@@ -247,12 +247,18 @@ class CodeEnvironment:
         tools: Sequence[Callable[..., Any]] = (),
         context: Sequence[Union[str, "os.PathLike[str]"]] = (),
         action_subscription: str = "none",
+        e2ee_key: Optional[bytes] = None,
+        time_sync_source: str = "portal",
         find_timeout: float = 10.0,
     ) -> None:
         self._tools = list(tools)
         self._tool_specs = [_tool_spec(tool) for tool in self._tools]
         self._context = _context_text(context)
-        self._action_subscription = action_subscription
+        self._options = {
+            "action_subscription": str(getattr(action_subscription, "name", action_subscription)).lower(),
+            "e2ee_key": None if e2ee_key is None else base64.b64encode(e2ee_key).decode("ascii"),
+            "time_sync_source": str(getattr(time_sync_source, "name", time_sync_source)).lower(),
+        }
         self._find_timeout = find_timeout
         self._process: Optional[asyncio.subprocess.Process] = None
         self._reader: Optional[asyncio.Task] = None
@@ -284,14 +290,21 @@ class CodeEnvironment:
             stdout=asyncio.subprocess.PIPE,
             limit=_LINE_LIMIT,
         )
+        try:
+            ready = await self._start(process, url, token)
+        except BaseException:
+            # Cancelled, or the process could not be read: it must not stay in the room.
+            await self.disconnect()
+            raise
+        if ready["event"] != "ready":
+            await self.disconnect()
+            raise RuntimeError(f"the code environment did not start: {ready['message']}")
+        self._identity, self._robot_schema = ready["identity"], ready["yaml"]
+        self._reader = asyncio.ensure_future(self._read(process.stdout))  # type: ignore[arg-type]
+
+    async def _start(self, process: asyncio.subprocess.Process, url: str, token: str) -> Dict[str, Any]:
         self._send(
-            {
-                "url": url,
-                "token": token,
-                "tools": self._tool_specs,
-                "action_subscription": self._action_subscription,
-                "find_timeout": self._find_timeout,
-            }
+            {"url": url, "token": token, "tools": self._tool_specs, "find_timeout": self._find_timeout, **self._options}
         )
         stdout: asyncio.StreamReader = process.stdout  # type: ignore[assignment]
 
@@ -305,14 +318,9 @@ class CodeEnvironment:
             return {"event": "error", "message": "it exited"}
 
         try:
-            ready = await asyncio.wait_for(started(), self._find_timeout + 30)
+            return await asyncio.wait_for(started(), self._find_timeout + 30)
         except asyncio.TimeoutError:
-            ready = {"event": "error", "message": "it did not start in time"}
-        if ready["event"] != "ready":
-            await self.disconnect()
-            raise RuntimeError(f"the code environment did not start: {ready['message']}")
-        self._identity, self._robot_schema = ready["identity"], ready["yaml"]
-        self._reader = asyncio.ensure_future(self._read(stdout))
+            return {"event": "error", "message": "it did not start in time"}
 
     async def disconnect(self) -> None:
         """Stop the process and leave the room."""
@@ -350,12 +358,14 @@ class CodeEnvironment:
                 elif message["event"] == "done":
                     self._running = False
                     self._done.set()
-        except ValueError as e:
+        except BaseException as e:
             # One output larger than a line may be: the stream cannot be read past it,
             # and a process nothing reads must not keep running or stay in the room.
-            ended = f"the code environment stopped being read: {e}"
-            if self._process is not None:
+            ended = f"the code environment stopped being read: {type(e).__name__}: {e}"
+            if self._process is not None and self._process.returncode is None:
                 self._process.kill()
+            if not isinstance(e, Exception):
+                raise
         finally:
             if self._running:
                 self._pending.append(Output("error", ended))

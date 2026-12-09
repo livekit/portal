@@ -22,7 +22,6 @@ import types
 import pytest
 
 from livekit.portal import CodeEnvironment, Observer, Operator, Robot
-from livekit.portal._code_environment import serve_mcp
 
 from .conftest import FOREVER_MS, URL, group, schema, wait_for
 
@@ -369,30 +368,6 @@ async def test_an_interrupt_ends_a_released_run(env):
     assert await wait_for(lambda: updates, timeout_s=10)
     await _call(tools["interrupt"], {}, context)
     assert (await asyncio.wait_for(call, 10)).endswith("Done.")
-
-
-async def test_the_tools_are_served_over_mcp(env):
-    requests = [
-        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
-        {"jsonrpc": "2.0", "method": "notifications/initialized"},
-        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
-        {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-         "params": {"name": "run_code", "arguments": {"code": "print(double(4))\n1/0"}}},
-        {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "nope"}},
-        {"jsonrpc": "2.0", "id": 5, "method": "resources/list"},
-    ]
-    stdin = io.StringIO("not json\n" + "".join(json.dumps(request) + "\n" for request in requests))
-    stdout = io.StringIO()
-    await serve_mcp(env, stdin, stdout)
-    replies = {reply["id"]: reply for reply in map(json.loads, stdout.getvalue().splitlines())}
-    assert set(replies) == {None, 1, 2, 3, 4, 5} and replies[None]["error"]["code"] == -32700
-    assert "run_code" in replies[1]["result"]["instructions"]
-    assert [tool["name"] for tool in replies[2]["result"]["tools"]][1] == "run_code"
-    assert replies[2]["result"]["tools"][1]["inputSchema"]["required"] == ["code"]
-    ran = replies[3]["result"]
-    assert ran["isError"] and ran["content"][0] == {"type": "text", "text": "8"}
-    assert "ZeroDivisionError" in ran["content"][1]["text"]
-    assert replies[4]["result"]["isError"] and replies[5]["error"]["code"] == -32601
 
 
 async def test_a_room_without_a_robot_fails_to_start(pair):

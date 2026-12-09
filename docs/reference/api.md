@@ -539,12 +539,6 @@ result.running                                 # False
 await env.disconnect()
 ```
 
-```bash
-livekit-portal code-env --url ... --token ...   # the same tools over MCP, on stdio
-    --context notes/table-layout.md             # text or a file, into the system prompt
-    --tool my_module:detect                     # a function the code can call
-```
-
 | Agent tool | Returns |
 |---|---|
 | `get_robot_schema()` | The robot's yaml, as written. |
@@ -554,7 +548,7 @@ livekit-portal code-env --url ... --token ...   # the same tools over MCP, on st
 
 With `get_tools()`, a call puts the run's outputs into the agent's chat as one user
 message, in order, camera frames as images, and returns how many and whether the run goes
-on. Over MCP, they are the tool's content. `call_tool()` returns them as `Output`.
+on. `call_tool()` returns them as `Output`.
 
 | In the code | |
 |---|---|

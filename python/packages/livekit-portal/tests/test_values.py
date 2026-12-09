@@ -303,7 +303,7 @@ async def test_a_connection_the_server_ends_finishes_the_recording():
     _robot_participant(observer)
     inner = observer._inner
     observer._inner = SimpleNamespace(
-        set_raw_state=lambda _: None, watch_video=lambda _: None, room_name=lambda: "lab", identity=lambda: "rec",
+        set_raw_state=lambda _: None, watch_video=lambda _: None, unwatch_video=lambda _: None, room_name=lambda: "lab", identity=lambda: "rec",
         get_time_us=inner.get_time_us, get_metrics=inner.get_metrics,
     )
     observer._dispatcher.loop = asyncio.get_running_loop()
@@ -317,20 +317,28 @@ async def test_a_connection_the_server_ends_finishes_the_recording():
     assert observer.get_metrics().observer.recording is False
 
 
-def test_stopping_a_recording_puts_raw_state_back():
+def test_stopping_a_recording_puts_back_what_the_user_chose():
+    schema = {**SCHEMA, "videos": [{"name": "front", "codec": "h264"}, {"name": "wrist", "codec": "h264"}]}
+    text = json.dumps(schema)
     for chosen in (False, True):
         observer = Observer()
         observer.set_raw_state(chosen)
-        _robot_participant(observer)
-        raw_state = []
+        observer._set_robot(
+            ffi.RobotParticipantInfo(identity="robot", yaml=text, schema_json=ffi.schema_to_json(text), rpc_tools_json="[]")
+        )
+        raw_state, watched = [], set()
         inner = observer._inner
         observer._inner = SimpleNamespace(
-            set_raw_state=raw_state.append, watch_video=lambda _: None, room_name=lambda: "lab", identity=lambda: "rec",
+            set_raw_state=raw_state.append, watch_video=watched.add, unwatch_video=watched.discard,
+            room_name=lambda: "lab", identity=lambda: "rec",
             get_time_us=inner.get_time_us, get_metrics=inner.get_metrics,
         )
+        observer.on_video_frame("wrist", lambda video, frame: None)
         observer.record_to(_NullSink(), metrics_interval_s=None)
+        assert watched == {"front", "wrist"}
         observer.stop_recording()
         assert raw_state == [True, chosen]
+        assert watched == {"wrist"}
 
 
 async def test_invalid_keypoint_arguments_fail_before_sending():

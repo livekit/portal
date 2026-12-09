@@ -1080,6 +1080,12 @@ impl Portal {
         Ok(())
     }
 
+    /// Stop delivering a video's frames on `on_video_frame`.
+    pub fn unwatch_video(&self, video: String) -> PortalResult<()> {
+        self.inner.remote()?.off_video_frame(&video);
+        Ok(())
+    }
+
     pub fn get_video_frame(&self, video: String) -> PortalResult<Option<VideoFrame>> {
         Ok(self.inner.remote()?.get_video_frame(&video).as_ref().map(Into::into))
     }

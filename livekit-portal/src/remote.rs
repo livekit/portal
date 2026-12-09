@@ -224,16 +224,21 @@ impl Remote {
         self.shared.sinks.action_by_group.all()
     }
 
-    pub fn get_video_frame(&self, track: &str) -> Option<VideoFrameData> {
-        self.shared.sinks.video_latest.lock().get(track).cloned()
+    pub fn get_video_frame(&self, video: &str) -> Option<VideoFrameData> {
+        self.shared.sinks.video_latest.lock().get(video).cloned()
     }
 
     pub fn on_video_frame(
         &self,
-        track: &str,
+        video: &str,
         callback: impl Fn(&VideoFrameData) + Send + Sync + 'static,
     ) {
-        self.shared.sinks.video_callbacks.lock().insert(track.to_string(), Arc::new(callback));
+        self.shared.sinks.video_callbacks.lock().insert(video.to_string(), Arc::new(callback));
+    }
+
+    /// Removes the callback `on_video_frame` set for `video`.
+    pub fn off_video_frame(&self, video: &str) {
+        self.shared.sinks.video_callbacks.lock().remove(video);
     }
 
     /// Asks the robot to execute `identity`'s actions. With `None` the robot

@@ -921,14 +921,12 @@ class _Remote(_Peer):
         """The latest action of every group."""
         return _wrap_actions(self._inner.get_actions())
 
-    def get_video_frame(self, track_name: str) -> Optional[VideoFrameData]:
-        return self._inner.get_video_frame(track_name)
+    def get_video_frame(self, video: str) -> Optional[VideoFrameData]:
+        return self._inner.get_video_frame(video)
 
-    def on_video_frame(
-        self, track_name: str, callback: Callable[[str, VideoFrameData], Any]
-    ) -> None:
-        self._dispatcher.video_callbacks[track_name] = callback
-        self._inner.watch_video(track_name)
+    def on_video_frame(self, video: str, callback: Callable[[str, VideoFrameData], Any]) -> None:
+        self._dispatcher.video_callbacks[video] = callback
+        self._inner.watch_video(video)
 
 
 class Operator(_Remote):
@@ -960,6 +958,7 @@ class Observer(_Remote):
 
     _role = Role.OBSERVER
     _recorder: Optional[Recorder] = None
+    _recorded_videos: List[str] = []
 
     async def disconnect(self) -> None:
         """Disconnect, then finish any recording: queued records are written
@@ -1018,8 +1017,9 @@ class Observer(_Remote):
         self._dispatcher.disconnect_hook = lambda: (peer := owner()) and asyncio.to_thread(peer.stop_recording)
         # Not `set_raw_state`: `stop_recording` puts back what the user chose.
         self._inner.set_raw_state(True)
-        for track in schema.videos:
-            self._inner.watch_video(track)
+        self._recorded_videos = list(schema.videos)
+        for video in self._recorded_videos:
+            self._inner.watch_video(video)
 
     def stop_recording(self) -> None:
         """Stop feeding the sink, write what is already queued, and close it.
@@ -1031,6 +1031,9 @@ class Observer(_Remote):
         self._dispatcher.disconnect_hook = None
         self._recorder = None
         self._inner.set_raw_state(self._raw_state)
+        for video in self._recorded_videos:
+            if video not in self._dispatcher.video_callbacks:
+                self._inner.unwatch_video(video)
         recorder.stop()
 
     def get_metrics(self) -> PortalMetrics:

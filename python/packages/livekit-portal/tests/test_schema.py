@@ -23,6 +23,7 @@ from livekit.portal import (
     ActionSubscription,
     Observer,
     Operator,
+    ParticipantSchema,
     PortalError,
     Robot,
     RobotParticipant,
@@ -36,7 +37,6 @@ VECTOR = REPO / "livekit-portal-wire" / "vectors" / "robot.yaml"
 
 YAML = """
 version: 2
-role: robot
 state:
   - group: arm
     rate: 50
@@ -48,7 +48,6 @@ action:
 """
 AS_DICT = {
     "version": 2,
-    "role": "robot",
     "state": [
         {
             "group": "arm",
@@ -61,7 +60,7 @@ AS_DICT = {
 
 
 def _with(**sections) -> dict:
-    return {"version": 2, "role": "robot", "state": [{"name": "j", "dtype": "f32"}], **sections}
+    return {"version": 2, "state": [{"name": "j", "dtype": "f32"}], **sections}
 
 
 def test_path_text_and_dict_give_the_same_schema(tmp_path):
@@ -78,7 +77,7 @@ def test_raw_schema_is_the_text_as_written(tmp_path):
     assert Robot(YAML).get_raw_schema() == YAML
     assert "# shoulder" in Robot(path).get_raw_schema()
     raw = Robot(AS_DICT).get_raw_schema()
-    assert raw.splitlines()[:2] == ['"version": 2', '"role": "robot"']
+    assert raw.splitlines()[0] == '"version": 2'
     assert RobotSchema.parse(raw) == Robot(YAML).get_schema()
 
 
@@ -97,11 +96,34 @@ def test_operators_and_observers_need_no_schema():
         assert peer.get_views() == []
 
 
-def test_an_expected_schema_is_checked_at_construction():
-    Operator(robot_schema=YAML)
-    Observer(robot_schema=AS_DICT)
-    with pytest.raises(PortalError.Schema, match="unknown variant"):
-        Operator(robot_schema=YAML.replace("f32", "f16"))
+def test_role_in_a_robot_schema_is_an_unknown_field():
+    with pytest.raises(PortalError.Schema, match="unknown field `role`"):
+        Robot(YAML.replace("version: 2\n", "version: 2\nrole: robot\n"))
+    with pytest.raises(PortalError.Schema, match="unknown field `role`"):
+        RobotSchema.parse({**AS_DICT, "role": "robot"})
+    assert "role" not in json.loads(ffi.schema_to_json(YAML))
+
+
+def test_operators_and_observers_describe_themselves_with_meta():
+    meta = {"description": "Pi0 policy", "skills": ["pick", "place"]}
+    for peer in (Operator(meta=meta), Observer(meta=meta)):
+        assert peer.get_schema() == ParticipantSchema(meta=meta, rpcs={})
+        assert "meta: " + json.dumps(meta, separators=(",", ":")) in peer.get_raw_schema()
+    for peer in (Operator(), Observer(), Operator(meta=None)):
+        assert peer.get_schema() == ParticipantSchema(meta={}, rpcs={})
+        assert "meta: {}" in peer.get_raw_schema()
+
+
+def test_meta_must_be_a_json_object():
+    with pytest.raises(PortalError.Schema, match="`meta` must be a JSON object"):
+        Operator(meta=[1, 2])  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("kwarg", ["schema", "robot_schema"])
+def test_operators_and_observers_take_no_schema(kwarg):
+    for role in (Operator, Observer):
+        with pytest.raises(TypeError):
+            role(**{kwarg: YAML})
 
 
 def test_the_full_example_parses():
@@ -138,12 +160,12 @@ def test_an_empty_views_list_means_no_views():
 def test_video_options_are_read_back():
     video = {
         "name": "front", "codec": "av1", "rate": 15, "width": 640, "height": 480,
-        "max_bitrate_kbps": 800, "simulcast": True, "screencast": True,
+        "max_bitrate_kbps": 800, "simulcast": True,
         "max_age_ms": 500, "stall_behavior": "omit", "meta": {"mount": "head"},
     }
     front = RobotSchema.parse(_with(videos=[video])).videos["front"]
     assert (front.codec, front.rate, front.width, front.height) == ("av1", 15.0, 640, 480)
-    assert (front.max_bitrate_kbps, front.simulcast, front.screencast) == (800, True, True)
+    assert (front.max_bitrate_kbps, front.simulcast) == (800, True)
     assert (front.max_age_ms, front.stall_behavior, front.meta) == (500.0, "omit", {"mount": "head"})
 
 
@@ -151,7 +173,6 @@ def test_meta_is_kept_wherever_it_is_written():
     schema = RobotSchema.parse(
         {
             "version": 2,
-            "role": "robot",
             "meta": {"robot": "so101"},
             "state": [
                 {
@@ -171,6 +192,10 @@ def test_meta_is_kept_wherever_it_is_written():
 
 INVALID = {
     "unknown dtype": (_with(state=[{"name": "j", "dtype": "f16"}]), "unknown variant `f16`"),
+    "screencast": (
+        _with(videos=[{"name": "front", "codec": "vp8", "rate": 30, "screencast": True}]),
+        "unknown field `screencast`",
+    ),
     "view of nothing known": (
         _with(views=[{"name": "v", "rate": 5, "include": ["nope"]}]),
         "'nope' is neither a state group nor a camera",
@@ -196,7 +221,7 @@ def test_a_schema_needs_a_version_and_valid_yaml():
     with pytest.raises(PortalError.Schema, match="version"):
         Robot("state:\n  - { name: j, dtype: f32 }\n")
     with pytest.raises(PortalError.Schema, match="yaml parse error"):
-        Robot("version: 2\nrole: robot\nstate: [unclosed\n")
+        Robot("version: 2\nstate: [unclosed\n")
 
 
 def test_the_schema_name_is_a_hash_of_the_text():
@@ -224,7 +249,6 @@ def _participant(schema: dict) -> RobotParticipant:
     text = json.dumps(schema)
     info = ffi.RobotInfo(
         identity="robot",
-        schema_name=ffi.schema_name(text),
         yaml=text,
         schema_json=ffi.schema_to_json(text),
     )

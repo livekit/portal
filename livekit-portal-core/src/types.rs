@@ -15,9 +15,25 @@
 use std::collections::HashMap;
 
 use bytes::Bytes;
-use livekit_portal_wire::{DType, Field};
+use livekit_portal_wire::{DType, Field, Meta};
 
-pub use livekit_portal_wire::Role;
+/// A participant's role comes from its presence, never from a schema.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Role {
+    Robot,
+    Operator,
+    Observer,
+}
+
+impl Role {
+    pub fn name(self) -> &'static str {
+        match self {
+            Role::Robot => "robot",
+            Role::Operator => "operator",
+            Role::Observer => "observer",
+        }
+    }
+}
 
 /// Values travel as `f64` inside the core (every integer dtype fits its 53-bit mantissa); this is
 /// the typed form handed to user code.
@@ -197,6 +213,9 @@ pub struct Options {
     pub e2ee_key: Option<Vec<u8>>,
     pub time_sync_source: TimeSyncSource,
     pub action_subscription: ActionSubscription,
+    /// Operator and observer only: stored as this peer's schema, with the RPCs declared in code.
+    /// A robot's `meta` is in its yaml.
+    pub meta: Meta,
     /// Shifts this peer's raw clock, to test clock sync on one host.
     #[doc(hidden)]
     pub clock_skew_us: i64,

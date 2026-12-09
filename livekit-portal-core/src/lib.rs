@@ -165,8 +165,7 @@ impl<F: FramePayload> PortalCore<F> {
         {
             return &robot.schema.rpcs;
         }
-        let schema = self.base().participant(peer).and_then(|p| p.schema.as_ref());
-        schema.map_or(&[], |schema| &schema.rpcs)
+        self.base().participant(peer).map_or(&[], |p| &p.schema.rpcs)
     }
 
     pub fn local_presence(&self) -> Presence {
@@ -180,21 +179,17 @@ impl<F: FramePayload> PortalCore<F> {
         self.base().role
     }
 
-    /// The operators or observers ready to be read, sorted by identity. Excludes this peer.
-    pub fn get_participants(&self, role: Role) -> Vec<Arc<ParticipantInfo>> {
-        self.base().participants(role)
-    }
-
-    /// An operator's or observer's own schema: its text and parsed form.
-    pub fn get_own_schema(&self) -> Option<(Arc<str>, Arc<ParticipantSchema>)> {
-        self.base().own_schema.as_ref().map(|own| (own.yaml.clone(), own.schema.clone()))
+    /// Every operator and observer ready to be read, sorted by identity. Excludes this peer
+    /// and the robot.
+    pub fn get_participants(&self) -> Vec<Arc<ParticipantInfo>> {
+        self.base().participants()
     }
 
     /// Before the first connect only: it is added to the schema this peer stores.
     pub fn declare_rpc(&mut self, rpc: Rpc) -> PortalResult<()> {
         match self {
             PortalCore::Robot(robot) => robot.declare_rpc(rpc),
-            PortalCore::Remote(remote) => remote.base.declare_own_rpc(rpc),
+            PortalCore::Remote(remote) => remote.declare_rpc(rpc),
         }
     }
 
@@ -202,9 +197,7 @@ impl<F: FramePayload> PortalCore<F> {
     pub fn declared_rpcs(&self) -> &[Rpc] {
         match self {
             PortalCore::Robot(robot) => &robot.schema().rpcs,
-            PortalCore::Remote(remote) => {
-                remote.base.own_schema.as_ref().map_or(&[], |own| &own.schema.rpcs)
-            }
+            PortalCore::Remote(remote) => &remote.own.schema.rpcs,
         }
     }
 
@@ -247,11 +240,5 @@ impl<F: FramePayload> PortalCore<F> {
         let mut snapshot = self.base().metrics.snapshot();
         snapshot.time_sync = self.base().clock.metrics();
         snapshot
-    }
-
-    pub fn reset_metrics(&mut self) {
-        let base = self.base_mut();
-        base.metrics.reset();
-        base.clock.reset_counters();
     }
 }

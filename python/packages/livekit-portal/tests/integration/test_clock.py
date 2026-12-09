@@ -62,32 +62,23 @@ async def test_a_clock_correction_is_not_jitter(pair):
     assert pair.operator.get_metrics().transport.state_jitter_us < 50_000
 
 
-async def test_time_synced_fires_before_find_returns(pair):
+async def test_find_returns_once_the_clock_is_synced(pair):
     pair.robot_kwargs = {"_clock_skew_us": SKEW_US}
     await pair.start_robot()
     for peer in (Operator(), Observer()):
-        synced = []
-        peer.on_time_synced(lambda: synced.append(peer.get_time_us()))
         assert not peer.is_time_synced()
         await pair.add(peer, peer.role.name.lower())
-        assert await wait_for(lambda: synced)
+        assert peer.is_time_synced()
         assert _offset_error_us(pair.robot, peer) <= peer.get_metrics().time_sync.uncertainty_us + 5_000
 
 
-async def test_rtt_comes_from_time_sync_and_a_reset_keeps_the_sync(pair):
+async def test_rtt_comes_from_time_sync(pair):
     pair.robot_kwargs = {"_clock_skew_us": SKEW_US}
     await pair.start()
     assert await wait_for(lambda: pair.operator.get_metrics().rtt.pongs_received >= 4, timeout_s=5)
     rtt = pair.operator.get_metrics().rtt
     assert rtt.rtt_us_last is not None and rtt.pings_sent >= rtt.pongs_received
     assert pair.robot.get_metrics().rtt.pings_sent == 0
-
-    before = pair.operator.get_metrics().time_sync
-    pair.operator.reset_metrics()
-    after = pair.operator.get_metrics().time_sync
-    assert after.synced
-    assert after.offset_us == before.offset_us
-    assert pair.operator.get_metrics().rtt.pongs_received == 0
 
 
 async def test_resyncs_after_robot_restarts(pair):

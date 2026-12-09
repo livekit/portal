@@ -82,7 +82,7 @@ A stream with no fresh sample falls to its `stall_behavior`:
 
 | `stall_behavior` | Result | `source` |
 |---|---|---|
-| `drop` | No observation for this tick. `on_observation_dropped` gets the view, T and the stream's name. | |
+| `drop` | No observation for this tick. `sync.observations_dropped` counts it. | |
 | `hold` | The old sample, with its own timestamp. | `Source.HELD` |
 | `omit` | Zeros for a group. For a camera, a magenta striped placeholder naming the camera, at the size of its last frame. | `Source.OMITTED` |
 
@@ -128,9 +128,10 @@ without waiting. If `base` stops instead, observations continue with the last
 
 ## Raw streams
 
-Views are optional. `on_state` and `on_video_frame` deliver every sample as it
-arrives, with no waiting and no staleness check. A recording is built from
-these, not from observations, so view settings never change what is recorded.
+Views are optional. `on_state`, after `set_raw_state(True)`, and
+`on_video_frame` deliver every sample as it arrives, with no waiting and no
+staleness check. A recording is built from these, not from observations, so
+view settings never change what is recorded.
 
 `views: []` in the schema turns observations off entirely.
 

@@ -71,7 +71,7 @@ view's **tick** stream, thinned to the view's `rate`.
 | The view's rate is above the tick stream's | It ticks at the stream's rate. A view cannot tick faster than its stream. |
 | A fast loop reads only joints | Give it its own view without cameras. An observation is delivered once its slowest stream has caught up, and video is the slowest. |
 | A consumer needs a view the schema lacks | `op.add_view("preview", rate=5, include=["front"], tick="front")`, after the robot is found. It is for that peer only. |
-| You want raw callbacks only | `views: []`. Peers read `on_state` and `on_video_frame`. |
+| You want raw callbacks only | `views: []`. Peers call `set_raw_state(True)` and read `on_state` and `on_video_frame`. |
 
 Views share streams and never consume samples, so one process can read several:
 
@@ -114,7 +114,7 @@ action group.
 
 | | The view delivers | `source` |
 |---|---|---|
-| `drop` (default) | Nothing for that tick. `on_observation_dropped` names the view, T and the stream. | |
+| `drop` (default) | Nothing for that tick. `sync.observations_dropped` counts it. | |
 | `hold` | The old sample, with its own timestamp. | `Source.HELD` |
 | `omit` | The observation without it: zeros for a group, a striped placeholder naming the camera for a camera. The key stays. | `Source.OMITTED` |
 

@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use livekit_portal_core::io::{RPC_NO_ROBOT, RPC_NOT_CONNECTED};
 use livekit_portal_core::session::parse_role;
+use livekit_portal_core::wire::Meta;
 use livekit_portal_core::{
     ActionSubscription, Connect, DEFAULT_RPC_TIMEOUT, Input, OpId, Options, Packet, PerformRpc,
     PortalCore, Presence, RemoteCore, RemoteInit, RobotCore, RobotInit, Role, Rpc, RpcId,
@@ -28,7 +29,7 @@ use serde_bytes::ByteBuf;
 use wasm_bindgen::prelude::*;
 
 use crate::frame::{FrameHandle, WebFrame};
-use crate::js::{self, InValues, JsAction, JsParticipant, RpcResult, outputs};
+use crate::js::{self, InValues, JsAction, RpcResult, outputs};
 
 type Attributes = HashMap<String, String>;
 
@@ -41,8 +42,8 @@ pub struct Core {
 #[serde(rename_all = "camelCase")]
 struct Init {
     role: String,
+    /// The robot's yaml.
     schema: Option<String>,
-    robot_schema: Option<String>,
     #[serde(default)]
     options: JsOptions,
 }
@@ -53,6 +54,7 @@ struct Init {
 struct JsOptions {
     time_sync_source: Option<JsTimeSyncSource>,
     action_subscription: Option<JsActionSubscription>,
+    meta: Meta,
 }
 
 #[derive(Deserialize)]
@@ -82,6 +84,7 @@ impl From<JsOptions> for Options {
                 Some(JsActionSubscription::All) => ActionSubscription::All,
                 Some(JsActionSubscription::None) | None => ActionSubscription::None,
             },
+            meta: o.meta,
             ..Options::default()
         }
     }
@@ -232,7 +235,7 @@ fn err(e: impl std::fmt::Display) -> JsError {
 impl Core {
     #[wasm_bindgen(constructor)]
     pub fn new(init: JsValue) -> Result<Core, JsError> {
-        let Init { role: name, schema, robot_schema, options } = js::from_value(init)?;
+        let Init { role: name, schema, options } = js::from_value(init)?;
         let role = parse_role(&name).ok_or_else(|| {
             err(format!("unknown role '{name}' (expected robot, operator or observer)"))
         })?;
@@ -242,11 +245,7 @@ impl Core {
                 let yaml = schema.ok_or_else(|| err("a robot needs its schema"))?;
                 PortalCore::Robot(RobotCore::new(RobotInit { yaml, options }).map_err(err)?)
             }
-            role => {
-                let init =
-                    RemoteInit { role, expected_yaml: robot_schema, own_yaml: schema, options };
-                PortalCore::Remote(RemoteCore::new(init).map_err(err)?)
-            }
+            role => PortalCore::Remote(RemoteCore::new(RemoteInit { role, options }).map_err(err)?),
         };
         Ok(Core { inner })
     }
@@ -473,17 +472,16 @@ impl Core {
         js::to_value(&views.iter().map(js::view).collect::<Vec<_>>())
     }
 
-    /// `null` for an operator or observer built without one.
     #[wasm_bindgen(js_name = ownSchema)]
     pub fn own_schema(&self) -> Result<JsValue, JsError> {
         let own = match &self.inner {
             PortalCore::Robot(robot) => {
-                Some(OwnSchema { yaml: robot.yaml().to_string(), schema: robot.schema().to_json() })
+                OwnSchema { yaml: robot.yaml().to_string(), schema: robot.schema().to_json() }
             }
-            PortalCore::Remote(_) => self.inner.get_own_schema().map(|(yaml, schema)| OwnSchema {
-                yaml: yaml.to_string(),
-                schema: schema.to_json(),
-            }),
+            PortalCore::Remote(remote) => {
+                let (yaml, schema) = remote.own_schema();
+                OwnSchema { yaml: yaml.to_string(), schema: schema.to_json() }
+            }
         };
         js::to_value(&own)
     }
@@ -506,10 +504,8 @@ impl Core {
         js::to_value(&self.inner.declared_rpcs().iter().map(Rpc::to_json).collect::<Vec<_>>())
     }
 
-    pub fn participants(&self, role: &str) -> Result<JsValue, JsError> {
-        let role = parse_role(role).ok_or_else(|| err(format!("unknown role '{role}'")))?;
-        let found = self.inner.get_participants(role);
-        js::to_value(&found.iter().map(|p| JsParticipant::from(p.as_ref())).collect::<Vec<_>>())
+    pub fn participants(&self) -> Result<JsValue, JsError> {
+        js::to_value(&js::participants(&self.inner.get_participants()))
     }
 
     pub fn identity(&self) -> Option<String> {
@@ -519,11 +515,6 @@ impl Core {
     #[wasm_bindgen(js_name = activeOperator)]
     pub fn active_operator(&self) -> Option<String> {
         self.inner.get_active_operator()
-    }
-
-    #[wasm_bindgen(js_name = robotIdentity)]
-    pub fn robot_identity(&self) -> Option<String> {
-        self.inner.robot_identity()
     }
 
     pub fn observers(&self) -> Vec<String> {
@@ -542,11 +533,6 @@ impl Core {
 
     pub fn metrics(&self) -> Result<JsValue, JsError> {
         js::to_value(&js::metrics(self.inner.get_metrics()))
-    }
-
-    #[wasm_bindgen(js_name = resetMetrics)]
-    pub fn reset_metrics(&mut self) {
-        self.inner.reset_metrics();
     }
 }
 

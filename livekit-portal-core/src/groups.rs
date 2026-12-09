@@ -220,7 +220,7 @@ mod tests {
     use super::*;
     use crate::types::TypedValue;
 
-    const YAML: &str = "version: 2\nrole: robot\n\
+    const YAML: &str = "version: 2\n\
         state:\n  \
           - { group: arm, rate: 30, fields: [{ name: j1, dtype: f32 }, { name: j2, dtype: f32 }] }\n  \
           - { group: base, rate: 10, fields: [{ name: vx, dtype: u8 }] }\n";
@@ -317,12 +317,11 @@ mod tests {
         assert_eq!(mismatch(&mut sender, "j1", 2u8.into()), "2 (u8)");
         assert_eq!(pack(&mut sender, &values(&[("vx", 7.0f64.into())]), 1).unwrap().len(), 1);
 
-        let fields =
-            RobotSchema::parse("version: 2\nrole: robot\nstate:\n  - { name: on, dtype: bool }\n")
-                .unwrap()
-                .state[0]
-                .fields
-                .clone();
+        let fields = RobotSchema::parse("version: 2\nstate:\n  - { name: on, dtype: bool }\n")
+            .unwrap()
+            .state[0]
+            .fields
+            .clone();
         let mut sender = GroupSender::unthinned("state", &fields);
         assert_eq!(mismatch(&mut sender, "on", 1.0f64.into()), "1");
         assert_eq!(pack(&mut sender, &values(&[("on", true.into())]), 1).unwrap().len(), 1);

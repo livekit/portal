@@ -16,8 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use livekit_portal_wire::{
-    DeclaredRpcs, Field, ParticipantSchema, Rpc, SCHEMA_VERSION, SchemaError, TELEMETRY_TRACK,
-    decode_group, schema_name,
+    Field, ParticipantSchema, Rpc, TELEMETRY_TRACK, decode_group, schema_name,
 };
 use serde_json::{Map, Value};
 
@@ -40,30 +39,6 @@ struct TelemetryLink {
     last: Values,
     /// Tagged on this peer's track, and expected on others'.
     schema: String,
-}
-
-/// An operator's or observer's own schema.
-pub(crate) struct OwnSchema {
-    /// As written; `yaml` adds the RPCs declared in code.
-    written: String,
-    pub name: String,
-    pub yaml: Arc<str>,
-    pub schema: Arc<ParticipantSchema>,
-}
-
-impl OwnSchema {
-    pub fn parse(written: String, role: Role) -> PortalResult<Self> {
-        let schema = ParticipantSchema::parse_written(&written)?;
-        if schema.role != role {
-            let (theirs, ours) = (schema.role.name(), role.name());
-            return Err(SchemaError::Invalid(format!(
-                "it is an {theirs}'s schema (`role: {theirs}`), and this peer is an {ours}"
-            ))
-            .into());
-        }
-        let yaml: Arc<str> = written.as_str().into();
-        Ok(Self { name: schema_name(&written), yaml, schema: Arc::new(schema), written })
-    }
 }
 
 /// The RPCs a peer declared in code, with `rpc` added.
@@ -92,7 +67,6 @@ pub(crate) struct Base<F> {
     pub local_peer: Option<PeerId>,
     /// The stored schema is written once, so RPCs are declared before the first connect.
     pub rpcs_sealed: bool,
-    pub own_schema: Option<OwnSchema>,
     /// Per operator or observer: its role and the schema name it announces.
     announced: HashMap<PeerId, (Role, Option<String>)>,
     /// Per operator or observer: the fetch of its schema in flight. An answer to an
@@ -100,6 +74,8 @@ pub(crate) struct Base<F> {
     fetches: HashMap<PeerId, OpId>,
     /// Those ready to be read: the schema has arrived, or none was announced.
     participants: HashMap<PeerId, Arc<ParticipantInfo>>,
+    /// The list changed in the step being handled.
+    participants_changed: bool,
     /// Per peer: data track name to its schema name.
     published: HashMap<PeerId, HashMap<String, Option<String>>>,
     subscribed: HashSet<(PeerId, String)>,
@@ -130,10 +106,10 @@ impl<F> Base<F> {
             roster: Roster::default(),
             local_peer: None,
             rpcs_sealed: false,
-            own_schema: None,
             announced: HashMap::new(),
             fetches: HashMap::new(),
             participants: HashMap::new(),
+            participants_changed: false,
             published: HashMap::new(),
             subscribed: HashSet::new(),
             telemetry: None,
@@ -171,6 +147,7 @@ impl<F> Base<F> {
         self.roster.clear_for_reconnect();
         self.announced.clear();
         self.fetches.clear();
+        self.participants_changed |= !self.participants.is_empty();
         self.participants.clear();
         self.published.clear();
         self.subscribed.clear();
@@ -189,6 +166,9 @@ impl<F> Base<F> {
     /// `role_wake_us` is the role's own next deadline.
     pub fn finish(&mut self, role_wake_us: Option<u64>) -> Vec<Output<F>> {
         self.roster_events.clear();
+        if std::mem::take(&mut self.participants_changed) {
+            self.emit(Event::ParticipantsChanged(self.participants()));
+        }
         let next = [self.clock.next_ping_us(), role_wake_us].into_iter().flatten().min();
         if next != self.scheduled_wake_us {
             self.scheduled_wake_us = next;
@@ -234,7 +214,7 @@ impl<F> Base<F> {
                 let (peer, name) = (peer.to_string(), name.clone());
                 self.out.push(Output::FetchSchema { id, peer, name })
             }
-            None => self.set_participant(ParticipantInfo::bare(peer, role)),
+            None => self.set_participant(empty_participant(peer, role)),
         }
     }
 
@@ -256,22 +236,20 @@ impl<F> Base<F> {
         };
         let parsed = result.and_then(|yaml| {
             check_schema_name(name, yaml)?;
-            let schema = ParticipantSchema::parse(yaml).map_err(|e| e.to_string())?;
-            if schema.role != role {
-                return Err(format!("its schema says it is an {}", schema.role.name()));
-            }
-            Ok((yaml, schema))
+            ParticipantSchema::parse(yaml).map(|schema| (yaml, schema)).map_err(|e| e.to_string())
         });
         let info = match parsed {
             Ok((yaml, schema)) => ParticipantInfo {
-                schema_name: Some(name.to_string()),
-                yaml: Some(yaml.into()),
-                schema: Some(Arc::new(schema)),
-                ..ParticipantInfo::bare(peer, role)
+                identity: peer.to_string(),
+                role,
+                yaml: yaml.into(),
+                schema: Arc::new(schema),
             },
             Err(e) => {
-                log::error!("[schema] cannot read the schema of '{peer}', listing it without: {e}");
-                ParticipantInfo::bare(peer, role)
+                log::error!(
+                    "[schema] cannot read the schema of '{peer}', listing it with an empty one: {e}"
+                );
+                empty_participant(peer, role)
             }
         };
         self.set_participant(info);
@@ -282,50 +260,23 @@ impl<F> Base<F> {
         if self.participants.get(&info.identity).is_some_and(|known| **known == info) {
             return;
         }
-        let (identity, info) = (info.identity.clone(), Arc::new(info));
-        self.participants.insert(identity.clone(), info.clone());
-        self.emit(Event::ParticipantChanged { identity, info: Some(info) });
+        self.participants.insert(info.identity.clone(), Arc::new(info));
+        self.participants_changed = true;
     }
 
     fn forget_participant(&mut self, peer: &str) {
         self.announced.remove(peer);
         self.fetches.remove(peer);
         if self.participants.remove(peer).is_some() {
-            self.emit(Event::ParticipantChanged { identity: peer.to_string(), info: None });
+            self.participants_changed = true;
         }
     }
 
-    /// Sorted by identity.
-    pub fn participants(&self, role: Role) -> Vec<Arc<ParticipantInfo>> {
-        let mut found: Vec<_> =
-            self.participants.values().filter(|info| info.role == role).cloned().collect();
+    /// Every operator and observer, sorted by identity.
+    pub fn participants(&self) -> Vec<Arc<ParticipantInfo>> {
+        let mut found: Vec<_> = self.participants.values().cloned().collect();
         found.sort_by(|a, b| a.identity.cmp(&b.identity));
         found
-    }
-
-    /// An operator's or observer's: one without a schema gets one made from its role.
-    pub fn declare_own_rpc(&mut self, rpc: Rpc) -> PortalResult<()> {
-        if self.rpcs_sealed {
-            return Err(PortalError::RpcAfterConnect);
-        }
-        let role = self.role;
-        let (written, declared) = match &self.own_schema {
-            Some(own) => (own.written.clone(), own.schema.rpcs.as_slice()),
-            None => (format!("version: {SCHEMA_VERSION}\nrole: {}\n", role.name()), &[][..]),
-        };
-        let rpcs = add_rpc(declared, rpc)?;
-        let yaml = DeclaredRpcs { written: &written, role, rpcs: &rpcs }.stored_yaml();
-        let schema = Arc::new(ParticipantSchema::parse(&yaml)?);
-        let (name, yaml) = (schema_name(&yaml), yaml.into());
-        self.own_schema = Some(OwnSchema { written, name, yaml, schema });
-        Ok(())
-    }
-
-    /// Stores this peer's own schema, for whoever reads its name.
-    pub fn announce_own_schema(&mut self) {
-        if let Some(own) = &self.own_schema {
-            self.out.push(Output::DefineSchema { name: own.name.clone(), yaml: own.yaml.clone() });
-        }
     }
 
     pub fn peer_left(&mut self, peer: &str) {
@@ -339,8 +290,7 @@ impl<F> Base<F> {
 
     fn roster_event(&mut self, event: RosterEvent) {
         match &event {
-            RosterEvent::OperatorJoined(id) => self.emit(Event::OperatorJoined(id.clone())),
-            RosterEvent::OperatorLeft(id) => self.emit(Event::OperatorLeft(id.clone())),
+            RosterEvent::OperatorLeft(_) => {}
             RosterEvent::ActiveOperatorChanged(id) => {
                 self.emit(Event::ActiveOperatorChanged(id.clone()))
             }
@@ -596,6 +546,11 @@ impl<F> Base<F> {
         self.next_op += 1;
         id
     }
+}
+
+fn empty_participant(peer: &str, role: Role) -> ParticipantInfo {
+    let schema = Arc::default();
+    ParticipantInfo { identity: peer.to_string(), role, yaml: "".into(), schema }
 }
 
 /// The server lets a blob be overwritten, so a name is trusted only once the text hashes to it.

@@ -48,7 +48,7 @@ use crate::AbortOnDrop;
 use crate::clock::RawClock;
 use crate::data::{DataIo, OutPacket, schema_id};
 use crate::driver::EventLoop;
-use crate::sinks::{RobotState, Sinks};
+use crate::sinks::Sinks;
 use crate::video::{VideoPublisher, VideoPublisherOptions, VideoReceiver};
 
 // A robot announces its schema as soon as the blob is stored, but the two
@@ -335,7 +335,7 @@ pub struct Peer {
     rpc_handlers: Mutex<HashMap<String, RpcHandler>>,
 }
 
-/// An operator or observer, as any other peer sees it.
+/// An operator or observer, as any other peer sees it. The robot is a `RobotParticipant`.
 #[derive(Clone)]
 pub struct Participant {
     info: Arc<ParticipantInfo>,
@@ -363,14 +363,14 @@ impl Participant {
         self.info.role
     }
 
-    /// `None` when it declared no schema.
-    pub fn get_schema(&self) -> Option<&Arc<ParticipantSchema>> {
-        self.info.schema.as_ref()
+    /// Its `meta` and the RPCs it declared. Empty if its schema could not be read.
+    pub fn get_schema(&self) -> &Arc<ParticipantSchema> {
+        &self.info.schema
     }
 
-    /// The schema as the participant wrote it, comments included, with its RPCs.
-    pub fn get_raw_schema(&self) -> Option<&str> {
-        self.info.yaml.as_deref()
+    /// The schema as Portal stored it for the participant.
+    pub fn get_raw_schema(&self) -> &str {
+        &self.info.yaml
     }
 
     /// Calls one of its RPCs with a JSON object of arguments; returns the reply parsed from
@@ -382,9 +382,13 @@ impl Participant {
     /// Every RPC it declared as a `{name, description, parameters}` tool definition, each name
     /// after `prefix`.
     pub fn get_rpc_tool_schemas(&self, prefix: &str) -> Vec<Value> {
-        let rpcs = self.info.schema.as_ref().map_or(&[][..], |schema| &schema.rpcs);
-        rpc_tool_schemas(rpcs, prefix)
+        rpc_tool_schemas(&self.info.schema.rpcs, prefix)
     }
+}
+
+fn participants(shared: &Arc<Shared>, list: &[Arc<ParticipantInfo>]) -> Vec<Participant> {
+    let peer = Arc::downgrade(shared);
+    list.iter().map(|info| Participant { info: info.clone(), peer: peer.clone() }).collect()
 }
 
 pub(crate) struct CallPeer<'a> {
@@ -615,7 +619,7 @@ impl Peer {
         self.shared.rpc_waiters.lock().clear();
         self.shared.synced.send_replace(false);
         self.shared.wake.send_replace(None);
-        self.shared.sinks.robot.send_replace(RobotState::Unknown);
+        self.shared.sinks.robot.send_replace(None);
         self.shared.sinks.end_session();
     }
 
@@ -646,7 +650,7 @@ impl Peer {
     }
 
     /// Waits until `get_time_us` is on the robot's clock.
-    pub async fn wait_time_synced(&self, timeout: Duration) -> PortalResult<()> {
+    pub(crate) async fn wait_time_synced(&self, timeout: Duration) -> PortalResult<()> {
         let mut synced = self.shared.synced.subscribe();
         match tokio::time::timeout(timeout, synced.wait_for(|synced| *synced)).await {
             Ok(Ok(_)) => Ok(()),
@@ -654,11 +658,6 @@ impl Peer {
                 u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX),
             )),
         }
-    }
-
-    /// Fires on the first sync with the robot's clock, and after each resync.
-    pub fn on_time_synced(&self, callback: impl Fn() + Send + Sync + 'static) {
-        self.shared.sinks.time_synced.set(move |_| callback());
     }
 
     /// Lossy, and never part of an observation. Fields left out carry
@@ -723,76 +722,46 @@ impl Peer {
         self.shared.with_core(|core, _| core.get_active_operator())
     }
 
-    /// The operators in the room, each with its schema if it declared one. An
-    /// operator that announced a schema is listed once the schema has arrived.
-    /// This peer excluded.
-    pub fn get_operator_participants(&self) -> Vec<Participant> {
-        self.participants(Role::Operator)
+    /// Every operator and observer in the room, sorted by identity, each listed once its
+    /// schema has arrived. This peer and the robot excluded.
+    pub fn get_participants(&self) -> Vec<Participant> {
+        participants(&self.shared, &self.shared.sinks.participants.borrow())
     }
 
-    /// The observers in the room, as `get_operator_participants`.
-    pub fn get_observer_participants(&self) -> Vec<Participant> {
-        self.participants(Role::Observer)
-    }
-
-    /// Waits for the operator `identity` to join and for its schema, if it
-    /// announced one. `NoParticipant` on timeout.
-    pub async fn find_operator_participant(
+    /// Waits for the operator or observer `identity` to join and for its schema.
+    /// `NoParticipant` on timeout.
+    pub async fn find_participant(
         &self,
         identity: &str,
         timeout: Duration,
     ) -> PortalResult<Participant> {
-        self.find_participant(Role::Operator, identity, timeout).await
+        let mut list = self.shared.sinks.participants.subscribe();
+        let found = list.wait_for(|list| list.iter().any(|p| p.identity == identity));
+        let missing = || PortalError::NoParticipant(identity.to_string());
+        let list = tokio::time::timeout(timeout, found).await.map_err(|_| missing())?;
+        // Never an error: `shared` owns the sender.
+        let list = list.map_err(|_| missing())?;
+        let info = list.iter().find(|p| p.identity == identity).cloned().ok_or_else(missing)?;
+        Ok(Participant { info, peer: Arc::downgrade(&self.shared) })
     }
 
-    /// As `find_operator_participant`, for an observer.
-    pub async fn find_observer_participant(
+    /// Fires with `get_participants()` when an operator or observer joins (once its schema has
+    /// arrived), leaves, or comes back with another schema.
+    pub fn on_participants_changed(
         &self,
-        identity: &str,
-        timeout: Duration,
-    ) -> PortalResult<Participant> {
-        self.find_participant(Role::Observer, identity, timeout).await
-    }
-
-    fn participants(&self, role: Role) -> Vec<Participant> {
-        let found = self.shared.with_core(|core, _| core.get_participants(role));
+        callback: impl Fn(&[Participant]) + Send + Sync + 'static,
+    ) {
         let peer = Arc::downgrade(&self.shared);
-        found.into_iter().map(|info| Participant { info, peer: peer.clone() }).collect()
+        self.shared.sinks.participants_changed.set(move |list| {
+            let Some(shared) = peer.upgrade() else {
+                return;
+            };
+            callback(&participants(&shared, list));
+        });
     }
 
-    async fn find_participant(
-        &self,
-        role: Role,
-        identity: &str,
-        timeout: Duration,
-    ) -> PortalResult<Participant> {
-        let mut changed = self.shared.sinks.participants.subscribe();
-        let found = async {
-            loop {
-                let present =
-                    self.participants(role).into_iter().find(|p| p.identity() == identity);
-                if let Some(participant) = present {
-                    return participant;
-                }
-                // Never an error: `shared` owns the sender.
-                let _ = changed.changed().await;
-            }
-        };
-        let role = if role == Role::Operator { "operator" } else { "observer" };
-        let missing = PortalError::NoParticipant { role, identity: identity.to_string() };
-        tokio::time::timeout(timeout, found).await.map_err(|_| missing)
-    }
-
-    pub fn on_operator_joined(&self, callback: impl Fn(&str) + Send + Sync + 'static) {
-        self.shared.sinks.operator_joined.set(callback);
-    }
-
-    /// The active operator is not cleared when it leaves, so the same
-    /// identity resumes control when it comes back.
-    pub fn on_operator_left(&self, callback: impl Fn(&str) + Send + Sync + 'static) {
-        self.shared.sinks.operator_left.set(callback);
-    }
-
+    /// The active operator is not cleared when it leaves, so the same identity resumes control
+    /// when it comes back.
     pub fn on_active_operator_changed(
         &self,
         callback: impl Fn(Option<&str>) + Send + Sync + 'static,
@@ -845,14 +814,9 @@ impl Peer {
         conn.room.simulate_scenario(scenario).await.map_err(|e| PortalError::Room(e.to_string()))
     }
 
-    /// Since construction or the last `reset_metrics`.
+    /// Since construction.
     pub fn get_metrics(&self) -> PortalMetrics {
         self.shared.with_core(|core, _| core.get_metrics())
-    }
-
-    /// Time sync state is kept.
-    pub fn reset_metrics(&self) {
-        self.shared.with_core(|core, _| core.reset_metrics())
     }
 }
 

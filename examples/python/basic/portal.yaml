@@ -2,7 +2,6 @@
 # where the teleoperator and the observer fetch it.
 
 version: 2
-role: robot
 meta: { description: "A synthetic 3-joint arm with one camera" }
 
 # A group is a set of fields sent together at one rate.

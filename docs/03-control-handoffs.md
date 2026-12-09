@@ -170,7 +170,7 @@ the only peer that calls `set_active_operator`. Operators ask with a keypoint.
 import asyncio
 import os
 
-from livekit.portal import Observer, PortalError
+from livekit.portal import Observer, PortalError, Role
 
 from portal_token import mint
 
@@ -187,12 +187,13 @@ async def main() -> None:
         elif kp.type == "release" and kp.sender == obs.get_active_operator():
             requests.put_nowait(POLICY)
 
-    def on_operator_left(identity: str) -> None:
-        if identity == obs.get_active_operator():
-            requests.put_nowait(POLICY if identity != POLICY else None)
+    def on_participants_changed(participants) -> None:
+        active = obs.get_active_operator()
+        if active is not None and active not in [p.identity for p in participants]:
+            requests.put_nowait(POLICY if active != POLICY else None)
 
     obs.on_keypoint(on_keypoint)
-    obs.on_operator_left(on_operator_left)
+    obs.on_participants_changed(on_participants_changed)
 
     await obs.connect(os.environ["LIVEKIT_URL"], mint("supervisor"))
     await obs.find_robot_participant()
@@ -201,7 +202,7 @@ async def main() -> None:
     try:
         while True:
             driver = await requests.get()
-            operators = [p.identity for p in obs.get_operator_participants()]
+            operators = [p.identity for p in obs.get_participants() if p.role == Role.OPERATOR]
             if driver is not None and driver not in operators:
                 continue
             try:
@@ -223,7 +224,7 @@ two calls with `await op.send_keypoint("takeover")` and
 - **The supervisor decides, the robot enforces.** Nothing stops an operator
   from calling `set_active_operator` itself. If that matters, issue operator
   tokens from a server you control.
-- **A crash is noticed late.** A clean `disconnect()` fires `on_operator_left`
+- **A crash is noticed late.** A clean `disconnect()` fires `on_participants_changed`
   at once. A peer that crashes is only noticed when the LiveKit server times it
   out, about 20 seconds later. Until then the robot executes nothing, so the
   deadman above matters here too.

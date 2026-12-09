@@ -51,9 +51,10 @@ async def main() -> None:
 
     await asyncio.sleep(settings.warmup)
     stats.reset()
-    op.reset_metrics()
+    # Portal's metrics count from construction: counters are taken from here.
+    start = op.get_metrics()
 
-    m = op.get_metrics()
+    m = start
     while op.get_robot_participant() is not None:
         m = op.get_metrics()
         stats.print_live()
@@ -64,8 +65,9 @@ async def main() -> None:
         f"  portal   rtt_p95={fmt_us(m.rtt.rtt_us_p95)}"
         f" clock_uncertainty={fmt_us(m.time_sync.uncertainty_us)}"
         f" sample_age_p95={fmt_us(m.sync.sample_age_us_p95)}"
-        f" observations_dropped={m.sync.observations_dropped}"
-        f" states_received={m.transport.states_received} actions_sent={m.transport.actions_sent}"
+        f" observations_dropped={m.sync.observations_dropped - start.sync.observations_dropped}"
+        f" states_received={m.transport.states_received - start.transport.states_received}"
+        f" actions_sent={m.transport.actions_sent - start.transport.actions_sent}"
     )
     await op.disconnect()
 

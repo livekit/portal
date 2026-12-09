@@ -37,7 +37,7 @@ its attributes). Mint them on your server, never in the page.
 ```ts
 import { Operator } from '@livekit/portal';
 
-const op = new Operator(); // or new Operator({ schema, robotSchema }), both YAML text
+const op = new Operator({ meta: { policy: 'act' } }); // meta is optional, for other peers to read
 
 op.onObservation((obs) => {
   // obs.groups.arm.values, obs.frames.cam1.frame (a VideoFrame)
@@ -50,21 +50,21 @@ await op.setActiveOperator(op.identity!);
 ```
 
 The API mirrors Python's v0.4 API, in camelCase. `new Robot(schemaYaml, options)`
-takes the robot's schema (`role: robot`); `new Operator(schemas, options)` and
-`new Observer(schemas, options)` take an optional own `schema` and an optional
-expected `robotSchema`. Then `send*`, `on*` callbacks and `get*` latest values,
+takes the robot's schema; `new Operator(options)` and `new Observer(options)`
+take no schema: an optional `meta` is stored as theirs, with the RPCs they
+register. Then `send*`, `on*` callbacks and `get*` latest values,
 views (`getViews`, `addView`, `removeView`), `setActiveOperator`,
 `sendKeypoint`, RPCs (`registerRpc` before `connect`, `participant.call`,
-`getRpcToolSchemas`, `performRpc`), participants, `getTimeUs` and
-`getMetrics()`. See [JS in the API reference](../docs/reference/api.md#js).
+`getRpcToolSchemas`, `performRpc`), the other operators and observers
+(`getParticipants`, `findParticipant`, `onParticipantsChanged`), `getTimeUs`
+and `getMetrics()`. See [JS in the API reference](../docs/reference/api.md#js).
 
 **Frames.** WebRTC tracks deliver browser `VideoFrame`s. Portal closes each
 one a few frames later; `clone()` it to keep it.
 
 **Limits.** `livekit-client` cannot yet store or read Portal schemas in the
-room, nor tag a data track with its schema. Until it can, a browser robot (and
-an operator or observer with its own schema) fails to connect, and a browser
-operator or observer rejects the robot it finds. A browser robot can't publish
+room, nor tag a data track with its schema. Until it can, every browser peer
+fails to connect: each one stores its schema in the room. A browser robot can't publish
 video yet. With an E2EE key, pass `connect(url, token, { e2eeWorker })` with
 `livekit-client/e2ee-worker`. Video is read from the decoder with
 `MediaStreamTrackProcessor` (Chromium), or from a hidden `<video>` elsewhere,

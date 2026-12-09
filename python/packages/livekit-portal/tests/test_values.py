@@ -36,7 +36,6 @@ from livekit.portal import _from_ffi, _to_ffi
 
 SCHEMA = {
     "version": 2,
-    "role": "robot",
     "state": [{"name": "s_f32", "dtype": "f32"}, {"name": "s_u8", "dtype": "u8"}, {"name": "s_bool", "dtype": "bool"}],
     "action": [{"name": "a_f32", "dtype": "f32"}, {"name": "a_bool", "dtype": "bool"}],
     "telemetry": [{"name": "battery", "dtype": "f32"}, {"name": "charging", "dtype": "bool"}],
@@ -154,15 +153,35 @@ def test_a_peer_that_never_connected_answers_with_nothing():
     op = Operator(action_subscription="all")
     assert op.get_observation() is None and op.get_observation("policy") is None
     assert op.get_state("arm") is None and op.get_video_frame("cam") is None
-    assert op.get_action() == {} and op.get_action("arm") is None
+    assert op.get_actions() == {} and op.get_action("arm") is None
     assert op.get_telemetry("robot") is None
     assert (op.identity, op.get_active_operator()) == (None, None)
-    assert op.get_operator_participants() == [] and op.get_observer_participants() == []
+    assert op.get_participants() == []
     assert not op.is_time_synced()
     assert abs(op.get_time_us() - time.time() * 1e6) < 1e6, "local time until the first sync"
     m = op.get_metrics()
     assert (m.transport.states_received, m.sync.observations_emitted) == (0, 0)
     assert Robot(SCHEMA).get_action() == {}
+
+
+@pytest.mark.parametrize("role", [Operator, Observer])
+def test_an_operators_get_action_needs_a_group(role):
+    with pytest.raises(TypeError):
+        role().get_action()  # type: ignore[call-arg]
+
+
+REMOVED = [
+    "get_operator_participants", "get_observer_participants", "find_operator_participant",
+    "find_observer_participant", "on_operator_joined", "on_operator_left", "on_observation_dropped",
+    "reset_metrics", "on_time_synced", "wait_time_synced",
+]
+
+
+@pytest.mark.parametrize("role", [Operator, Observer])
+def test_removed_methods_are_gone(role):
+    peer = role()
+    assert [name for name in REMOVED if hasattr(peer, name)] == []
+    assert not hasattr(Robot(SCHEMA), "on_operator_joined")
 
 
 def test_sending_before_the_robot_is_known_fails():
@@ -194,6 +213,7 @@ async def test_invalid_keypoint_arguments_fail_before_sending():
 @pytest.mark.parametrize("role", [Operator, Observer])
 def test_a_dropped_peer_is_freed(role):
     peer = role()
+    peer.on_participants_changed(lambda participants: None)
     alive = weakref.ref(peer)
     del peer
     gc.collect()

@@ -62,7 +62,7 @@ The environment
     operator.add_view(name=, rate=, include=[...])
     operator.send_action({field: value})   one action; send at the group's rate to keep moving
     operator.get_robot_participant().get_schema()   the parsed schema, for code
-    operator.get_operator_participants()   the other operators: .identity, .get_schema()
+    operator.get_participants()   the other operators and observers: .identity, .role, .get_schema()
 - robot: one async method per RPC in the schema, called with keyword arguments,
   for example `await robot.move_to(x=0.2, y=0.1)`. help(robot.move_to) shows its description.
 - operators: the other operators in the room, by identity. Each has one async method per

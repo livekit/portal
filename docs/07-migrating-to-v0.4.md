@@ -53,7 +53,6 @@ After:
 
 ```yaml
 version: 2
-role: robot
 
 state:
   - group: arm
@@ -79,7 +78,6 @@ views:
 | v0.3 key | v0.4 |
 |---|---|
 | `version: 1` | `version: 2`. Version 1 and unknown keys are rejected. |
-| No role in the schema | `role: robot`, `role: operator` or `role: observer`, required. |
 | `fps` | `rate` per group, camera and view. |
 | `action_max_age_ms` | `max_age_ms` on each action group. |
 | `stall_behavior: freeze`, `reuse_stale_frames` | `stall_behavior: hold` on that group or camera. |
@@ -146,15 +144,16 @@ found = await op.find_robot_participant()     # fetches the robot's schema
 await op.set_active_operator(op.identity)
 ```
 
-- The operator declares nothing. `found.get_schema()` has the groups, fields,
-  cameras, views and RPCs. The room comes from the token.
+- The operator declares nothing about the robot and takes any robot.
+  `found.get_schema()` has the groups, fields, cameras, views and RPCs. One that
+  needs a particular robot checks it, for example in `on_robot_changed`. The room
+  comes from the token.
 - `obs.state` and `obs.frames` are as before. `obs.groups[name]` adds each
   group's timestamp and `source`.
 - `add_view` works only after the robot is found. Before that it raises
   `PortalError.NoRobot`.
-- To keep the "both sides declare the schema" check, pass
-  `Operator(robot_schema="portal.yaml")`. A robot whose groups or fields differ is
-  rejected.
+- `Operator(meta={"description": "..."})` describes the operator to the other
+  peers. It has no yaml.
 
 ## 6. Port the observer
 
@@ -181,24 +180,26 @@ robot first. See [Recording](04-recording.md).
 | `Portal`, `PortalConfig`, `RobotConfig`, `OperatorConfig`, `ObserverConfig` | `Robot`, `Operator`, `Observer`. |
 | `add_state_typed`, `add_action_typed`, `add_video`, every `set_*` builder | The yaml, or a dict of the same shape. |
 | `set_e2ee_key`, `set_time_sync_source`, `set_action_subscription` | Constructor arguments: `e2ee_key=`, `time_sync_source=`, `action_subscription=`. |
-| `robot_identity()` | `find_robot_participant()`, or `op.get_robot_participant().identity`. |
+| `robot_identity()`, JS `robotIdentity` | `find_robot_participant()`, or `op.get_robot_participant().identity`. |
 | `active_operator()`, `views()`, `metrics()` | `get_active_operator()`, `get_views()`, `get_metrics()`. Every method that returns a value starts with `get_`. |
 | `now_us()`, `time_synced()` | `get_time_us()`, `is_time_synced()`. |
+| `on_time_synced(cb)` | `is_time_synced()`. `find_robot_participant()` waits for clock sync. |
 | `local_identity()` | `identity`, an attribute. |
-| `operators()`, `observers()` | `get_operator_participants()`, `get_observer_participants()`: objects with `identity` and `get_schema()`. |
+| `operators()`, `observers()` | `get_participants()`: every operator and observer, each with `identity`, `role` and `get_schema()`. `find_participant(identity)` waits for one. |
+| `on_operator_joined(cb)`, `on_operator_left(cb)` | `on_participants_changed(cb)`, called with the new list. |
 | `DType`, `VideoCodec` enums | Lowercase strings in the schema: `f32`, `h264`. |
 | `FrameSource.STALE` | `Source.HELD`. |
 | `raw_values`, `raw_state` | Gone. Values are typed. |
-| `on_drop(cb)` with a list of state dicts | `on_observation_dropped(cb)` with an `ObservationDrop`: `view`, `timestamp_us`, `stream`. |
+| `TypedScalar`, JS `FieldValue` | `TypedValue`. |
+| `screencast` on a video | Gone. |
+| `on_drop(cb)`, `reset_metrics()` | `get_metrics()`: `sync.observations_dropped` counts the drops, from construction. |
 | `sync.states_dropped`, `stale_observations_emitted`, `match_delta_us_*`, the `buffers` group | `sync.observations_dropped`, `held_observations_emitted`, `sample_age_us_*`. See [Metrics](reference/api.md#metrics). |
 | `register_rpc_method(name, handler)`, `unregister_rpc_method` | `@peer.rpc` on a type-hinted function, before `connect`. In Rust, `register_rpc(RpcMethod { .. })`. See [RPC](reference/api.md#rpc). |
 | A handler taking `RpcInvocationData` and returning a string | Keyword arguments checked against the type hints; the return value is sent as JSON. A parameter typed `RpcInvocationData` still gets the call. |
 | `perform_rpc(name, json.dumps(args), destination=...)` | `participant.call(name, **args)`, which parses the reply. `perform_rpc` stays for raw text. |
 | `RpcError.Error(code, message, data)` | `RpcError(code, message, data=None)`. |
-| `PortalError.RpcWithoutHandler` | Gone: a declared RPC always has its handler. |
 | JS `registerRpcMethod`, `unregisterRpcMethod` | `await peer.registerRpc({ name, description, params, timeoutMs, handler })` before `connect`. |
 | JS `peer.activeOperator`, `peer.metrics()` | `peer.getActiveOperator()`, `peer.getMetrics()`. |
-| JS participant fields `yaml`, `schema` | `getRawSchema()`, `getSchema()`, beside `call()` and `getRpcToolSchemas()`. |
 
 ## 8. Re-record before converting
 

@@ -19,7 +19,7 @@ import json
 
 import pytest
 
-from livekit.portal import PROTOCOL_VERSION, Keypoint, Operator, PortalError
+from livekit.portal import PROTOCOL_VERSION, Keypoint, Operator, PortalError, Role
 
 from .conftest import identities, wait_for, RawPeer
 
@@ -36,9 +36,9 @@ async def _room(pair):
     heard: dict[str, list[Keypoint]] = {name: [] for name in peers}
     for name, peer in peers.items():
         peer.on_keypoint(lambda kp, name=name: heard[name].append(kp))
-    assert await wait_for(lambda: identities(pair.robot.get_observer_participants()) == ["observer"])
-    assert await wait_for(lambda: {"operator", "op2"} <= set(identities(pair.robot.get_operator_participants())))
-    assert await wait_for(lambda: "observer" in identities(pair.operator.get_observer_participants()))
+    assert await wait_for(lambda: identities(pair.robot.get_participants(), Role.OBSERVER) == ["observer"])
+    assert await wait_for(lambda: {"operator", "op2"} <= set(identities(pair.robot.get_participants(), Role.OPERATOR)))
+    assert await wait_for(lambda: "observer" in identities(pair.operator.get_participants(), Role.OBSERVER))
     return peers, heard
 
 
@@ -114,7 +114,7 @@ async def test_strangers_and_garbage_are_ignored(pair):
     try:
         await stranger.connect()
         await peer.connect()
-        assert await wait_for(lambda: "raw-op" in identities(pair.robot.get_operator_participants()))
+        assert await wait_for(lambda: "raw-op" in identities(pair.robot.get_participants(), Role.OPERATOR))
         good = json.dumps({"type": "idle", "payload": {}, "timestamp_us": 1}).encode()
 
         await stranger.publish(KEYPOINT_TOPIC, good)

@@ -28,8 +28,7 @@ pub use names::{
 };
 pub use schema::{
     Codec, DEFAULT_RPC_TIMEOUT, DEFAULT_VIEW, DeclaredRpcs, Field, Group, MAX_YAML_BYTES, Meta,
-    ParticipantSchema, RobotSchema, Role, Rpc, SCHEMA_VERSION, SchemaError, StallBehavior, Video,
-    View,
+    ParticipantSchema, RobotSchema, Rpc, SCHEMA_VERSION, SchemaError, StallBehavior, Video, View,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

@@ -60,7 +60,7 @@ def video(name: str, codec: str = "vp8", rate: float = 30, **options: Any) -> di
 
 
 def schema(state=(), action=(), **sections: Any) -> dict:
-    return {"version": 2, "role": "robot", "state": list(state), "action": list(action), **sections}
+    return {"version": 2, "state": list(state), "action": list(action), **sections}
 
 
 BASIC = schema([{"name": "j", "dtype": "f32"}], [{"name": "a", "dtype": "f32"}])
@@ -74,8 +74,9 @@ def new_room(prefix: str = "test") -> str:
     return f"{prefix}-{int(time.time() * 1000)}-{os.urandom(2).hex()}"
 
 
-def identities(participants) -> list:
-    return [p.identity for p in participants]
+def identities(participants, role: Any = None) -> list:
+    """With `role`, only the participants of that role."""
+    return [p.identity for p in participants if role is None or p.role == role]
 
 
 async def wait_for(

@@ -111,10 +111,11 @@ def to_items(value: Any, name: Optional[str] = None) -> List[dict]:
 
     if isinstance(value, str):
         return [{"type": "text", "value": value}]
-    if isinstance(value, (Participant, RobotParticipant)):
-        schema = value.get_schema()
-        described = {"identity": value.identity, "schema": None if schema is None else _plain(schema)}
+    if isinstance(value, Participant):
+        described = {"identity": value.identity, "role": _plain(value.role), "schema": _plain(value.get_schema())}
         return [{"type": "json", "value": described}]
+    if isinstance(value, RobotParticipant):
+        return [{"type": "json", "value": {"identity": value.identity, "schema": _plain(value.get_schema())}}]
     if isinstance(value, VideoFrameData):
         return [_image_item(value.data, value.width, value.height, name, value.timestamp_us)]
     if isinstance(value, Observation):
@@ -202,13 +203,15 @@ class Rpcs:
 
 
 class Operators(Mapping):
-    """The other operators in the room, by identity."""
+    """The other operators in the room now, by identity."""
 
     def __init__(self, operator: Any) -> None:
         self._operator = operator
 
     def _list(self) -> List[Any]:
-        return self._operator.get_operator_participants()
+        from . import Role
+
+        return [p for p in self._operator.get_participants() if p.role == Role.OPERATOR]
 
     def _find(self, identity: str) -> Any:
         return next((p for p in self._list() if p.identity == identity), None)

@@ -12,11 +12,10 @@ it stores.
 
 ## Example
 
-Only `version` and `role` are required.
+Only `version` is required.
 
 ```yaml
 version: 2
-role: robot
 
 meta:                               # free-form, on the schema
   description: "Two-arm mobile manipulator"
@@ -61,7 +60,6 @@ videos:
     width: 1280
     height: 720
     simulcast: false
-    screencast: false
     meta: { description: "Scene camera, 90 degree lens" }
   - { name: wrist, codec: vp8, rate: 15 }
 
@@ -79,7 +77,6 @@ either all groups or all bare fields.
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `version` | int | **required** | Version of the schema format. Currently `2`. Any other value is rejected. |
-| `role` | string | **required** | Whose schema it is: `robot`, `operator` or `observer`. A schema passed where another role's is needed is rejected at construction, for example a robot's passed as an operator's own `schema=`. |
 | `meta` | map | `{}` | Free-form, here and on a group, field or camera. Portal carries it and never reads it. Use it for descriptions, units, limits and frames of reference. |
 | `state` | list | `[]` | State groups, sent by the robot. |
 | `action` | list | `[]` | Action groups, sent by operators. |
@@ -143,7 +140,6 @@ Telemetry has no rate, is never thinned and never enters an observation.
 | `max_bitrate_kbps` | int | 10 000 | A ceiling, not a target. |
 | `width`, `height` | int | none | The size of the frames you will send. Set both or neither. Without them the encoder is set up for 640x480, and larger frames go out with added latency. With them, `omit` can deliver a placeholder before the first frame. Frames must have even dimensions. |
 | `simulcast` | bool | `false` | Publish several spatial layers. Pays off only with several operators on links of differing quality. |
-| `screencast` | bool | `false` | Hold the resolution under CPU or bandwidth pressure and drop frames. The default holds the frame rate and rescales, so a track's resolution can shift during a session. Turn it on for a policy that consumes pixels. |
 | `meta` | map | `{}` | Free-form. |
 
 Portal receives video with zero playout delay. The setting is process-wide and
@@ -168,7 +164,8 @@ A view is an observation a consumer can ask for.
 - **No `views:` key.** One view named `default` holds every state group and
   camera, at the rate of the first state group (the first camera if there is
   no state).
-- **`views: []`.** No observations. Peers read `on_state` and `on_video_frame`.
+- **`views: []`.** No observations. Peers read `on_state`, after
+  `set_raw_state(True)`, and `on_video_frame`.
 - An operator or observer can add views of its own with `add_view`.
 
 The rule a view follows is in [Synchronization](synchronization.md).
@@ -198,33 +195,28 @@ schema you write is an error.
 
 ## An operator's or observer's schema
 
-The same format with `role: operator` or `role: observer` and one section,
-`meta`. The other sections say what is on the wire, and only the robot does
-that.
+An operator or observer has no yaml. It passes `meta`, a free-form map, to its
+constructor: `Operator(meta={"description": "..."})`. At connect Portal stores,
+as its schema, always, even when `meta` is empty:
 
 ```yaml
+# Written by Portal
 version: 2
-role: operator
-meta: { description: "Pi0 policy, fine-tuned on tabletop pick and place." }
+meta: {"description": "Pi0 policy, fine-tuned on tabletop pick and place."}
+rpcs:
+  - {"name": "run_task", "description": "...", "params": {...}, "timeout": 10}
 ```
 
-Pass it as `Operator(schema="policy.yaml")`. Other peers read it from
-[`get_operator_participants()`](api.md#operators-and-observers). An operator
-or observer that declares RPCs and passes no schema gets one made from
-`version: 2`, its `role:` and the RPCs.
+`rpcs:` is there only when it declared RPCs. `meta` and each RPC are JSON on
+one line. Other peers read it with `participant.get_schema()` (`.meta`,
+`.rpcs`) and `get_raw_schema()`, from
+[`get_participants()`](api.md#operators-and-observers).
 
 ## Schema ID
 
 The schema's name is `portal/` followed by the first 8 bytes, in hex, of the
 SHA-256 of the stored yaml text, RPCs included. Every data track is tagged with it, and the robot
 announces it. Any change to the file, a comment included, gives a new ID.
-
-## Checking against a local schema
-
-With `Operator(robot_schema="portal.yaml")`, `find_robot_participant()` raises
-`PortalError.RobotRejected` for a robot whose schema differs in group names,
-field names, field order, dtypes or telemetry fields. Rates, staleness
-settings, views, RPCs and `meta` are not compared.
 
 ## Errors
 
@@ -233,8 +225,8 @@ the entry at fault:
 
 ```
 unsupported schema version 1; this build supports version 2
-yaml parse error: unknown field `tolerance`, expected one of version, role, meta, state, action, telemetry, videos, views, rpcs
-invalid schema: it is an operator's schema (`role: operator`), and `role: robot` is needed here
+yaml parse error: unknown field `tolerance`, expected one of version, meta, state, action, telemetry, videos, views, rpcs
+yaml parse error: unknown field `role`, expected one of version, meta, state, action, telemetry, videos, views, rpcs
 invalid schema: `rpcs` is not a schema section: declare RPCs in code, with the `rpc` decorator in Python or `register_rpc` in Rust
 yaml parse error: error: line 3 column 24: unknown variant `float64`, expected one of f64, f32, i32, i16, i8, u32, u16, u8, bool
 yaml parse error: error: line 3 column 23: unknown variant `theora`, expected one of h264, vp8, vp9, av1, h265

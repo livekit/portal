@@ -50,7 +50,6 @@ async def test_frames_flow_for_each_codec(pair, codec):
 ENCODER_OPTIONS = {
     "bitrate": {"max_bitrate_kbps": 300},
     "simulcast": {"simulcast": True},
-    "screencast": {"screencast": True},
 }
 
 

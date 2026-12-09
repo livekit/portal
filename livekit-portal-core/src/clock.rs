@@ -356,11 +356,6 @@ impl ClockSync {
         }
     }
 
-    pub fn reset_counters(&mut self) {
-        self.estimator.resyncs = 0;
-        self.estimator.samples_rejected = 0;
-    }
-
     /// Keeps the applied offset, so `now` stays continuous. Starting over lets a restarted robot's
     /// new clock in instead of rejecting the jump.
     pub fn restart(&mut self) {

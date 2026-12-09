@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 
 
-from livekit.portal import Operator
+from livekit.portal import Operator, Role
 
 from .conftest import group, identities, pump, schema, wait_for, FOREVER_MS
 
@@ -45,7 +45,7 @@ class Room:
             self.listeners[mode] = listener
         self.ran = []
         pair.robot.on_action(lambda a: self.ran.append((a.sender, a.active)))
-        assert await wait_for(lambda: len(identities(self.listeners["all"].get_operator_participants())) == 2)
+        assert await wait_for(lambda: len(identities(self.listeners["all"].get_participants(), Role.OPERATOR)) == 2)
         return self
 
     def send(self) -> None:
@@ -70,14 +70,14 @@ async def test_each_mode_hears_its_share(pair):
     listeners = room.listeners
     latest = listeners["active"].get_action("arm")
     assert (latest.sender, latest.active, latest.values) == ("operator", True, {"a": 1.0})
-    assert listeners["active"].get_action() == {"arm": listeners["active"].get_action("arm")}
+    assert listeners["active"].get_actions() == {"arm": listeners["active"].get_action("arm")}
     assert listeners["active"].get_action("gripper") is None
-    assert listeners["none"].get_action() == {}
+    assert listeners["none"].get_actions() == {}
     assert listeners["all"].get_action("arm") is not None
 
     assert listeners["none"].get_metrics().transport.actions_received == 0
     assert listeners["all"].get_metrics().transport.actions_received > 0
-    assert room.active.get_action() == {} and room.shadow.get_action() == {}
+    assert room.active.get_actions() == {} and room.shadow.get_actions() == {}
 
 
 async def test_a_handoff_shows_in_the_stream(pair):

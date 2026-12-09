@@ -37,7 +37,7 @@ from livekit.portal import (
 from livekit.portal import livekit_portal_ffi as ffi
 from livekit.portal._rpc import Declared
 
-ROBOT = {"version": 2, "role": "robot", "state": [{"name": "j", "dtype": "f32"}]}
+ROBOT = {"version": 2, "state": [{"name": "j", "dtype": "f32"}]}
 
 
 class Limits(TypedDict):
@@ -235,7 +235,7 @@ def test_the_decorator_takes_options_and_returns_the_function():
 
 
 def test_the_stored_schema_is_the_written_one_with_the_rpcs():
-    written = "version: 2\nrole: robot\n# the arm\nstate:\n  - { name: j, dtype: f32 }  # rad"
+    written = "version: 2\n# the arm\nstate:\n  - { name: j, dtype: f32 }  # rad"
     robot = Robot(written)
 
     @robot.rpc
@@ -254,28 +254,26 @@ def test_the_stored_schema_is_the_written_one_with_the_rpcs():
 
 
 @pytest.mark.parametrize("peer", [Operator, Observer])
-def test_an_operator_with_rpcs_and_no_schema_gets_one(peer):
-    p = peer()
-    assert (p.get_schema(), p.get_raw_schema()) == (None, None)
+def test_an_operators_schema_is_its_meta_and_its_rpcs(peer):
+    p = peer(meta={"description": "Pi0 policy"})
+    assert p.get_raw_schema() == '# Written by Portal\nversion: 2\nmeta: {"description":"Pi0 policy"}\n'
+    assert p.get_rpcs() == []
 
     @p.rpc
     def run_task(prompt: str) -> str:
         """Run the policy on a task."""
         return prompt
 
-    role = peer.__name__.lower()
-    assert p.get_raw_schema().startswith(f"version: 2\nrole: {role}\n\n# Added by Portal from the {role}'s code.\n")
+    assert p.get_raw_schema().startswith('# Written by Portal\nversion: 2\nmeta: {"description":"Pi0 policy"}\nrpcs:\n  - {')
+    assert p.get_schema().meta == {"description": "Pi0 policy"}
     assert p.get_schema().rpcs["run_task"].description == "Run the policy on a task."
+    assert p.get_rpcs() == [p.get_schema().rpcs["run_task"]]
 
 
 def test_rpcs_in_the_yaml_are_refused():
     message = "`rpcs` is not a schema section: declare RPCs in code"
     with pytest.raises(PortalError.Schema, match=message):
         Robot({**ROBOT, "rpcs": [{"name": "home"}]})
-    with pytest.raises(PortalError.Schema, match=message):
-        Operator(schema="version: 2\nrole: operator\nrpcs: []\n")
-    with pytest.raises(PortalError.Schema, match=message):
-        Observer(schema={"version": 2, "role": "observer", "rpcs": []})
 
 
 @pytest.mark.parametrize("bad", ["", "x" * 65, "arm.move_to", "move to", "bewegung_ü"])
@@ -301,7 +299,7 @@ def test_names_are_unique_and_timeouts_positive():
 def _participant(robot: Robot) -> RobotParticipant:
     text = robot.get_raw_schema()
     info = ffi.RobotInfo(
-        identity="robot", schema_name=ffi.schema_name(text), yaml=text, schema_json=ffi.schema_to_json(text)
+        identity="robot", yaml=text, schema_json=ffi.schema_to_json(text)
     )
     return RobotParticipant(info, Operator())
 

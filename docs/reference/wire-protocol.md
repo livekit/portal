@@ -11,7 +11,7 @@ in [`livekit-portal-wire/vectors/`](../../livekit-portal-wire/vectors).
 
 | Channel | Name | LiveKit primitive | Publisher |
 |---|---|---|---|
-| Schema | `portal/<hash>` | participant data blob | robot |
+| Schema | `portal/<hash>` | participant data blob | every peer |
 | State | `portal.state.<group>` | data track, one per group | robot |
 | Action | `portal.action.<group>` | data track, one per group | each operator |
 | Telemetry | `portal.telemetry` | data track | any role |
@@ -36,7 +36,7 @@ the `canUpdateOwnMetadata` grant.
 |---|---|---|
 | `lk.portal.role` | `"robot"`, `"operator"` or `"observer"` | every peer |
 | `lk.portal.version` | protocol version, currently `"4"` | every peer |
-| `lk.portal.schema` | the schema's name, `portal/<hash>` | robot |
+| `lk.portal.schema` | the schema's name, `portal/<hash>` | every peer |
 | `lk.portal.active_operator` | active operator identity, or `""` | robot |
 
 - The robot is the remote participant with `lk.portal.role == "robot"`.
@@ -64,6 +64,20 @@ The schema is the robot's yaml, described in [Schema](schema.md).
 
 There is no schema data in a payload. A payload is readable only with the
 yaml.
+
+An operator or observer stores and announces its own schema the same way, at
+every connect, even when it is empty:
+
+```yaml
+# Written by Portal
+version: 2
+meta: {"description": "..."}
+rpcs:
+  - {"name": "run_task", "description": "...", "params": {...}, "timeout": 10}
+```
+
+`meta` and each RPC are JSON on one line, and `rpcs:` is there only when it
+declared RPCs. Other peers list it once this schema has arrived.
 
 ## State, action and telemetry
 

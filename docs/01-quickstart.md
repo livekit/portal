@@ -94,7 +94,6 @@ Save it as `portal.yaml`.
 ```yaml
 # portal.yaml
 version: 2
-role: robot
 meta: { description: "Quickstart arm with one camera" }
 
 state:                       # what the robot publishes

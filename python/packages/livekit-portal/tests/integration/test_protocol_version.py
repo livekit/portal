@@ -19,7 +19,7 @@ import json
 
 import pytest
 
-from livekit.portal import PROTOCOL_VERSION, Operator, PortalError
+from livekit.portal import PROTOCOL_VERSION, Operator, PortalError, Role
 from livekit.portal import livekit_portal_ffi as ffi
 
 from .conftest import identities, wait_for, RawPeer
@@ -51,9 +51,15 @@ async def test_a_peer_announces_itself_in_its_attributes(pair):
             "lk.portal.active_operator": "operator",
             "lk.portal.schema": ffi.schema_name(pair.robot.get_raw_schema()),
         }
-        assert attributes("operator") == {"lk.portal.role": "operator", "lk.portal.version": "4"}
-        assert attributes("observer") == {"lk.portal.role": "observer", "lk.portal.version": "4"}
-        assert observer.get_robot_participant().schema_name == attributes("robot")["lk.portal.schema"]
+        # Every operator and observer stores a schema, even with no meta and no RPCs.
+        for peer in (pair.operator, observer):
+            role = peer.role.name.lower()
+            assert attributes(role) == {
+                "lk.portal.role": role,
+                "lk.portal.version": "4",
+                "lk.portal.schema": ffi.schema_name(peer.get_raw_schema()),
+            }
+        assert ffi.schema_name(observer.get_robot_participant().get_raw_schema()) == attributes("robot")["lk.portal.schema"]
     finally:
         await raw.disconnect()
 
@@ -75,7 +81,7 @@ async def test_an_operator_on_another_version_is_a_stranger(pair, version):
         assert await wait_for(lambda: heard)
         await asyncio.sleep(0.3)
         assert heard == ["operator"]
-        assert identities(pair.robot.get_operator_participants()) == ["operator"] and identities(pair.operator.get_operator_participants()) == []
+        assert identities(pair.robot.get_participants(), Role.OPERATOR) == ["operator"] and identities(pair.operator.get_participants(), Role.OPERATOR) == []
         assert pair.robot.get_active_operator() == "operator"
     finally:
         await raw.disconnect()
@@ -88,7 +94,7 @@ async def test_a_peer_on_this_version_is_accepted(pair):
     raw = RawPeer(pair.room, "raw-operator", attributes=_claim("operator", PROTOCOL_VERSION))
     try:
         await raw.connect()
-        assert await wait_for(lambda: "raw-operator" in identities(pair.robot.get_operator_participants()))
+        assert await wait_for(lambda: "raw-operator" in identities(pair.robot.get_participants(), Role.OPERATOR))
         await raw.publish("portal_keypoint", KEYPOINT)
         assert await wait_for(lambda: heard == ["raw-operator"])
         await raw.room.local_participant.perform_rpc(

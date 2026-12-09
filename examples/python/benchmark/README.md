@@ -93,7 +93,7 @@ The `portal` line reports SDK [metrics](../../../docs/reference/api.md#metrics):
 latency, and `clock_uncertainty` estimates clock error. One-way measurements below
 that uncertainty are not reliable. The counters (`states_sent`,
 `states_received`, `actions_sent`, `actions_received`, `observations_dropped`)
-cover the measured window.
+cover the measured window; Portal's percentiles cover the whole run, warmup included.
 
 ### Interpreting results
 

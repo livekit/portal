@@ -20,7 +20,7 @@ use parking_lot::Mutex;
 
 use crate::types::TimeSyncSource;
 
-/// Counters are cumulative since construction or the last `reset_metrics()`.
+/// Counters are cumulative since construction.
 #[derive(Debug, Clone, Default)]
 pub struct PortalMetrics {
     pub sync: SyncMetrics,
@@ -69,8 +69,7 @@ pub struct PolicyMetrics {
     pub correlated_received: u64,
 }
 
-/// Clock sync with the robot. Not cleared by `reset_metrics()`, apart from
-/// the counters: zeroing `synced` or `offset_us` would look like lost sync.
+/// Clock sync with the robot.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TimeSyncMetrics {
     pub source: TimeSyncSource,
@@ -261,33 +260,6 @@ impl MetricsRegistry {
             },
         }
     }
-
-    pub fn reset(&self) {
-        self.states_sent.store(0, Ordering::Relaxed);
-        self.states_received.store(0, Ordering::Relaxed);
-        self.actions_sent.store(0, Ordering::Relaxed);
-        self.actions_received.store(0, Ordering::Relaxed);
-        self.actions_dropped_stale.store(0, Ordering::Relaxed);
-        self.telemetry_sent.store(0, Ordering::Relaxed);
-        self.telemetry_received.store(0, Ordering::Relaxed);
-        *self.state_jitter.lock() = JitterState::default();
-        *self.action_jitter.lock() = JitterState::default();
-        self.e2e_samples.lock().clear();
-        self.correlated_received.store(0, Ordering::Relaxed);
-        self.observations_emitted.store(0, Ordering::Relaxed);
-        self.held_observations_emitted.store(0, Ordering::Relaxed);
-        self.observations_dropped.store(0, Ordering::Relaxed);
-        self.sample_ages.lock().clear();
-        self.rtt_samples.lock().clear();
-        self.pings_sent.store(0, Ordering::Relaxed);
-        self.pongs_received.store(0, Ordering::Relaxed);
-        for t in self.per_track.lock().values() {
-            t.frames_sent.store(0, Ordering::Relaxed);
-            t.frames_received.store(0, Ordering::Relaxed);
-            t.frames_omitted.store(0, Ordering::Relaxed);
-            *t.jitter.lock() = JitterState::default();
-        }
-    }
 }
 
 #[derive(Default)]
@@ -442,19 +414,5 @@ mod tests {
         let snap = reg.snapshot();
         assert_eq!(snap.transport.frames_sent["cam1"], 2);
         assert_eq!(snap.transport.frames_received["cam2"], 1);
-    }
-
-    #[test]
-    fn registry_reset_clears_everything() {
-        let reg = MetricsRegistry::default();
-        reg.track("cam1").record_sent();
-        reg.record_observation(500);
-        reg.record_rtt(1000);
-
-        reg.reset();
-        let snap = reg.snapshot();
-        assert_eq!(snap.transport.frames_sent["cam1"], 0);
-        assert_eq!(snap.sync.observations_emitted, 0);
-        assert!(snap.rtt.rtt_us_last.is_none());
     }
 }

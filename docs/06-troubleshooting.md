@@ -29,38 +29,36 @@ The operator connects and `on_observation` never fires.
    peers in different rooms never meet.
 
    ```python
-   found = await op.find_robot_participant()   # raises NoRobot or RobotRejected
+   found = await op.find_robot_participant()   # raises NoRobot
    ```
 
    `NoRobot` with a [`version-mismatch`](#version-mismatch) line means the robot
-   runs another Portal release. `RobotRejected` means its schema could not be
-   fetched, did not parse, or differs from the one this peer was built with.
+   runs another Portal release. With a [`schema`](#schema) line, its schema could
+   not be fetched or did not parse.
 2. **Does the view exist?** `[v.name for v in op.get_views()]` lists them. A schema
    with `views: []` has none. With several, pass the name:
    `op.on_observation(cb, view="policy")`.
 3. **Is every stream in the view arriving?** With the default
-   `stall_behavior: drop`, one silent group or camera drops every observation.
-   The drop callback names it:
-
-   ```python
-   op.on_observation_dropped(lambda d: print(d.view, d.stream))
-   ```
+   `stall_behavior: drop`, one silent group or camera drops every observation,
+   and `get_metrics().sync.observations_dropped` climbs. Per-stream
+   `transport.states_received` and `frames_received` show which one is silent.
 
 4. **Is the view's tick stream arriving?** A view produces nothing, and reports
    no drop, while the stream that times it is silent. See
    [Views](05-tuning.md#views).
-5. **Is state arriving at all?** `op.on_state(lambda s: print(s.group))` fires
-   on every sample, whatever the views are. If it fires, the problem is the
+5. **Is state arriving at all?** After `op.set_raw_state(True)`,
+   `op.on_state(lambda s: print(s.group))` fires on every sample, whatever the
+   views are. If it fires, the problem is the
    view. If not, it is transport or the room.
 
 ### Observations are dropped
 
-`sync.observations_dropped` climbs, or `on_observation_dropped` fires. A stream
-in the view had no sample within its `max_age_ms`.
+`sync.observations_dropped` climbs. A stream in the view had no sample within
+its `max_age_ms`.
 
 - The robot's loop misses the declared `rate`. Compare `transport.states_sent`
   per second on the robot against it.
-- A camera stalled. `ObservationDrop.stream` names it.
+- A camera stalled. Its `transport.frames_received` stops climbing.
 - `max_age_ms` is below two periods of the stream.
 
 Fix the sender, raise `max_age_ms`, or set `stall_behavior` to `hold` or
@@ -91,7 +89,7 @@ names a group or camera the robot lacks, or a `tick` that is not in `include`.
    group's `max_age_ms`. Check `transport.actions_dropped_stale` on the robot.
    The default is two periods, 66 ms at 30 Hz, tight across regions. See
    [The action deadman](05-tuning.md#the-action-deadman).
-3. **Does the robot know the sender?** `robot.get_operator_participants()` must list it. If
+3. **Does the robot know the sender?** `robot.get_participants()` must list it. If
    not, look for [`version-mismatch`](#version-mismatch). If it does, look for
    [`schema-mismatch`](#schema-mismatch).
 4. **Did the robot register `on_action`,** or does it poll `get_action()`?
@@ -153,14 +151,7 @@ means the robot's clock moved.
 ### Frame resolution changes mid-session
 
 libwebrtc is adapting. Under CPU or bandwidth pressure it holds the frame rate
-and scales the frame down. To hold the resolution and drop frames instead:
-
-```yaml
-videos:
-  - { name: front, codec: h264, screencast: true }
-```
-
-Sustained pressure usually means a saturated CPU or a `max_bitrate_kbps` too
+and scales the frame down. Sustained pressure usually means a saturated CPU or a `max_bitrate_kbps` too
 low for the resolution and rate.
 
 ### Video is black or data does not parse with E2EE on
@@ -194,9 +185,10 @@ checkout that has not run `bash scripts/build_ffi_python.sh release`.
 [schema] storing schema 'portal/1f0c…' again failed: <error>
 ```
 
-The first is on an operator or observer, and `find_robot_participant()` raises
-`RobotRejected` with the same reason. For a difference, update the local yaml
-or drop the `robot_schema=` argument. For a fetch failure, check that the server has
+The first is on an operator or observer: the robot is ignored, and
+`find_robot_participant()` raises `NoRobot`. For a parse error, check the
+robot's yaml with this release's `RobotSchema.parse`. For a fetch failure,
+check that the server has
 [data blobs enabled](#connect-fails-with-the-schema-was-not-stored). The second
 is on the robot, after a reconnect.
 

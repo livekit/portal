@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import pytest
 
-from livekit.portal import Operator, PortalError, Robot
+from livekit.portal import Operator, PortalError, Robot, Role
 
 from .conftest import _make_token, identities, new_room, wait_for, BASIC, URL
 
@@ -53,15 +53,15 @@ async def test_an_operator_can_arrive_before_the_robot(pair):
     found = await op.find_robot_participant()
     assert found.identity == "robot" and op.get_robot_participant() is found
     assert op.is_time_synced()
-    assert await wait_for(lambda: identities(pair.robot.get_operator_participants()) == ["operator"])
+    assert await wait_for(lambda: identities(pair.robot.get_participants(), Role.OPERATOR) == ["operator"])
 
 
 async def test_a_peer_can_reconnect_after_disconnecting(pair):
     await pair.start()
     await pair.operator.disconnect()
     assert pair.operator.identity is None
-    assert await wait_for(lambda: identities(pair.robot.get_operator_participants()) == [])
+    assert await wait_for(lambda: identities(pair.robot.get_participants(), Role.OPERATOR) == [])
 
     await pair.operator.connect(URL, pair.token("operator"))
     assert (await pair.operator.find_robot_participant()).identity == "robot"
-    assert await wait_for(lambda: identities(pair.robot.get_operator_participants()) == ["operator"])
+    assert await wait_for(lambda: identities(pair.robot.get_participants(), Role.OPERATOR) == ["operator"])

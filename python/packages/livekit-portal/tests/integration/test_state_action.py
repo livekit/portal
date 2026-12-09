@@ -215,9 +215,6 @@ async def test_counters_follow_what_was_sent_and_received(pair):
     assert 4 <= pair.operator.get_metrics().transport.states_received <= sent
     assert sent % 2 == 0
 
-    pair.operator.reset_metrics()
-    assert pair.operator.get_metrics().transport.states_received == 0
-
 
 async def test_values_come_back_in_schema_order(pair):
     names = ["zeta", "alpha", "mid", "beta", "omega", "kappa"]

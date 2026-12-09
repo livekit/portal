@@ -132,7 +132,7 @@ impl<F> RobotCore<F> {
             return Err(PortalError::RpcAfterConnect);
         }
         let rpcs = add_rpc(&self.schema.rpcs, rpc)?;
-        let yaml = DeclaredRpcs { written: &self.written, role: Role::Robot, rpcs: &rpcs };
+        let yaml = DeclaredRpcs { written: &self.written, rpcs: &rpcs };
         let yaml = yaml.stored_yaml();
         self.schema = Arc::new(RobotSchema::parse(&yaml)?);
         self.schema_name = schema_name(&yaml);

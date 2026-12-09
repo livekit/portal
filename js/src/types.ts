@@ -17,30 +17,27 @@ import type { RpcInvocationData } from 'livekit-client';
 export type { RpcInvocationData };
 
 /** `boolean` for `bool` fields, `number` for every other dtype. */
-export type FieldValue = number | boolean;
+export type TypedValue = number | boolean;
 
 /** Field name to value, per the robot's schema. */
-export type Values = Record<string, FieldValue>;
+export type Values = Record<string, TypedValue>;
 
 export type Role = 'robot' | 'operator' | 'observer';
 
-export interface PortalOptions {
+export interface Options {
   /** Encrypt every stream end to end with a key shared by all peers. */
   e2eeKey?: Uint8Array | string;
   /** `system` trusts the host clock (PTP, GPS) instead of syncing to the robot's. */
   timeSyncSource?: 'portal' | 'system';
   /** Which operators' actions an operator or observer receives. Defaults to `none`. */
   actionSubscription?: 'none' | 'active' | 'all';
+  /**
+   * Operator and observer only: free-form, stored at connect as this peer's
+   * schema with the RPCs it registered. A robot's `meta` is in its schema.
+   */
+  meta?: Record<string, unknown>;
   /** Test hook: shifts this peer's raw clock. */
   clockSkewUs?: number;
-}
-
-/** An operator's or observer's schemas, as YAML text. Both optional. */
-export interface Schemas {
-  /** This peer's own schema (`role:`, `meta`), stored in the room for others to read. */
-  schema?: string;
-  /** The robot this peer expects: one whose wire format differs is rejected. */
-  robotSchema?: string;
 }
 
 /**
@@ -108,13 +105,6 @@ export interface Observation {
   frames: Record<string, VideoFrameData>;
 }
 
-/** A view skipped a tick: `stream` was stale and set to `drop`. */
-export interface ObservationDrop {
-  view: string;
-  timestampUs: number;
-  stream: string;
-}
-
 export interface View {
   name: string;
   rate: number;
@@ -132,10 +122,13 @@ export interface Keypoint {
 }
 
 /**
- * A parsed schema with its defaults filled in, spelled as in YAML
+ * The robot's parsed schema with its defaults filled in, spelled as in YAML
  * (`max_age_ms`, `stall_behavior`, ...).
  */
-export type SchemaJson = { version: number; role: Role; meta: Record<string, unknown> } & Record<string, unknown>;
+export type SchemaJson = { version: number; meta: Record<string, unknown>; rpcs: Rpc[] } & Record<string, unknown>;
+
+/** An operator's or observer's schema: its `meta` and the RPCs it registered. */
+export type ParticipantSchemaJson = { version: number; meta: Record<string, unknown>; rpcs: Rpc[] };
 
 /** A raw RPC handler: it gets the payload as sent and returns the reply text. */
 export type RpcHandler = (data: RpcInvocationData) => Promise<string>;

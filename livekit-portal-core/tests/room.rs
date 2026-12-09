@@ -18,11 +18,11 @@ use std::time::Duration;
 
 use livekit_portal_core::wire::{GroupKind, TELEMETRY_TRACK, schema_name, track_name};
 use livekit_portal_core::{
-    ActionSubscription, Connect, DEFAULT_RPC_TIMEOUT, Event, FramePayload, Input, OpId, Options,
-    Output, ParticipantSchema, PerformRpc, PortalCore, PortalError, Presence, RPC_NO_ROBOT,
-    RemoteCore, RemoteInit, RobotCore, RobotInit, RobotSchema, Role, Rpc, RpcId, RpcRequest,
-    SET_ACTIVE_OPERATOR_RPC, SendAction, SendKeypoint, SendState, SendTelemetry, SendVideoFrame,
-    Source, Step, TypedValue, Values, View,
+    ActionSubscription, Connect, DEFAULT_RPC_TIMEOUT, Event, FramePayload, Input, Meta, OpId,
+    Options, Output, ParticipantInfo, ParticipantSchema, PerformRpc, PortalCore, PortalError,
+    Presence, RPC_NO_ROBOT, RemoteCore, RemoteInit, RobotCore, RobotInit, RobotSchema, Role, Rpc,
+    RpcId, RpcRequest, SET_ACTIVE_OPERATOR_RPC, SendAction, SendKeypoint, SendState, SendTelemetry,
+    SendVideoFrame, Source, Step, TypedValue, Values, View,
 };
 
 const MS: u64 = 1_000;
@@ -32,7 +32,6 @@ const VIDEO_LATENCY_US: u64 = 40 * MS;
 
 const YAML: &str = r#"
 version: 2
-role: robot
 state:
   - group: arm
     rate: 30
@@ -127,6 +126,8 @@ struct Room {
     robot_pointer: Option<String>,
     /// Calls to a declared RPC that reached its handler.
     handled: Vec<Handled>,
+    /// Schema fetches asked for, per peer fetched.
+    fetches: HashMap<String, usize>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -177,7 +178,11 @@ impl Room {
     }
 
     fn remote(&mut self, id: &str, role: Role, options: Options) {
-        let init = RemoteInit { role, expected_yaml: None, own_yaml: None, options };
+        self.remote_with_meta(id, role, Meta::new(), options);
+    }
+
+    fn remote_with_meta(&mut self, id: &str, role: Role, meta: Meta, options: Options) {
+        let init = RemoteInit { role, options: Options { meta, ..options } };
         self.join(id, Core::Remote(RemoteCore::new(init).unwrap()));
     }
 
@@ -284,6 +289,7 @@ impl Room {
                     self.blobs.insert((from.into(), name), yaml.to_string());
                 }
                 Output::FetchSchema { id, peer, name } => {
+                    *self.fetches.entry(peer.clone()).or_default() += 1;
                     let found = self.blobs.get(&(peer.clone(), name.clone())).cloned();
                     let result = found.ok_or_else(|| "no such blob".to_string());
                     self.send(from, Delivery::Schema { id, peer, name, result });
@@ -906,7 +912,8 @@ fn a_late_joiner_and_a_restarted_robot() {
     assert!(events.iter().any(|e| matches!(e, Event::RobotChanged(None))), "{events:?}");
     assert!(matches!(room.send_action("op", &action(1.0)), Err(PortalError::NoRobot)));
 
-    let other = "version: 2\nrole: robot\nstate:\n  - { group: leg, rate: 20, fields: [{ name: knee, dtype: f32 }] }\n";
+    let other =
+        "version: 2\nstate:\n  - { group: leg, rate: 20, fields: [{ name: knee, dtype: f32 }] }\n";
     room.robot("robot", other);
     room.run_for(100 * MS);
     let events = room.events("op");
@@ -925,11 +932,10 @@ fn a_late_joiner_and_a_restarted_robot() {
     assert!(default_view[0].groups.contains_key("leg"));
 }
 
-const POLICY_YAML: &str = r#"
-version: 2
-role: operator
-meta: { description: "A pick and place policy." }
-"#;
+fn policy_meta() -> Meta {
+    let meta = serde_json::json!({ "description": "A pick and place policy.", "arms": 2 });
+    meta.as_object().unwrap().clone()
+}
 
 fn rpc(name: &str) -> Rpc {
     Rpc {
@@ -944,9 +950,8 @@ fn rpc(name: &str) -> Rpc {
     }
 }
 
-fn remote_core(role: Role, own_yaml: Option<&str>) -> Core {
-    let own_yaml = own_yaml.map(str::to_string);
-    let init = RemoteInit { role, expected_yaml: None, own_yaml, options: Options::default() };
+fn remote_core(role: Role, meta: Meta) -> Core {
+    let init = RemoteInit { role, options: Options { meta, ..Options::default() } };
     Core::Remote(RemoteCore::new(init).unwrap())
 }
 
@@ -958,19 +963,31 @@ fn robot_core(yaml: &str) -> Core {
 
 /// The policy, with `run_task` declared in code.
 fn policy_core(role: Role) -> Core {
-    let yaml = POLICY_YAML.replace("role: operator", &format!("role: {}", role.name()));
-    let mut core = remote_core(role, Some(&yaml));
+    let mut core = remote_core(role, policy_meta());
     core.declare_rpc(rpc("run_task")).unwrap();
     core
 }
 
-fn identities(room: &mut Room, id: &str, role: Role) -> Vec<(String, Vec<String>)> {
-    let participants = room.core(id).get_participants(role);
-    participants
+fn own_yaml(core: &mut Core) -> String {
+    core.remote().unwrap().own_schema().0.to_string()
+}
+
+/// Each participant `id` lists: identity, role and declared RPCs.
+fn listed(room: &mut Room, id: &str) -> Vec<(String, Role, Vec<String>)> {
+    let participants = room.core(id).get_participants();
+    let rpcs = |p: &ParticipantInfo| p.schema.rpcs.iter().map(|r| r.name.clone()).collect();
+    participants.iter().map(|p| (p.identity.clone(), p.role, rpcs(p))).collect()
+}
+
+fn participants_changed(events: &[Event<Frame>]) -> Vec<Vec<String>> {
+    let identities = |list: &[std::sync::Arc<ParticipantInfo>]| {
+        list.iter().map(|p| p.identity.clone()).collect::<Vec<_>>()
+    };
+    events
         .iter()
-        .map(|p| {
-            let rpcs = p.schema.iter().flat_map(|s| s.rpcs.iter().map(|r| r.name.clone()));
-            (p.identity.clone(), rpcs.collect())
+        .filter_map(|e| match e {
+            Event::ParticipantsChanged(list) => Some(identities(list)),
+            _ => None,
         })
         .collect()
 }
@@ -980,49 +997,119 @@ fn operators_and_observers_describe_themselves_to_every_peer() {
     let mut room = Room::new();
     room.robot("robot", YAML);
     room.remote("human", Role::Operator, Options::default());
-    let policy = policy_core(Role::Operator);
+    let mut policy = policy_core(Role::Operator);
     assert_eq!(policy.declared_rpcs(), [rpc("run_task")]);
-    let (stored, _) = policy.get_own_schema().unwrap();
+    let stored = own_yaml(&mut policy);
     room.join("policy", policy);
     room.remote("recorder", Role::Observer, Options::default());
     room.run_for(100 * MS);
 
-    let with_rpc = ("policy".to_string(), vec!["run_task".to_string()]);
-    let human = ("human".to_string(), Vec::new());
-    for reader in ["robot", "human", "recorder"] {
-        let operators = identities(&mut room, reader, Role::Operator);
-        let expected: Vec<_> =
-            [human.clone(), with_rpc.clone()].into_iter().filter(|(id, _)| id != reader).collect();
-        assert_eq!(operators, expected, "as {reader} sees the operators");
+    let everyone = [
+        ("human".to_string(), Role::Operator, vec![]),
+        ("policy".to_string(), Role::Operator, vec!["run_task".to_string()]),
+        ("recorder".to_string(), Role::Observer, vec![]),
+    ];
+    for reader in ["robot", "human", "policy", "recorder"] {
+        let expected: Vec<_> = everyone.iter().filter(|(id, ..)| id != reader).cloned().collect();
+        assert_eq!(listed(&mut room, reader), expected, "as {reader} sees the room");
     }
-    assert_eq!(identities(&mut room, "human", Role::Observer), [("recorder".into(), vec![])]);
-    let policy = &room.core("human").get_participants(Role::Operator)[0];
-    assert_eq!(policy.schema.as_ref().unwrap().meta["description"], "A pick and place policy.");
-    assert_eq!(policy.yaml.as_deref(), Some(&*stored));
-    assert!(stored.starts_with(POLICY_YAML));
-    assert_eq!(policy.schema.as_ref().unwrap().rpcs, [rpc("run_task")]);
+    let policy = room.core("human").get_participants()[0].clone();
+    assert_eq!(policy.schema.meta, policy_meta());
+    assert_eq!(&*policy.yaml, stored);
+    assert_eq!(policy.schema.rpcs, [rpc("run_task")]);
 
     room.events("human");
     room.leave("policy");
     room.run_for(100 * MS);
-    assert!(identities(&mut room, "human", Role::Operator).is_empty());
-    assert!(room.events("human").iter().any(|e| matches!(
-        e,
-        Event::ParticipantChanged { identity, info: None } if identity == "policy"
-    )));
+    assert_eq!(listed(&mut room, "human").len(), 1);
+    assert_eq!(participants_changed(&room.events("human")), [["recorder"]]);
+}
+
+#[test]
+fn meta_is_stored_on_one_line_and_a_bare_peer_has_an_empty_schema() {
+    let mut policy = policy_core(Role::Observer);
+    let stored = own_yaml(&mut policy);
+    let meta = r#"meta: {"description":"A pick and place policy.","arms":2}"#;
+    let head = format!("# Written by Portal\nversion: 2\n{meta}\nrpcs:\n  - {{");
+    assert!(stored.starts_with(&head), "{stored}");
+    assert!(!stored.contains("role"), "{stored}");
+
+    let mut bare = remote_core(Role::Operator, Meta::new());
+    let stored = own_yaml(&mut bare);
+    assert_eq!(stored, "# Written by Portal\nversion: 2\nmeta: {}\n");
+    assert_eq!(bare.local_presence().schema, Some(schema_name(&stored)));
+
+    let mut room = Room::new();
+    room.join("bare", bare);
+    room.remote("reader", Role::Observer, Options::default());
+    room.run_for(100 * MS);
+    let seen = room.core("reader").get_participants()[0].clone();
+    assert_eq!(
+        (seen.identity.as_str(), seen.role, &*seen.yaml),
+        ("bare", Role::Operator, &*stored)
+    );
+    assert_eq!(*seen.schema, ParticipantSchema::default());
+
+    let huge = serde_json::json!({ "notes": "x".repeat(60_000) });
+    let meta = huge.as_object().unwrap().clone();
+    let init = RemoteInit { role: Role::Operator, options: Options { meta, ..Options::default() } };
+    let error = RemoteCore::<Frame>::new(init).err().unwrap().to_string();
+    assert!(error.contains("over the 50000 byte limit"), "{error}");
+}
+
+/// The list changes when a participant's schema arrives, not when its presence does; when it
+/// rejoins with another schema; and when it leaves.
+#[test]
+fn the_participant_list_changes_on_schema_arrival_and_leave() {
+    let mut first = policy_core(Role::Operator);
+    let mut second = remote_core(Role::Operator, Meta::new());
+    let (first_yaml, second_yaml) = (own_yaml(&mut first), own_yaml(&mut second));
+    let (first, second) = (first.local_presence(), second.local_presence());
+
+    let mut obs = remote_core(Role::Observer, Meta::new());
+    let now_us = EPOCH_US;
+    let connect =
+        Connect { local_peer: "obs".into(), active_operator: None, peers: vec![], now_us };
+    obs.connect(connect).unwrap();
+    let step = |obs: &mut Core, input: Input<'_, Frame>| {
+        let (mut fetch, mut events) = (None, Vec::new());
+        for output in obs.handle(Step { input, now_us }) {
+            match output {
+                Output::FetchSchema { id, .. } => fetch = Some(id),
+                Output::Emit(event) => events.push(event),
+                _ => {}
+            }
+        }
+        (fetch, participants_changed(&events))
+    };
+
+    let mut lists = Vec::new();
+    for (presence, yaml) in [(first, first_yaml), (second, second_yaml)] {
+        let name = presence.schema.clone().unwrap();
+        let (fetch, changed) = step(&mut obs, Input::PresenceChanged { peer: "policy", presence });
+        assert!(changed.is_empty(), "listed before its schema arrived");
+        let id = fetch.expect("a fetch");
+        let answer = Input::Schema { id, peer: "policy", name: &name, result: Ok(&yaml) };
+        assert_eq!(step(&mut obs, answer).1, [["policy"]]);
+        lists.push(obs.get_participants()[0].clone());
+    }
+    assert_eq!(lists[0].schema.meta, policy_meta());
+    assert_eq!(*lists[1].schema, ParticipantSchema::default());
+    assert_eq!(step(&mut obs, Input::PeerLeft { peer: "policy" }).1, [Vec::<String>::new()]);
+    assert!(obs.get_participants().is_empty());
 }
 
 /// A fetch the driver retried until the peer left can fail after the peer rejoined and was
 /// fetched again; the stale failure must not stand for the new fetch.
 #[test]
-fn a_failure_from_before_a_rejoin_does_not_reject_it() {
+fn a_failure_from_before_a_rejoin_does_not_stand() {
     let robot_presence = robot_core(YAML).local_presence();
-    let policy = policy_core(Role::Observer);
-    let observer_yaml = policy.get_own_schema().unwrap().0.to_string();
+    let mut policy = policy_core(Role::Observer);
+    let observer_yaml = own_yaml(&mut policy);
     let policy_presence = policy.local_presence();
     let policy_name = policy_presence.schema.clone().unwrap();
 
-    let mut obs = remote_core(Role::Observer, None);
+    let mut obs = remote_core(Role::Observer, Meta::new());
     let now_us = EPOCH_US;
     let connect =
         Connect { local_peer: "obs".into(), active_operator: None, peers: vec![], now_us };
@@ -1064,100 +1151,61 @@ fn a_failure_from_before_a_rejoin_does_not_reject_it() {
         let result = result.as_deref().map_err(Clone::clone);
         step(&mut obs, Input::Schema { id: *id, peer, name, result });
     }
-    assert!(!events.iter().any(|e| matches!(e, Event::RobotRejected { .. })), "{events:?}");
     assert!(events.iter().any(|e| matches!(e, Event::RobotChanged(Some(_)))));
-    let listed = obs.get_participants(Role::Observer);
-    assert!(listed[0].schema.is_some(), "listed without its schema");
+    let listed = obs.get_participants();
+    assert_eq!(listed[0].schema.rpcs, [rpc("run_task")], "listed without its schema");
 }
 
+/// No expected schema: one operator takes each robot in turn, whatever its groups.
 #[test]
-fn a_robot_schema_is_not_an_operators_schema() {
-    let init = RemoteInit {
-        role: Role::Operator,
-        expected_yaml: None,
-        own_yaml: Some(YAML.into()),
-        options: Options::default(),
-    };
-    let error = RemoteCore::<Frame>::new(init).err().unwrap().to_string();
-    assert!(error.contains("a robot's schema (`role: robot`)"), "{error}");
-    assert!(error.contains("pass the file as the robot schema instead"), "{error}");
-
-    let init = RemoteInit {
-        role: Role::Observer,
-        expected_yaml: None,
-        own_yaml: Some(POLICY_YAML.into()),
-        options: Options::default(),
-    };
-    let error = RemoteCore::<Frame>::new(init).err().unwrap().to_string();
-    assert!(
-        error.contains("an operator's schema (`role: operator`), and this peer is an observer")
-    );
-
-    let init = RemoteInit {
-        role: Role::Operator,
-        expected_yaml: Some(POLICY_YAML.into()),
-        own_yaml: None,
-        options: Options::default(),
-    };
-    let error = RemoteCore::<Frame>::new(init).err().unwrap().to_string();
-    assert!(error.contains("an operator's schema (`role: operator`), and `role: robot` is needed"));
+fn an_operator_takes_robots_with_different_schemas() {
+    let mut room = Room::new();
+    room.remote("op", Role::Operator, Options::default());
+    let other = YAML.replace("{ name: vx, dtype: f32 }", "{ name: vx, dtype: f64 }");
+    let legs = "version: 2\naction:\n  - { group: leg, fields: [{ name: knee, dtype: f32 }] }\n";
+    for yaml in [YAML, other.as_str(), legs] {
+        room.robot("robot", yaml);
+        room.run_for(100 * MS);
+        let events = room.events("op");
+        let Some(Event::RobotChanged(Some(info))) =
+            events.iter().find(|e| matches!(e, Event::RobotChanged(Some(_))))
+        else {
+            panic!("not taken: {events:?}");
+        };
+        assert_eq!(&*info.yaml, yaml);
+        let fields = &info.schema.action[0].fields;
+        let action: Vec<_> = fields.iter().map(|f| (f.name.as_str(), 1.0)).collect();
+        room.send_action("op", &values(&action)).unwrap();
+        room.leave("robot");
+        room.run_for(100 * MS);
+        assert!(room.events("op").iter().any(|e| matches!(e, Event::RobotChanged(None))));
+    }
 }
 
+/// A robot whose schema cannot be used is reported nowhere and fetched once per announcement.
 #[test]
-fn an_unexpected_schema_is_rejected() {
+fn an_unusable_robot_schema_is_fetched_once_per_announcement() {
     let mut room = Room::new();
     room.robot("robot", YAML);
-    let expected = YAML.replace("{ name: vx, dtype: f32 }", "{ name: vx, dtype: f64 }");
-    let init = RemoteInit {
-        role: Role::Operator,
-        expected_yaml: Some(expected),
-        own_yaml: None,
-        options: Options::default(),
-    };
-    room.join("op", Core::Remote(RemoteCore::new(init).unwrap()));
+    let key = ("robot".to_string(), schema_name(YAML));
+    room.blobs.insert(key, "version: 2\n".to_string());
+    room.remote("op", Role::Operator, Options::default());
     room.run_for(100 * MS);
-    let events = room.events("op");
-    let Some(Event::RobotRejected { identity, reason }) =
-        events.iter().find(|e| matches!(e, Event::RobotRejected { .. }))
-    else {
-        panic!("not rejected: {events:?}");
-    };
-    assert_eq!(identity, "robot");
-    assert!(reason.contains("state group 'base': fields differ"), "{reason}");
+    assert!(!room.events("op").iter().any(|e| matches!(e, Event::RobotChanged(_))));
     assert!(room.core("op").remote().unwrap().robot().is_none());
-
-    room.leave("robot");
-    room.run_for(20 * MS);
-    let events = room.events("op");
-    assert!(
-        events.iter().any(|e| matches!(e, Event::RobotChanged(None))),
-        "the rejection ends with the robot: {events:?}"
-    );
-}
-
-#[test]
-fn a_rejected_robot_is_not_fetched_again_until_it_announces_another_schema() {
-    let mut room = Room::new();
-    room.robot("robot", YAML);
-    let expected = YAML.replace("{ name: vx, dtype: f32 }", "{ name: vx, dtype: f64 }");
-    let init = RemoteInit {
-        role: Role::Operator,
-        expected_yaml: Some(expected),
-        own_yaml: None,
-        options: Options::default(),
-    };
-    room.join("op", Core::Remote(RemoteCore::new(init).unwrap()));
-    room.run_for(100 * MS);
-    let rejected = |events: &[Event<Frame>]| {
-        events.iter().filter(|e| matches!(e, Event::RobotRejected { .. })).count()
-    };
-    assert_eq!(rejected(&room.events("op")), 1);
+    assert_eq!(room.fetches["robot"], 1);
 
     // The robot's presence changes, its schema does not.
     room.set_active_operator("robot", "op");
     room.run_for(100 * MS);
     assert_eq!(room.core("op").get_active_operator().as_deref(), Some("op"));
-    assert_eq!(rejected(&room.events("op")), 0);
+    assert_eq!(room.fetches["robot"], 1);
+
+    room.leave("robot");
+    room.robot("robot", YAML);
+    room.run_for(100 * MS);
+    assert!(room.events("op").iter().any(|e| matches!(e, Event::RobotChanged(Some(_)))));
+    assert_eq!(room.fetches["robot"], 2);
 }
 
 #[test]
@@ -1204,21 +1252,6 @@ fn timestamps_at_the_end_of_time_do_not_overflow() {
         let input = SendVideoFrame { track: "front", timestamp_us: Some(u64::MAX), now_us };
         robot.send_video_frame(input).unwrap();
     }
-}
-
-#[test]
-fn a_blob_that_does_not_hash_to_its_name_is_rejected() {
-    let mut room = Room::new();
-    room.robot("robot", YAML);
-    let key = ("robot".to_string(), schema_name(YAML));
-    room.blobs.insert(key, "version: 2\nrole: robot\n".to_string());
-    room.remote("op", Role::Operator, Options::default());
-    room.run_for(100 * MS);
-    let events = room.events("op");
-    assert!(
-        events.iter().any(|e| matches!(e, Event::RobotRejected { reason, .. } if reason.contains("does not match its name"))),
-        "{events:?}"
-    );
 }
 
 #[test]
@@ -1326,6 +1359,8 @@ fn random_room(seed: u64) -> Room {
     // The calls each peer made, by the core it made them on.
     let mut calls: HashMap<String, Vec<OpId>> = HashMap::new();
     let mut observed: HashMap<(String, String), u64> = HashMap::new();
+    // The meta each remote joined with last: a rejoin may bring another schema.
+    let mut metas: HashMap<String, Meta> = HashMap::new();
 
     for _ in 0..150 {
         let present: Vec<String> = room.peers.keys().cloned().collect();
@@ -1348,9 +1383,15 @@ fn random_room(seed: u64) -> Room {
                 } else {
                     let all = ActionSubscription::All;
                     let subscription = if rng.chance(50) { all } else { ActionSubscription::None };
-                    room.remote(
+                    let mut meta = Meta::new();
+                    if rng.chance(50) {
+                        meta.insert("generation".into(), rng.below(3).into());
+                    }
+                    metas.insert(id.to_string(), meta.clone());
+                    room.remote_with_meta(
                         id,
                         role,
+                        meta,
                         Options { action_subscription: subscription, ..Options::default() },
                     );
                 }
@@ -1441,7 +1482,7 @@ fn random_room(seed: u64) -> Room {
                     e,
                     Event::RpcResult { .. }
                         | Event::RobotChanged(_)
-                        | Event::RobotRejected { .. }
+                        | Event::ParticipantsChanged(_)
                         | Event::ActiveOperatorChanged(_)
                 )
             });
@@ -1453,6 +1494,33 @@ fn random_room(seed: u64) -> Room {
 
     let robot = room.peers.contains_key("robot");
     let pointer = robot.then(|| room.peers["robot"].core.get_active_operator()).flatten();
+    // Every peer lists every operator and observer but itself, with the meta it joined with.
+    let mut remotes: Vec<_> =
+        REMOTES.iter().filter(|(id, _)| room.peers.contains_key(*id)).collect();
+    remotes.sort_by_key(|(id, _)| *id);
+    for (id, peer) in &room.peers {
+        let expected: Vec<_> = remotes
+            .iter()
+            .filter(|(other, _)| other != id)
+            .map(|(other, role)| (other.to_string(), *role, metas[*other].clone()))
+            .collect();
+        let listed: Vec<_> = peer
+            .core
+            .get_participants()
+            .iter()
+            .map(|p| (p.identity.clone(), p.role, p.schema.meta.clone()))
+            .collect();
+        assert_eq!(listed, expected, "seed {seed}: {id} lists the wrong participants");
+        let last = peer.events.iter().rev().find_map(|e| match e {
+            Event::ParticipantsChanged(list) => Some(list.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            last.unwrap_or_default(),
+            peer.core.get_participants(),
+            "seed {seed}: {id} was last told of another list"
+        );
+    }
     // The pointer may name an operator who left: it resumes on reconnect.
     for (id, peer) in &room.peers {
         let answered: Vec<OpId> = peer
@@ -1480,10 +1548,7 @@ fn random_room(seed: u64) -> Room {
             last_robot.flatten(),
             expected,
             "seed {seed}: {id} was last told of the wrong robot: {:?}",
-            peer.events
-                .iter()
-                .filter(|e| matches!(e, Event::RobotChanged(_) | Event::RobotRejected { .. }))
-                .collect::<Vec<_>>()
+            peer.events.iter().filter(|e| matches!(e, Event::RobotChanged(_))).collect::<Vec<_>>()
         );
         if robot {
             assert_eq!(
@@ -1499,7 +1564,7 @@ fn random_room(seed: u64) -> Room {
 #[test]
 fn rpcs_declared_in_code_are_added_to_the_stored_schema() {
     // No trailing newline, and a comment last.
-    let written = "version: 2\nrole: robot\n# the arm\nstate:\n  - { name: j1, dtype: f32 } # rad";
+    let written = "version: 2\n# the arm\nstate:\n  - { name: j1, dtype: f32 } # rad";
     let mut robot = robot_core(written);
     let Core::Robot(core) = &robot else { unreachable!() };
     assert_eq!((&**core.yaml(), core.schema_name()), (written, schema_name(written).as_str()));
@@ -1586,16 +1651,8 @@ fn rpcs_are_declared_before_connect_and_never_in_the_yaml() {
     let with_rpcs = format!("{YAML}rpcs:\n  - {{ name: go }}\n");
     let error = RobotCore::<Frame>::new(RobotInit { yaml: with_rpcs, options: Options::default() });
     assert!(error.err().unwrap().to_string().contains(refused));
-    let own_yaml = Some(format!("{POLICY_YAML}rpcs: []\n"));
-    let init = RemoteInit {
-        role: Role::Operator,
-        expected_yaml: None,
-        own_yaml,
-        options: Options::default(),
-    };
-    assert!(RemoteCore::<Frame>::new(init).err().unwrap().to_string().contains(refused));
 
-    for mut core in [robot_core(YAML), remote_core(Role::Operator, None)] {
+    for mut core in [robot_core(YAML), remote_core(Role::Operator, Meta::new())] {
         let connect = Connect {
             local_peer: "me".into(),
             active_operator: None,
@@ -1612,32 +1669,25 @@ fn rpcs_are_declared_before_connect_and_never_in_the_yaml() {
 }
 
 #[test]
-fn an_operator_with_rpcs_and_no_schema_gets_one() {
+fn rpcs_declared_in_code_are_added_to_an_operators_schema() {
     for role in [Role::Operator, Role::Observer] {
         let mut room = Room::new();
         room.robot("robot", YAML);
-        let mut policy = remote_core(role, None);
-        assert!(policy.get_own_schema().is_none());
-        assert_eq!(policy.local_presence().schema, None);
+        let mut policy = remote_core(role, Meta::new());
+        let bare = own_yaml(&mut policy);
         policy.declare_rpc(rpc("run_task")).unwrap();
-        let (yaml, schema) = policy.get_own_schema().unwrap();
-        let name = role.name();
-        assert!(
-            yaml.starts_with(&format!(
-                "version: 2\nrole: {name}\n\n# Added by Portal from the {name}'s code.\nrpcs:\n  - {{"
-            )),
-            "{yaml}"
-        );
-        assert_eq!((schema.role, &schema.rpcs[..]), (role, &[rpc("run_task")][..]));
+        let (yaml, schema) = policy.remote().unwrap().own_schema();
+        assert!(yaml.starts_with(&format!("{bare}rpcs:\n  - {{\"name\":\"run_task\"")), "{yaml}");
+        assert_eq!(schema.rpcs, [rpc("run_task")]);
         assert_eq!(ParticipantSchema::parse(&yaml).unwrap(), *schema);
         assert_eq!(policy.local_presence().schema, Some(schema_name(&yaml)));
         room.join("policy", policy);
         room.remote("reader", Role::Observer, Options::default());
         room.run_for(100 * MS);
 
-        let seen = &room.core("reader").get_participants(role)[0];
-        assert_eq!((seen.identity.as_str(), seen.yaml.as_deref()), ("policy", Some(&*yaml)));
-        assert_eq!(seen.schema.as_ref().unwrap().rpc_tools()[0]["name"], "run_task");
+        let seen = &room.core("reader").get_participants()[0];
+        assert_eq!((seen.identity.as_str(), seen.role, &*seen.yaml), ("policy", role, &*yaml));
+        assert_eq!(seen.schema.rpc_tools()[0]["name"], "run_task");
     }
 }
 

@@ -215,11 +215,6 @@ pub enum JsEvent {
         groups: HashMap<String, JsGroupSample>,
         frames: HashMap<String, JsFrame>,
     },
-    ObservationDropped {
-        view: String,
-        timestamp_us: u64,
-        stream: String,
-    },
     Keypoint {
         #[serde(rename = "type")]
         kind: String,
@@ -228,25 +223,14 @@ pub enum JsEvent {
         sender: String,
     },
     TimeSynced,
-    OperatorJoined {
-        identity: String,
-    },
-    OperatorLeft {
-        identity: String,
-    },
     ActiveOperatorChanged {
         identity: Option<String>,
     },
     RobotChanged {
         robot: Option<JsRobot>,
     },
-    RobotRejected {
-        identity: String,
-        reason: String,
-    },
-    ParticipantChanged {
-        identity: String,
-        participant: Option<JsParticipant>,
+    ParticipantsChanged {
+        participants: Vec<JsParticipant>,
     },
     RpcResult {
         id: u64,
@@ -343,7 +327,6 @@ fn source_name(source: Source) -> &'static str {
 #[serde(rename_all = "camelCase")]
 pub struct JsRobot {
     identity: String,
-    schema_name: String,
     yaml: Arc<str>,
     schema: serde_json::Value,
     /// Its RPCs as `{name, description, parameters}` tool definitions.
@@ -354,7 +337,6 @@ impl From<&RobotInfo> for JsRobot {
     fn from(r: &RobotInfo) -> Self {
         Self {
             identity: r.identity.clone(),
-            schema_name: r.schema_name.clone(),
             yaml: r.yaml.clone(),
             schema: r.schema.to_json(),
             rpc_tools: r.schema.rpc_tools(),
@@ -367,9 +349,8 @@ impl From<&RobotInfo> for JsRobot {
 pub struct JsParticipant {
     identity: String,
     role: &'static str,
-    schema_name: Option<String>,
-    yaml: Option<Arc<str>>,
-    schema: Option<serde_json::Value>,
+    yaml: Arc<str>,
+    schema: serde_json::Value,
     /// Its RPCs as `{name, description, parameters}` tool definitions.
     rpc_tools: serde_json::Value,
 }
@@ -379,12 +360,15 @@ impl From<&ParticipantInfo> for JsParticipant {
         Self {
             identity: p.identity.clone(),
             role: p.role.name(),
-            schema_name: p.schema_name.clone(),
             yaml: p.yaml.clone(),
-            schema: p.schema.as_ref().map(|s| s.to_json()),
-            rpc_tools: p.schema.as_ref().map_or_else(|| json!([]), |s| s.rpc_tools()),
+            schema: p.schema.to_json(),
+            rpc_tools: p.schema.rpc_tools(),
         }
     }
+}
+
+pub fn participants(list: &[Arc<ParticipantInfo>]) -> Vec<JsParticipant> {
+    list.iter().map(|p| JsParticipant::from(p.as_ref())).collect()
 }
 
 pub fn view(v: &View) -> serde_json::Value {
@@ -414,9 +398,6 @@ impl From<Event<WebFrame>> for JsEvent {
                 groups: o.groups.into_iter().map(|(k, g)| (k, g.into())).collect(),
                 frames: o.frames.into_iter().map(|(k, f)| (k, f.into())).collect(),
             },
-            Event::ObservationDropped { view, timestamp_us, stream } => {
-                JsEvent::ObservationDropped { view, timestamp_us, stream }
-            }
             Event::Keypoint(k) => JsEvent::Keypoint {
                 kind: k.kind,
                 payload: k.payload,
@@ -424,19 +405,13 @@ impl From<Event<WebFrame>> for JsEvent {
                 sender: k.sender,
             },
             Event::TimeSynced => JsEvent::TimeSynced,
-            Event::OperatorJoined(identity) => JsEvent::OperatorJoined { identity },
-            Event::OperatorLeft(identity) => JsEvent::OperatorLeft { identity },
             Event::ActiveOperatorChanged(identity) => JsEvent::ActiveOperatorChanged { identity },
             Event::RobotChanged(robot) => {
                 JsEvent::RobotChanged { robot: robot.as_deref().map(JsRobot::from) }
             }
-            Event::RobotRejected { identity, reason } => {
-                JsEvent::RobotRejected { identity, reason }
+            Event::ParticipantsChanged(list) => {
+                JsEvent::ParticipantsChanged { participants: participants(&list) }
             }
-            Event::ParticipantChanged { identity, info } => JsEvent::ParticipantChanged {
-                identity,
-                participant: info.as_deref().map(JsParticipant::from),
-            },
             Event::RpcResult { id, result } => {
                 JsEvent::RpcResult { id: id.0, result: result.into() }
             }

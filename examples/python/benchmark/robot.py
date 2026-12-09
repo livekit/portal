@@ -36,10 +36,11 @@ async def main() -> None:
     # Tick at the fastest rate. Portal thins each group and the camera to its own.
     rate = max(settings.fps, *settings.state_rates)
     frames = test_frames(settings.width, settings.height, 30)
+    start = robot.get_metrics()
     async for i in ticks(rate, settings.warmup + settings.duration):
         if i == int(settings.warmup * rate):
             stats.reset()
-            robot.reset_metrics()
+            start = robot.get_metrics()
 
         ts = robot.get_time_us()
         started = time.perf_counter()
@@ -53,10 +54,12 @@ async def main() -> None:
     # Let the last replies land.
     await asyncio.sleep(1)
     stats.print_report()
+    # Portal's metrics count from construction: counters are taken from the end of warmup.
     m = robot.get_metrics()
     print(
         f"  portal   e2e_p50={fmt_us(m.policy.e2e_us_p50)} e2e_p95={fmt_us(m.policy.e2e_us_p95)}"
-        f" states_sent={m.transport.states_sent} actions_received={m.transport.actions_received}"
+        f" states_sent={m.transport.states_sent - start.transport.states_sent}"
+        f" actions_received={m.transport.actions_received - start.transport.actions_received}"
     )
     await robot.disconnect()
 

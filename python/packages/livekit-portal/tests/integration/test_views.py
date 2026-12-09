@@ -123,9 +123,9 @@ async def test_an_empty_views_list_leaves_only_the_raw_streams(pair):
     await pair.start()
     op = pair.operator
     assert op.get_views() == []
-    observations, drops, states, frames = [], [], [], []
+    observations, states, frames = [], [], []
     op.on_observation(observations.append)
-    op.on_observation_dropped(drops.append)
+    op.set_raw_state(True)
     op.on_state(states.append)
     op.on_video_frame("front", lambda track, f: frames.append((track, f)))
 
@@ -139,7 +139,8 @@ async def test_an_empty_views_list_leaves_only_the_raw_streams(pair):
     assert (track, picture.width, picture.height, picture.source) == ("front", W, H, Source.LIVE)
     assert op.get_video_frame("front").timestamp_us >= picture.timestamp_us
     assert op.get_state("arm") is not None
-    assert observations == [] and drops == [] and op.get_observation() is None
+    assert observations == [] and op.get_observation() is None
+    assert op.get_metrics().sync.observations_dropped == 0
     assert op.get_metrics().sync.observations_emitted == 0
 
 
@@ -154,7 +155,11 @@ async def test_a_peer_receives_only_the_groups_it_reads(pair):
     await pump(send, lambda: False, timeout_s=0.5)
     assert pair.operator.get_state("base") is None
 
+    # `on_state` alone does not ask for more groups; `set_raw_state` does.
     pair.operator.on_state(lambda s: None)
+    await pump(send, lambda: False, timeout_s=0.5)
+    assert pair.operator.get_state("base") is None
+    pair.operator.set_raw_state(True)
     assert await pump(send, lambda: pair.operator.get_state("base"))
 
 

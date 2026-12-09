@@ -52,9 +52,13 @@ Portal carries it and never reads it, so it is the place for units,
 limits and descriptions. `get_raw_schema()` is a description of the robot you
 can hand to a model as context.
 
-An operator that expects a particular robot can pass its own copy,
-`Operator(robot_schema="portal.yaml")`, and a robot whose groups or fields differ is
-rejected.
+An operator takes any robot. One that needs a particular robot checks
+`found.get_schema()` itself, for example in `on_robot_changed`.
+
+Operators and observers have no yaml. One describes itself with a free-form
+`meta`, as in `Operator(meta={"description": "Pi0 policy"})`, and every peer
+reads the others from `get_participants()`, each with its `role` and
+`get_schema()`.
 
 See [Schema](reference/schema.md) for every key.
 

@@ -211,7 +211,6 @@ schema replaces the declaration, and a warning names the keys that differ.
 | `video_codec` | `"h264"` | Codec of every camera: `h264`, `vp8`, `vp9`, `av1` or `h265`. |
 | `video_max_bitrate_kbps` | `None` | Encoder cap. `None` is the default, 10 Mbps. |
 | `video_simulcast` | `False` | Publish several quality layers. |
-| `video_screencast` | `False` | Keep the resolution under pressure and drop frames instead. |
 | `action_max_age_ms` | `None` | `get_action` stops returning an action older than this. `None` is two periods of `fps`. |
 | `reuse_stale_frames` | `False` | Sets `stall_behavior: hold` on every camera, so observations keep a silent camera's last frame. |
 

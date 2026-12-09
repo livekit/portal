@@ -36,8 +36,8 @@ pub enum PortalError {
 
     #[error("no peer in the room")]
     NoPeer,
-    #[error("no {role} '{identity}' in the room, or its schema has not arrived")]
-    NoParticipant { role: &'static str, identity: String },
+    #[error("no operator or observer '{0}' in the room, or its schema has not arrived")]
+    NoParticipant(String),
 
     #[error(
         "the room has several remote participants and none is the obvious peer; pass the \
@@ -55,14 +55,8 @@ pub enum PortalError {
         source: std::io::Error,
     },
 
-    #[error("the robot's schema differs from the one expected here: {}", .0.join("; "))]
-    SchemaMismatch(Vec<String>),
-
     #[error("the robot's schema could not be fetched: {0}")]
     SchemaFetch(String),
-
-    #[error("the robot's schema cannot be used: {0}")]
-    RobotRejected(String),
 
     #[error("the schema declares no telemetry fields")]
     NoTelemetrySchema,

@@ -20,7 +20,7 @@ from typing import Annotated, List
 
 import pytest
 
-from livekit.portal import Observer, Operator, PortalError, Robot, RpcError, RpcInvocationData
+from livekit.portal import Observer, Operator, PortalError, Robot, Role, RpcError, RpcInvocationData
 
 from .conftest import URL, identities, wait_for
 
@@ -222,7 +222,7 @@ async def test_prefixed_tools_call_the_real_rpc(pair):
         await tools["robot_move_to"]({"x": "far", "y": 2})
 
 
-async def test_an_operator_with_rpcs_and_no_schema(pair):
+async def test_an_operator_with_rpcs_and_no_meta(pair):
     await pair.start(claim=False)
     policy = Operator()
 
@@ -233,8 +233,9 @@ async def test_an_operator_with_rpcs_and_no_schema(pair):
 
     await pair.add(policy, "policy")
     for caller in (pair.operator, pair.robot):
-        found = await caller.find_operator_participant("policy")
-        assert found.get_raw_schema().startswith("version: 2\nrole: operator\n\n# Added by Portal")
+        found = await caller.find_participant("policy")
+        assert found.get_raw_schema().startswith("# Written by Portal\nversion: 2\nmeta: {}\nrpcs:\n")
+        assert found.get_schema().meta == {}
         assert found.get_schema().rpcs["run_task"].timeout == 5
         assert await found.call("run_task", prompt="cup") == {"task": "cup", "for": caller.identity}
 
@@ -252,7 +253,7 @@ async def test_the_robot_calls_the_active_operator_by_default(pair):
 
         ops.append(await pair.add(op, name))
     await ops[0].set_active_operator("operator")
-    assert await wait_for(lambda: len(identities(pair.robot.get_operator_participants())) == 2)
+    assert await wait_for(lambda: len(identities(pair.robot.get_participants(), Role.OPERATOR)) == 2)
     payload = json.dumps({"word": "go"})
     assert await pair.robot.perform_rpc("confirm", payload) == '"operator:go"'
     assert await pair.robot.perform_rpc("confirm", payload, destination="other") == '"other:go"'
@@ -262,10 +263,10 @@ async def test_the_robot_calls_the_active_operator_by_default(pair):
     with pytest.raises(PortalError.AmbiguousPeer):
         await pair.robot.perform_rpc("confirm", payload)
     await ops[1].disconnect()
-    assert await wait_for(lambda: identities(pair.robot.get_operator_participants()) == ["operator"])
+    assert await wait_for(lambda: identities(pair.robot.get_participants(), Role.OPERATOR) == ["operator"])
     assert await pair.robot.perform_rpc("confirm", payload) == '"operator:go"'
     await ops[0].disconnect()
-    assert await wait_for(lambda: identities(pair.robot.get_operator_participants()) == [])
+    assert await wait_for(lambda: identities(pair.robot.get_participants(), Role.OPERATOR) == [])
     with pytest.raises(PortalError.NoPeer):
         await pair.robot.perform_rpc("confirm")
 
@@ -279,7 +280,8 @@ async def test_an_observer_declares_rpcs_too(pair):
         return [label]
 
     await pair.add(recorder, "recorder")
-    found = await pair.operator.find_observer_participant("recorder")
+    found = await pair.operator.find_participant("recorder")
+    assert found.role == Role.OBSERVER
     assert await found.call("mark", label="take 1") == ["take 1"]
 
 

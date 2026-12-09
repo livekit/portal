@@ -21,14 +21,14 @@ pip install livekit-portal      # or: uv add livekit-portal
 
 ```text
 Robot(schema, *, e2ee_key=None, time_sync_source="portal")
-Operator(*, schema=None, robot_schema=None, e2ee_key=None, time_sync_source="portal", action_subscription="none")
-Observer(*, schema=None, robot_schema=None, e2ee_key=None, time_sync_source="portal", action_subscription="none")
+Operator(*, meta=None, e2ee_key=None, time_sync_source="portal", action_subscription="none")
+Observer(*, meta=None, e2ee_key=None, time_sync_source="portal", action_subscription="none")
 ```
 
 | Argument | Default | Meaning |
 |---|---|---|
-| `schema` | required on `Robot` | The schema describing this peer: a path, the yaml text, or a dict of the same shape. Every key is in [Schema](schema.md). An operator's or observer's holds `meta` only, see [Operators and observers](#operators-and-observers). |
-| `robot_schema` | `None` | Operator and observer: the robot this peer expects, see [Find the robot](#find-the-robot). |
+| `schema` | required | Robot: a path, the yaml text, or a dict of the same shape. Every key is in [Schema](schema.md). |
+| `meta` | `None` (empty) | Operator and observer: a free-form dict describing this peer to the others. See [Operators and observers](#operators-and-observers). |
 | `e2ee_key` | `None` | Shared-key encryption. See [E2EE](e2ee.md). |
 | `time_sync_source` | `"portal"` | Where `get_time_us()` comes from. See [Time sync](#time-sync). |
 | `action_subscription` | `"none"` | Operator and observer. See [Action subscription](#action-subscription). |
@@ -47,8 +47,9 @@ peer.role                    # Role.ROBOT | Role.OPERATOR | Role.OBSERVER
 
 - The token needs `can_update_own_metadata=True`: every role sets its
   `lk.portal.role` and `lk.portal.version` attributes on connect.
-- `connect` stores the peer's schema in the room, with the RPCs it declared,
-  if it has either. That needs participant data blobs enabled on the server.
+- `connect` stores the peer's schema in the room, with the RPCs it declared:
+  the robot's yaml, or an operator's or observer's `meta`, always, even when
+  empty. That needs participant data blobs enabled on the server.
 - `Observer.disconnect()` also stops a recording.
 
 | Error | When |
@@ -94,20 +95,17 @@ fetched and the clock has synced once.
 | `RobotParticipant` | |
 |---|---|
 | `identity` | The robot's identity in the room. |
-| `schema_name` | `portal/<hash of the yaml>`. |
 | `get_schema()`, `get_raw_schema()` | The parsed schema, and the yaml text unchanged. |
 | `call(method, **arguments)` | Calls one of its RPCs. See [RPC](#rpc). |
 | `get_rpc_tools(prefix="")`, `get_rpc_tool_schemas(prefix="")` | See [RPCs as agent tools](#rpcs-as-agent-tools). |
 
 | Error | When |
 |---|---|
-| `NoRobot` | No robot within `timeout` seconds. A robot on another protocol version is ignored and ends here. |
+| `NoRobot` | No robot within `timeout` seconds. A robot on another protocol version, or whose schema cannot be used, is logged, ignored and ends here. |
 | `TimeSyncTimeout` | The robot is there, but its clock did not answer within `timeout` seconds. |
-| `RobotRejected` | The robot's schema is not valid for this build, or differs from the `robot_schema=` given to the constructor. The message lists the differences. |
 
-The `robot_schema=` check compares group names, field names, field order, dtypes
-and telemetry fields. Rates, staleness, views, RPCs, `meta` and comments are
-not compared.
+An operator takes any robot. One that needs a particular robot checks
+`get_schema()` itself, for example in `on_robot_changed`.
 
 A robot that comes back with a different schema is picked up again:
 `on_robot_changed` fires and observations restart from its views.
@@ -154,7 +152,6 @@ short: a slow callback delays the ones queued behind it.
 | Callback | Pull | Delivers |
 |---|---|---|
 | `on_observation(cb, *, view=None)` | `get_observation(view=None)` | `Observation` of that view. Without `view`, the callback gets every view and the accessor the first view. |
-| `on_observation_dropped(cb)` | | `ObservationDrop`: `view`, `timestamp_us`, `stream`. |
 | `on_state(cb)` | `get_state(group)` | `State`: every sample of every group, as it arrives. |
 | `on_video_frame(track_name, cb)` | `get_video_frame(track_name)` | `cb(track_name, VideoFrameData)`, as it arrives. |
 
@@ -176,8 +173,8 @@ op.remove_view(name)
 - `remove_view` only removes a view this peer added. A robot view it replaced
   comes back.
 - A peer receives only the state groups its views read, unless
-  `set_raw_state(True)` is called, `on_state` is registered (it turns that on)
-  or it is recording.
+  `set_raw_state(True)` is called or it is recording. `on_state` needs
+  `set_raw_state(True)` for groups no view reads.
 
 | Error | When |
 |---|---|
@@ -231,7 +228,7 @@ State and actions are lossy. A command that must arrive goes over [RPC](#rpc).
 ### Action subscription
 
 Operator and observer. `action_subscription` picks which actions reach
-`on_action(cb)` and `get_action(group=None)`.
+`on_action(cb)`, `get_action(group)` and `get_actions()`.
 
 | Value | Delivers |
 |---|---|
@@ -240,7 +237,7 @@ Operator and observer. `action_subscription` picks which actions reach
 | `"all"` | Every operator's actions, with `active` telling them apart. |
 
 - `get_action(group)` returns the latest `Action` of that group or `None`.
-  `get_actions()`, or `get_action()`, returns every group as a dict.
+  `get_actions()` returns every group as a dict.
 - An operator's own actions echo back when the subscription would have
   delivered them from anyone else.
 - Label rows with `action.sender` and `action.active`, set on arrival.
@@ -255,12 +252,7 @@ Every role.
 ```text
 peer.get_active_operator() -> Optional[str]
 await peer.set_active_operator(identity)     # None clears it
-peer.get_operator_participants()             # List[Participant], this peer excluded
-peer.get_observer_participants()
-await peer.find_operator_participant(identity, timeout=10.0)   # waits for it and its schema
-await peer.find_observer_participant(identity, timeout=10.0)
-peer.on_operator_joined(cb) / peer.on_operator_left(cb)     # cb(identity)
-peer.on_active_operator_changed(cb)                          # cb(identity | None)
+peer.on_active_operator_changed(cb)          # cb(identity | None)
 ```
 
 - `set_active_operator` returns once the room has the change. The robot writes
@@ -282,41 +274,61 @@ The handoff tutorial is [Control handoffs](../03-control-handoffs.md).
 
 ## Operators and observers
 
-Every role reads the others. An operator or observer may describe itself with
-a schema of its own, holding `meta`, and with the RPCs it declares.
+Every role reads the others. An operator or observer describes itself with
+`meta`, a free-form dict, and with the RPCs it declares.
 
 ```python
-policy = Operator(schema="policy.yaml", robot_schema="robot.yaml")
+policy = Operator(meta={"description": "Pi0 policy, fine-tuned on tabletop pick and place."})
 
 @policy.rpc
 async def run_task(prompt: str) -> str:
     """Run the policy on a task until it reports done."""
 
 await policy.connect(url, token)
+```
 
-for peer in op.get_operator_participants():
-    peer.identity                 # "policy-v1"
-    peer.get_schema()             # ParticipantSchema, or None if it declared nothing
-    peer.get_raw_schema()         # the yaml as stored, RPCs appended
-    peer.get_rpc_tools()          # its RPCs as agent tools, see RPC
+At connect Portal stores, as its schema:
 
-policy = await op.find_operator_participant("policy-v1")
+```yaml
+# Written by Portal
+version: 2
+meta: {"description": "Pi0 policy, fine-tuned on tabletop pick and place."}
+rpcs:
+  - {"name": "run_task", "description": "Run the policy on a task until it reports done.", "params": {...}, "timeout": 10}
+```
+
+`rpcs:` is there only when it declared RPCs. `meta` and each RPC are JSON on
+one line.
+
+```text
+peer.get_participants() -> List[Participant]       # every operator and observer
+await peer.find_participant(identity, timeout=10.0) # waits for it and its schema
+peer.on_participants_changed(cb)                     # cb(List[Participant])
+```
+
+```python
+for p in op.get_participants():
+    p.identity                 # "policy-v1"
+    p.role                     # Role.OPERATOR or Role.OBSERVER
+    p.get_schema().meta        # {"description": ...}; .rpcs
+    p.get_raw_schema()         # the yaml as stored
+    p.get_rpc_tools()          # its RPCs as agent tools, see RPC
+
+policy = await op.find_participant("policy-v1")
 await policy.call("run_task", prompt="pick up the cup")
 ```
 
-- A participant that announced a schema is listed once the schema has arrived.
-  One without a schema is listed at once.
-- One with RPCs and no `schema=` gets a schema made from `version: 2`, its
-  `role:` and the RPCs.
+- The list is sorted by identity. This peer and the robot are not in it: the
+  robot is `get_robot_participant()`.
+- A participant is listed once its schema has arrived.
+- `on_participants_changed` fires with the new list when one joins, leaves, or
+  comes back with another schema.
 - `op.get_schema()` and `op.get_raw_schema()` on an operator or observer return
   its own schema.
-- A schema with `state`, `action`, `telemetry`, `videos` or `views` is a
-  robot's, and is refused as `schema=` on an operator or observer.
 
 | Error | When |
 |---|---|
-| `Schema` | Construction: the schema is not valid, or is a robot's. |
-| `NoParticipant` | `find_*_participant`: no such operator or observer within `timeout` seconds. |
+| `NoParticipant` | `find_participant`: no such operator or observer within `timeout` seconds. |
 
 ## Time sync
 
@@ -325,8 +337,6 @@ Every peer syncs to the robot's clock in the background. It is always on.
 ```text
 peer.get_time_us() -> int             # now on the robot's clock
 peer.is_time_synced() -> bool
-await peer.wait_time_synced(timeout=10.0)   # TimeSyncTimeout after timeout seconds
-peer.on_time_synced(cb)          # first sync, and after each resync
 ```
 
 - `find_robot_participant()` returns after the first sync. `connect()` does
@@ -335,8 +345,6 @@ peer.on_time_synced(cb)          # first sync, and after each resync
   repeats, and goes backwards only when the robot's clock turns out more than
   1 s behind: a robot that restarted, or whose clock was set back. A smaller
   correction is absorbed gradually.
-- `on_time_synced` never fires on the robot, or with
-  `time_sync_source="system"`.
 - `time_sync_source="system"` trusts the host clock, for hosts already synced
   with PTP or GPS. The exchange still runs: a non-zero
   `get_metrics().time_sync.measured_offset_us` shows drift. It is a per-peer
@@ -609,10 +617,9 @@ The archive layout and dataset conversion are in
 
 ```text
 peer.get_metrics() -> PortalMetrics      # a snapshot
-peer.reset_metrics()                 # zero the counters, keep the session
 ```
 
-Counters are cumulative since construction or the last reset. Durations are
+Counters are cumulative since construction. Durations are
 microseconds. Percentiles come from a rolling 256-sample window and are `None`
 until the first sample.
 
@@ -621,7 +628,7 @@ Watch these four first:
 | Metric | Healthy | A bad value means |
 |---|---|---|
 | `sync.observations_dropped` | flat | A stream set to `drop` is older than its `max_age_ms`. |
-| `sync.observations_emitted` | rising at the view rates | Flat while state arrives: a view never completes. `on_observation_dropped` names the stream. |
+| `sync.observations_emitted` | rising at the view rates | Flat while state arrives: a view never completes. |
 | `rtt.rtt_us_p95` | stable | Spikes are the network. |
 | `policy.e2e_us_p95` | under the control budget | This bounds the control loop. |
 
@@ -677,8 +684,6 @@ Every role. On the robot it reads synced with a zero offset.
 | `resyncs` | Times 30 agreeing samples moved the timeline by more than 1 s. |
 | `samples_rejected` | Samples ignored for implying a jump of more than 1 s. |
 
-`reset_metrics()` zeroes only `resyncs` and `samples_rejected` here.
-
 ### `policy`
 
 Filled on the side that receives correlated actions, normally the robot.
@@ -692,7 +697,7 @@ All three stay empty unless the operator passes `in_reply_to_ts_us`.
 
 ### `observer`
 
-`Observer` only, per recording. `reset_metrics()` does not clear it.
+`Observer` only, per recording.
 
 | Field | Meaning |
 |---|---|
@@ -714,11 +719,9 @@ tags are in [Troubleshooting](../06-troubleshooting.md).
 | `NotConnected` | A send, `perform_rpc`, `send_keypoint` or the robot's `set_active_operator` while not connected. |
 | `Room` | Connecting or a transport call failed. Carries the server's message. |
 | `NoRobot` | No robot in the room, or its schema has not arrived. |
-| `RobotRejected` | `find_robot_participant`: the robot's schema cannot be used. |
 | `Schema` | The schema is not valid. The message says what and where. |
 | `SchemaFile` | Rust `Robot::from_file`: the file cannot be read. Python raises `OSError` from `open`. |
-| `SchemaMismatch`, `SchemaFetch` | Why a robot was rejected. In Python they arrive inside `RobotRejected`. |
-| `NoParticipant` | `find_operator_participant` or `find_observer_participant` timed out. |
+| `NoParticipant` | `find_participant` timed out. |
 | `RpcAfterConnect` | `@peer.rpc` or `register_rpc` after `connect`. |
 | `InvalidRpc` | An RPC name that is not letters, digits, `_` and `-`, at most 64, or declared twice; a `timeout` not above 0. |
 | `NoTelemetrySchema` | `send_telemetry` with no telemetry fields in the schema. |
@@ -759,12 +762,13 @@ Method names match Python. The differences:
 | Python | Rust |
 |---|---|
 | `Robot(schema)` | `Robot::new(yaml, options)`, `Robot::from_file(path, options)` |
-| `Operator(schema=..., robot_schema=...)` | `Operator::with_schemas(Schemas { schema, robot_schema }, options)` |
+| `Operator(meta={...})` | `Operator::new(Options { meta, ..Options::default() })`, `meta` a `Meta` (a JSON map) |
 | `@peer.rpc` | `peer.register_rpc(RpcMethod { name, description, params, timeout, handler })`. `params` is the JSON Schema; the handler gets the raw JSON payload. |
 | `participant.call(method, **arguments)` | `participant.call(method, serde_json::json!({ .. }))`, returning a `serde_json::Value`. |
 | `get_rpc_tool_schemas(prefix="")` | `get_rpc_tool_schemas(prefix)`, a `Vec<serde_json::Value>`. |
 | Keyword arguments | `Options { e2ee_key, time_sync_source, action_subscription, .. }` |
 | `add_view(name, rate, include, tick=...)` | `add_view(View { name, rate, include, tick })` |
+| `on_video_frame(track_name, cb)`, `cb(track_name, frame)` | `on_video_frame(track_name, cb)`, `cb(&frame)` |
 | `bool`, `int`, `float` values | `TypedValue`, in a `Values` map (an `IndexMap`, in schema order). `TypedValue::F64` goes into any numeric field, whole for an integer one. |
 | `record_to`, `get_rpc_tools`, the code environment | Python only |
 
@@ -779,8 +783,10 @@ Method names match Python. The differences:
 ## JS
 
 The browser package in [`js/`](../../js) has the same methods in camelCase:
-`new Robot(schemaYaml, options)`, `new Operator({ schema, robotSchema }, options)`,
-`getActiveOperator()`, `getMetrics()`, `findRobotParticipant(timeoutMs)`. See
+`new Robot(schemaYaml, options)`, `new Operator({ meta, ...options })`,
+`getActiveOperator()`, `getParticipants()`, `findParticipant(identity, timeoutMs)`,
+`onParticipantsChanged(cb)`, `findRobotParticipant(timeoutMs)`. The options
+type is `Options`. See
 its [README](../../js/README.md) for setup and limits.
 
 ```ts
@@ -811,5 +817,7 @@ found.getRpcToolSchemas('robot_');                      // [{ name, description,
 | `get_rpc_tool_schemas(prefix="")` | `getRpcToolSchemas(prefix = '')` |
 | `get_schema()`, `get_raw_schema()` | The same, `getSchema()` and `getRawSchema()`: on the peer, a `Participant` and a `RobotParticipant`. A schema is its parsed JSON, keys as in the yaml. |
 | `peer.identity`, `peer.room_name`, `peer.role` | `peer.identity`, `peer.roomName`, `peer.role` |
+| `on_video_frame(track_name, cb)`, `cb(track_name, frame)` | `onVideoFrame(trackName, cb)`, `cb(frame)` |
+| `bool`, `int`, `float` values | `TypedValue` |
 | `PortalError` | An `Error` with the core's message; an RPC failure is livekit-client's `RpcError`. |
 | `record_to`, `send_video_frame` on a robot | Not in the browser. |

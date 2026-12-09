@@ -78,7 +78,7 @@ class MemorySink:
             return [c[0] for c in self.calls if not (without_metrics and c[0] == "metrics")]
 
 
-YAML = "version: 2\nrole: robot\nstate:\n  - { name: j, dtype: f32 }  # joint\n"
+YAML = "version: 2\nstate:\n  - { name: j, dtype: f32 }  # joint\n"
 IDENTITY = _Converters(
     state=lambda x: x,
     action=lambda x: x,
@@ -223,7 +223,6 @@ def test_observer_records_one_sink_at_a_time():
     obs._on_robot_changed(
         ffi.RobotInfo(
             identity="robot",
-            schema_name=ffi.schema_name(YAML),
             yaml=YAML,
             schema_json=ffi.schema_to_json(YAML),
         )

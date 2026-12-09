@@ -70,12 +70,7 @@ impl Presence {
     pub fn connect_attributes(&self) -> HashMap<String, String> {
         let mut attributes = HashMap::new();
         if let Some(role) = self.role {
-            let name = match role {
-                Role::Robot => "robot",
-                Role::Operator => "operator",
-                Role::Observer => "observer",
-            };
-            attributes.insert(ROLE_ATTR_KEY.to_string(), name.to_string());
+            attributes.insert(ROLE_ATTR_KEY.to_string(), role.name().to_string());
         }
         if let Some(version) = &self.protocol_version {
             attributes.insert(PROTOCOL_VERSION_ATTR_KEY.to_string(), version.clone());
@@ -94,17 +89,11 @@ impl Presence {
 }
 
 pub fn parse_role(name: &str) -> Option<Role> {
-    match name {
-        "robot" => Some(Role::Robot),
-        "operator" => Some(Role::Operator),
-        "observer" => Some(Role::Observer),
-        _ => None,
-    }
+    [Role::Robot, Role::Operator, Role::Observer].into_iter().find(|role| role.name() == name)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RosterEvent {
-    OperatorJoined(PeerId),
     OperatorLeft(PeerId),
     ActiveOperatorChanged(Option<PeerId>),
     RobotLeft,
@@ -160,10 +149,10 @@ impl Roster {
                 self.active_operator = presence.active_operator.clone();
                 Some(RosterEvent::ActiveOperatorChanged(presence.active_operator.clone()))
             }
-            Some(Role::Operator) => self
-                .operators
-                .insert(peer.to_string())
-                .then(|| RosterEvent::OperatorJoined(peer.to_string())),
+            Some(Role::Operator) => {
+                self.operators.insert(peer.to_string());
+                None
+            }
             Some(Role::Observer) => {
                 self.observers.insert(peer.to_string());
                 None
@@ -242,23 +231,12 @@ mod tests {
     #[test]
     fn observers_have_their_own_roster() {
         let mut roster = Roster::default();
-        let observer = Presence::local(Role::Observer);
-        let operator = Presence::local(Role::Operator);
-        let joined: Vec<_> = [
-            roster.update(update(Role::Robot, "recorder", &observer)),
-            roster.update(update(Role::Robot, "teleop", &operator)),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
+        roster.update(update(Role::Robot, "recorder", &Presence::local(Role::Observer)));
+        roster.update(update(Role::Robot, "teleop", &Presence::local(Role::Operator)));
 
         assert!(roster.observers.contains("recorder"));
         assert!(!roster.operators.contains("recorder"));
-        assert_eq!(
-            joined,
-            vec![RosterEvent::OperatorJoined("teleop".into())],
-            "observers are not operators"
-        );
+        assert!(roster.operators.contains("teleop"));
     }
 
     #[test]
@@ -273,10 +251,9 @@ mod tests {
     }
 
     #[test]
-    fn rejoining_operator_is_reported_once() {
+    fn a_leaving_operator_is_reported_once() {
         let mut roster = Roster::default();
         let op = Presence::local(Role::Operator);
-        assert!(roster.update(update(Role::Robot, "teleop", &op)).is_some());
         assert!(roster.update(update(Role::Robot, "teleop", &op)).is_none());
         assert_eq!(roster.remove("teleop"), vec![RosterEvent::OperatorLeft("teleop".into())]);
         assert!(roster.remove("teleop").is_empty());

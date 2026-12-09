@@ -49,7 +49,7 @@ from ._schema import (
     RobotSchema,
     Rpc,
     SchemaSource,
-    TypedScalar,
+    TypedValue,
     Video,
     View,
     schema_text,
@@ -60,7 +60,6 @@ Source = _ffi.Source
 ActionSubscription = _ffi.ActionSubscription
 TimeSyncSource = _ffi.TimeSyncSource
 VideoFrameData = _ffi.VideoFrame
-ObservationDrop = _ffi.ObservationDrop
 PortalMetrics = _ffi.PortalMetrics
 SyncMetrics = _ffi.SyncMetrics
 TransportMetrics = _ffi.TransportMetrics
@@ -92,7 +91,7 @@ PROTOCOL_VERSION = _CONSTANTS.protocol_version
 
 @dataclass(frozen=True, slots=True)
 class GroupSample:
-    values: Dict[str, TypedScalar]
+    values: Dict[str, TypedValue]
     timestamp_us: int
     """The sample's own timestamp, at or before the observation's."""
     source: "Source"
@@ -112,7 +111,7 @@ class Observation:
     frames: Dict[str, VideoFrameData]
 
     @property
-    def state(self) -> Dict[str, TypedScalar]:
+    def state(self) -> Dict[str, TypedValue]:
         """Every field of every group in one dict. Field names are unique
         across groups."""
         return {name: v for group in self.groups.values() for name, v in group.values.items()}
@@ -121,7 +120,7 @@ class Observation:
 @dataclass(frozen=True, slots=True)
 class Action:
     group: str
-    values: Dict[str, TypedScalar]
+    values: Dict[str, TypedValue]
     timestamp_us: int
     sender: str
     active: bool
@@ -135,7 +134,7 @@ class Action:
 @dataclass(frozen=True, slots=True)
 class State:
     group: str
-    values: Dict[str, TypedScalar]
+    values: Dict[str, TypedValue]
     timestamp_us: int
 
 
@@ -143,7 +142,7 @@ class State:
 class Telemetry:
     """A telemetry sample from any peer. Never part of an observation."""
 
-    values: Dict[str, TypedScalar]
+    values: Dict[str, TypedValue]
     timestamp_us: int
     sender: str
 
@@ -193,7 +192,7 @@ def _to_ffi(values: Mapping[str, Any]) -> Dict[str, _ffi.Value]:
     return out
 
 
-def _from_ffi(values: List[_ffi.FieldValue]) -> Dict[str, TypedScalar]:
+def _from_ffi(values: List[_ffi.FieldValue]) -> Dict[str, TypedValue]:
     """In schema order."""
     return {f.name: f.value.v for f in values}
 
@@ -273,26 +272,17 @@ class _Dispatcher(_ffi.PortalCallbacks):
             if cb is not None:
                 self._schedule(cb, wrapped)
 
-    def on_observation_dropped(self, dropped: ObservationDrop) -> None:
-        self._fire("observation_dropped", dropped)
-
     def on_video_frame(self, track_name: str, frame: VideoFrameData) -> None:
         self._tap("frame", (track_name, frame))
         cb = self.video_callbacks.get(track_name)
         if cb is not None:
             self._schedule(cb, track_name, frame)
 
-    def on_operator_joined(self, identity: str) -> None:
-        self._fire("operator_joined", identity)
-
-    def on_operator_left(self, identity: str) -> None:
-        self._fire("operator_left", identity)
+    def on_participants_changed(self, participants: List[_ffi.ParticipantInfo]) -> None:
+        self._fire("participants_changed", participants)
 
     def on_active_operator_changed(self, identity: Optional[str]) -> None:
         self._fire("active_operator_changed", identity)
-
-    def on_time_synced(self) -> None:
-        self._fire("time_synced")
 
     def on_keypoint(self, keypoint: _ffi.Keypoint) -> None:
         self._deliver("keypoint", keypoint, _wrap_keypoint)
@@ -359,27 +349,24 @@ class _Peer:
 
     def __init__(
         self,
-        schema: Optional[SchemaSource],
+        robot_schema: Optional[str],
         *,
-        robot_schema: Optional[SchemaSource] = None,
+        meta: Optional[Mapping[str, Any]] = None,
         e2ee_key: Optional[bytes] = None,
         time_sync_source: Union["TimeSyncSource", str] = "portal",
         action_subscription: Union["ActionSubscription", str] = "none",
         _clock_skew_us: int = 0,
     ) -> None:
-        own = None if schema is None else schema_text(schema)
-        expected = None if robot_schema is None else schema_text(robot_schema)
         self._time_sync_source = _to_enum(TimeSyncSource, time_sync_source)
         options = _ffi.Options(
             e2ee_key=e2ee_key,
             time_sync_source=self._time_sync_source,
             action_subscription=_to_enum(ActionSubscription, action_subscription),
+            meta_json=json.dumps({} if meta is None else meta),
             clock_skew_us=_clock_skew_us,
         )
         self._dispatcher = _Dispatcher()
-        self._inner = _ffi.Portal(
-            self._role, own, expected, options, self._dispatcher
-        )
+        self._inner = _ffi.Portal(self._role, robot_schema, options, self._dispatcher)
 
     async def connect(self, url: str, token: str) -> None:
         """Join the room. The token needs `canUpdateOwnMetadata`: a peer
@@ -416,15 +403,6 @@ class _Peer:
     def is_time_synced(self) -> bool:
         return self._inner.is_time_synced()
 
-    async def wait_time_synced(self, timeout: float = 10.0) -> None:
-        """Wait until `get_time_us()` is on the robot's clock. Raises
-        `PortalError.TimeSyncTimeout` after `timeout` seconds."""
-        await self._inner.wait_time_synced(int(timeout * 1000))
-
-    def on_time_synced(self, callback: Callable[[], Any]) -> None:
-        """Fires on the first sync with the robot's clock and on each resync."""
-        self._dispatcher.callbacks["time_synced"] = callback
-
     def send_telemetry(self, values: Mapping[str, Any], timestamp_us: Optional[int] = None) -> None:
         """Send the schema's `telemetry:` fields. A field left out carries
         forward its last sent value."""
@@ -459,27 +437,32 @@ class _Peer:
     def on_keypoint(self, callback: Callable[[Keypoint], Any]) -> None:
         self._dispatcher.callbacks["keypoint"] = callback
 
-    def get_operator_participants(self) -> List["Participant"]:
-        """The operators in the room, this peer excluded, each with its
-        schema if it declared one. An operator that announced a schema is
-        listed once the schema has arrived."""
-        return [Participant(info, self) for info in self._inner.get_operator_participants()]
+    def get_participants(self) -> List["Participant"]:
+        """Every operator and observer in the room, sorted by identity, each
+        listed once its schema has arrived. This peer and the robot
+        excluded."""
+        return [Participant(info, self) for info in self._inner.get_participants()]
 
-    def get_observer_participants(self) -> List["Participant"]:
-        """The observers in the room, as `get_operator_participants`."""
-        return [Participant(info, self) for info in self._inner.get_observer_participants()]
-
-    async def find_operator_participant(self, identity: str, timeout: float = 10.0) -> "Participant":
-        """Wait for the operator `identity` to join, and for its schema if
-        it announced one. Raises `PortalError.NoParticipant` after
-        `timeout` seconds."""
-        info = await self._inner.find_operator_participant(identity, int(timeout * 1000))
+    async def find_participant(self, identity: str, timeout: float = 10.0) -> "Participant":
+        """Wait for the operator or observer `identity` to join, and for its
+        schema. Raises `PortalError.NoParticipant` after `timeout` seconds."""
+        info = await self._inner.find_participant(identity, int(timeout * 1000))
         return Participant(info, self)
 
-    async def find_observer_participant(self, identity: str, timeout: float = 10.0) -> "Participant":
-        """As `find_operator_participant`, for an observer."""
-        info = await self._inner.find_observer_participant(identity, int(timeout * 1000))
-        return Participant(info, self)
+    def on_participants_changed(self, callback: Callable[[List["Participant"]], Any]) -> None:
+        """Fires with `get_participants()` when an operator or observer joins
+        (once its schema has arrived), leaves, or comes back with another
+        schema."""
+        # Weak: Rust holds the dispatcher, so a strong reference back to this
+        # peer would keep it, and its connection, alive after it is dropped.
+        owner = weakref.ref(self)
+
+        def wrap(infos: List[_ffi.ParticipantInfo]) -> Any:
+            peer = owner()
+            if peer is not None:
+                return callback([Participant(info, peer) for info in infos])
+
+        self._dispatcher.callbacks["participants_changed"] = wrap
 
     def get_active_operator(self) -> Optional[str]:
         """The operator whose actions the robot executes, if any."""
@@ -490,15 +473,9 @@ class _Peer:
         every action. On an operator or observer this asks the robot."""
         await self._inner.set_active_operator(identity)
 
-    def on_operator_joined(self, callback: Callable[[str], Any]) -> None:
-        self._dispatcher.callbacks["operator_joined"] = callback
-
-    def on_operator_left(self, callback: Callable[[str], Any]) -> None:
+    def on_active_operator_changed(self, callback: Callable[[Optional[str]], Any]) -> None:
         """The active operator is not cleared when it leaves, so the same
         identity resumes control when it comes back."""
-        self._dispatcher.callbacks["operator_left"] = callback
-
-    def on_active_operator_changed(self, callback: Callable[[Optional[str]], Any]) -> None:
         self._dispatcher.callbacks["active_operator_changed"] = callback
 
     def rpc(
@@ -541,8 +518,7 @@ class _Peer:
 
     def get_rpcs(self) -> List[Rpc]:
         """The RPCs this peer declared, as listed in the schema it stores."""
-        schema = self.get_schema()
-        return [] if schema is None else list(schema.rpcs.values())
+        return list(self.get_schema().rpcs.values())
 
     async def perform_rpc(
         self,
@@ -558,10 +534,8 @@ class _Peer:
         return await self._inner.perform_rpc(destination, method, payload, response_timeout_ms)
 
     def get_metrics(self) -> PortalMetrics:
+        """Since construction."""
         return self._inner.get_metrics()
-
-    def reset_metrics(self) -> None:
-        self._inner.reset_metrics()
 
 
 class Robot(_Peer):
@@ -579,7 +553,7 @@ class Robot(_Peer):
         _clock_skew_us: int = 0,
     ) -> None:
         super().__init__(
-            schema,
+            schema_text(schema),
             e2ee_key=e2ee_key,
             time_sync_source=time_sync_source,
             _clock_skew_us=_clock_skew_us,
@@ -718,7 +692,8 @@ class _Callee:
 
 
 class Participant(_Callee):
-    """An operator or observer, as any other peer sees it."""
+    """An operator or observer, as any other peer sees it. The robot is a
+    `RobotParticipant`."""
 
     def __init__(self, info: _ffi.ParticipantInfo, owner: "_Peer") -> None:
         self._info = info
@@ -735,14 +710,13 @@ class Participant(_Callee):
     def role(self) -> "Role":
         return self._info.role
 
-    def get_schema(self) -> Optional[ParticipantSchema]:
-        """`None` if it declared no schema."""
-        text = self._info.schema_json
-        return None if text is None else ParticipantSchema._from_json(text)
+    def get_schema(self) -> ParticipantSchema:
+        """Its `meta` and the RPCs it declared. Empty if its schema could not
+        be read."""
+        return ParticipantSchema._from_json(self._info.schema_json)
 
-    def get_raw_schema(self) -> Optional[str]:
-        """The yaml as the participant wrote it, comments included, with
-        its RPCs appended."""
+    def get_raw_schema(self) -> str:
+        """The schema as Portal stored it for the participant."""
         return self._info.yaml
 
     def _tool_schemas(self) -> List[Dict[str, Any]]:
@@ -759,11 +733,6 @@ class RobotParticipant(_Callee):
     def identity(self) -> str:
         return self._info.identity
 
-    @property
-    def schema_name(self) -> str:
-        """The name the schema is stored under: `portal/` and a hash of it."""
-        return self._info.schema_name
-
     def get_schema(self) -> RobotSchema:
         if self._schema is None:
             self._schema = RobotSchema._from_json(self._info.schema_json)
@@ -779,14 +748,9 @@ class RobotParticipant(_Callee):
 
 
 class _Remote(_Peer):
-    """`schema` describes this peer, its `meta`, as a path, yaml text or a
-    dict. It is stored in the room at connect, with the RPCs declared with
-    `@peer.rpc`, for every other peer to read. One with RPCs and no schema
-    gets one made from its role.
-
-    `robot_schema` is the robot this peer expects: with it,
-    `find_robot_participant` rejects a robot whose schema differs on the
-    wire.
+    """`meta` describes this peer: a dict, stored in the room at connect as
+    its schema with the RPCs declared with `@peer.rpc`, for every other peer
+    to read. It takes any robot.
 
     `action_subscription` picks which actions reach `on_action` and
     `get_action`: `"none"`, `"active"` (what the robot executes) or `"all"`.
@@ -795,16 +759,15 @@ class _Remote(_Peer):
     def __init__(
         self,
         *,
-        schema: Optional[SchemaSource] = None,
-        robot_schema: Optional[SchemaSource] = None,
+        meta: Optional[Mapping[str, Any]] = None,
         e2ee_key: Optional[bytes] = None,
         time_sync_source: Union["TimeSyncSource", str] = "portal",
         action_subscription: Union["ActionSubscription", str] = "none",
         _clock_skew_us: int = 0,
     ) -> None:
         super().__init__(
-            schema,
-            robot_schema=robot_schema,
+            None,
+            meta=meta,
             e2ee_key=e2ee_key,
             time_sync_source=time_sync_source,
             action_subscription=action_subscription,
@@ -816,17 +779,13 @@ class _Remote(_Peer):
         hook = weakref.WeakMethod(self._on_robot_changed)
         self._dispatcher.robot_hook = lambda robot: (method := hook()) and method(robot)
 
-    def get_schema(self) -> Optional[ParticipantSchema]:
-        """This peer's own schema, with the RPCs declared so far. `None`
-        with neither a schema nor RPCs."""
-        own = self._inner.get_own_schema()
-        return None if own is None else ParticipantSchema._from_json(own.schema_json)
+    def get_schema(self) -> ParticipantSchema:
+        """This peer's own schema: its `meta` and the RPCs declared so far."""
+        return ParticipantSchema._from_json(self._inner.get_own_schema().schema_json)
 
-    def get_raw_schema(self) -> Optional[str]:
-        """This peer's own schema as stored: as written, comments included,
-        with the RPCs declared so far appended."""
-        own = self._inner.get_own_schema()
-        return None if own is None else own.yaml
+    def get_raw_schema(self) -> str:
+        """This peer's own schema as Portal stores it."""
+        return self._inner.get_own_schema().yaml
 
     def _set_robot(self, info: Optional[_ffi.RobotInfo]) -> Optional[RobotParticipant]:
         robot = None if info is None else RobotParticipant(info, self)
@@ -843,14 +802,14 @@ class _Remote(_Peer):
     async def find_robot_participant(self, timeout: float = 10.0) -> RobotParticipant:
         """Wait for the robot, its schema and the first sync with its clock.
 
-        Raises `PortalError.NoRobot` after `timeout` seconds (a robot on
-        another protocol version counts as absent), and
-        `PortalError.RobotRejected` if its schema cannot be used, for
-        example because it differs from the `schema` given here."""
+        After `timeout` seconds raises `PortalError.NoRobot` if no robot
+        showed up (one on another protocol version, or whose schema cannot be
+        used, counts as absent), and `PortalError.TimeSyncTimeout` if one did
+        but its clock never answered."""
         info = await self._inner.find_robot(int(timeout * 1000))
         # The change callback may not have run yet on its own thread.
         robot = self._robot
-        if robot is None or robot.schema_name != info.schema_name:
+        if robot is None or robot._info != info:
             robot = self._set_robot(info)
         return robot  # type: ignore[return-value]
 
@@ -892,11 +851,6 @@ class _Remote(_Peer):
         else:
             self._dispatcher.view_callbacks[view] = callback
 
-    def on_observation_dropped(self, callback: Callable[[ObservationDrop], Any]) -> None:
-        """Fire when a view skips a tick because a group or camera set to
-        `stall_behavior: drop` was older than its `max_age`."""
-        self._dispatcher.callbacks["observation_dropped"] = callback
-
     def get_state(self, group: str) -> Optional[State]:
         raw = self._inner.get_state(group)
         return None if raw is None else self._dispatcher.wrap_state(raw)
@@ -906,14 +860,13 @@ class _Remote(_Peer):
         self._inner.set_raw_state(raw_state)
 
     def on_state(self, callback: Callable[[State], Any]) -> None:
-        """Turns on `set_raw_state`, so it fires for every group."""
+        """Fires for each state group a view reads, or for every group after
+        `set_raw_state(True)`."""
         self._dispatcher.callbacks["state"] = callback
-        self._inner.set_raw_state(True)
 
-    def get_action(self, group: Optional[str] = None) -> Union[Optional[Action], Dict[str, Action]]:
-        """The latest action of `group`, or of every group as a dict."""
-        actions = self.get_actions()
-        return actions if group is None else actions.get(group)
+    def get_action(self, group: str) -> Optional[Action]:
+        """The latest action of `group`."""
+        return self.get_actions().get(group)
 
     def get_actions(self) -> Dict[str, Action]:
         """The latest action of every group."""
@@ -1050,7 +1003,7 @@ __all__ = [
     "Source",
     "ActionSubscription",
     "TimeSyncSource",
-    "TypedScalar",
+    "TypedValue",
     "Robot",
     "Operator",
     "Observer",
@@ -1064,7 +1017,6 @@ __all__ = [
     "View",
     "Rpc",
     "Observation",
-    "ObservationDrop",
     "GroupSample",
     "Action",
     "State",

@@ -22,7 +22,6 @@ import { Core, initSync, wireNames } from './generated/livekit_portal_wasm';
 
 const ROBOT_SCHEMA = `
 version: 2
-role: robot
 state:
   - group: arm
     rate: 30
@@ -69,10 +68,50 @@ describe('wasm core', () => {
   it('rejects a bad schema or role with the core message', () => {
     expect(() => new Core({ role: 'robot' })).toThrow(/needs its schema/);
     expect(() => new Core({ role: 'pilot' })).toThrow(/unknown role/);
-    expect(() => new Core({ role: 'robot', schema: 'version: 2\nrole: operator\n' })).toThrow(/role/);
-    const own = 'version: 2\nrole: observer\n';
-    expect(() => new Core({ role: 'operator', schema: own })).toThrow(/observer/);
-    expect(new Core({ role: 'observer', schema: own }).ownSchema()).toMatchObject({ yaml: own, schema: { role: 'observer' } });
+    expect(() => new Core({ role: 'robot', schema: 'version: 2\nrole: robot\n' })).toThrow('unknown field `role`');
+  });
+
+  it("stores an operator's or observer's meta as its schema, an empty one without", () => {
+    const op = new Core({ role: 'operator', options: { meta: { task: 'pick', arms: 2 } } });
+    expect(op.ownSchema()).toEqual({
+      yaml: '# Written by Portal\nversion: 2\nmeta: {"task":"pick","arms":2}\n',
+      schema: { version: 2, meta: { task: 'pick', arms: 2 }, rpcs: [] },
+    });
+    const observer = new Core({ role: 'observer' });
+    expect(observer.ownSchema()).toEqual({ yaml: '# Written by Portal\nversion: 2\nmeta: {}\n', schema: { version: 2, meta: {}, rpcs: [] } });
+    const [define] = ofType(observer.connect({ localIdentity: 'obs', localAttributes: {}, peers: [], nowUs: T0 }) as Out[], 'defineSchema');
+    expect(define).toMatchObject({ yaml: '# Written by Portal\nversion: 2\nmeta: {}\n', name: expect.stringMatching(/^portal\//) });
+    expect(observer.connectAttributes()).toMatchObject({ 'lk.portal.schema': define!.name });
+  });
+
+  it('lists an operator or observer, with its schema, once the schema arrives', () => {
+    const { robot } = pair();
+    const op2 = new Core({ role: 'operator', options: { meta: { task: 'pick' } } });
+    const [define] = ofType(op2.connect({ localIdentity: 'op2', localAttributes: {}, peers: [], nowUs: T0 }) as Out[], 'defineSchema');
+    let out = robot.step({ type: 'presenceChanged', peer: 'op2', attributes: op2.connectAttributes() }, T0) as Out[];
+    expect(events(out).filter((e) => e.kind === 'participantsChanged')).toEqual([]);
+    const [fetch] = ofType(out, 'fetchSchema');
+    expect(fetch).toMatchObject({ peer: 'op2', name: define!.name });
+    out = robot.step({ type: 'schema', id: fetch!.id, peer: 'op2', name: fetch!.name, yaml: define!.yaml }, T0) as Out[];
+    const op2Info = {
+      identity: 'op2',
+      role: 'operator',
+      yaml: define!.yaml,
+      schema: { version: 2, meta: { task: 'pick' }, rpcs: [] },
+      rpcTools: [],
+    };
+    expect(events(out)).toContainEqual({ kind: 'participantsChanged', participants: [op2Info] });
+    expect(robot.participants()).toEqual([op2Info]);
+
+    // One with no schema announced is listed at once, with an empty one.
+    const { 'lk.portal.schema': _, ...bare } = new Core({ role: 'observer' }).connectAttributes() as Record<string, string>;
+    out = robot.step({ type: 'presenceChanged', peer: 'bare', attributes: bare }, T0) as Out[];
+    const bareInfo = { identity: 'bare', role: 'observer', yaml: '', schema: { version: 2, meta: {}, rpcs: [] }, rpcTools: [] };
+    expect(events(out)).toContainEqual({ kind: 'participantsChanged', participants: [bareInfo, op2Info] });
+
+    out = robot.step({ type: 'peerLeft', peer: 'op2' }, T0) as Out[];
+    expect(events(out)).toContainEqual({ kind: 'participantsChanged', participants: [bareInfo] });
+    expect(events(robot.disconnect() as Out[])).toContainEqual({ kind: 'participantsChanged', participants: [] });
   });
 
   it('stores the schema and opens a data track per state group', () => {
@@ -84,12 +123,11 @@ describe('wasm core', () => {
 
   it('hands the robot to the operator once its schema arrives', () => {
     const { op, out, define } = pair();
-    expect(events(out).find((e) => e.kind === 'robotChanged')?.robot).toMatchObject({
-      identity: 'robot',
-      schemaName: define.name,
-      yaml: ROBOT_SCHEMA,
-      schema: { state: [{ name: 'arm', stall_behavior: 'drop' }] },
-    });
+    const robot = events(out).find((e) => e.kind === 'robotChanged')?.robot;
+    expect(robot).toMatchObject({ identity: 'robot', yaml: define.yaml, schema: { state: [{ name: 'arm', stall_behavior: 'drop' }] } });
+    expect(define.yaml).toBe(ROBOT_SCHEMA);
+    expect(robot.schema).not.toHaveProperty('role');
+    expect(robot).not.toHaveProperty('schemaName');
     expect(op.getViews()).toEqual([{ name: 'policy', rate: 10, include: ['arm'], tick: null }]);
   });
 

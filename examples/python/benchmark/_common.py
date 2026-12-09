@@ -56,7 +56,6 @@ class Settings:
         groups = [f"state{i or ''}" for i in range(len(self.state_rates))]
         return {
             "version": 2,
-            "role": "robot",
             "state": [
                 {"group": group, "rate": rate, "fields": joints(group)}
                 for group, rate in zip(groups, self.state_rates)

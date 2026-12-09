@@ -50,7 +50,6 @@ class LiveKitTeleoperatorConfig(TeleoperatorConfig):
     video_max_bitrate_kbps: int | None = None
 
     video_simulcast: bool = False
-    video_screencast: bool = False
 
     action_max_age_ms: int | None = None
     reuse_stale_frames: bool = False
@@ -119,8 +118,6 @@ class LiveKitTeleoperator(Teleoperator):
                     video["max_bitrate_kbps"] = config.video_max_bitrate_kbps
                 if config.video_simulcast:
                     video["simulcast"] = True
-                if config.video_screencast:
-                    video["screencast"] = True
                 if config.reuse_stale_frames:
                     video["stall_behavior"] = "hold"
                 videos.append(video)
@@ -131,7 +128,6 @@ class LiveKitTeleoperator(Teleoperator):
             )
             self._schema_source = {
                 "version": 2,
-                "role": "robot",
                 "state": group(state_keys),
                 "action": group(action_keys, **max_age),
                 "videos": videos,

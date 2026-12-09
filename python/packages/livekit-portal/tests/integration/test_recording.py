@@ -19,7 +19,7 @@ import asyncio
 import pytest
 from test_recorder import MemorySink
 
-from livekit.portal import Operator, TimeSyncSource
+from livekit.portal import Operator, Role, TimeSyncSource
 
 from .conftest import frame, group, identities, pump, schema, video, wait_for, FOREVER_MS, H, W
 
@@ -109,7 +109,7 @@ async def test_recorded_actions_follow_the_subscription(pair, subscription):
     await pair.start()
     shadow = await pair.add(Operator(), "shadow")
     observer = await pair.observer("recorder", action_subscription=subscription)
-    assert await wait_for(lambda: len(identities(observer.get_operator_participants())) == 2)
+    assert await wait_for(lambda: len(identities(observer.get_participants(), Role.OPERATOR)) == 2)
     sink = MemorySink()
     observer.record_to(sink, metrics_interval_s=None)
     await _session(pair, seconds=1.0, shadow=shadow)

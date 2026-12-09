@@ -27,8 +27,7 @@ SchemaSource = Union[str, "os.PathLike[str]", Mapping[str, Any]]
 """A schema as a constructor takes it: the path of a yaml file, the yaml
 text, or a dict of the same shape."""
 
-TypedScalar = Union[bool, int, float]
-
+TypedValue = Union[bool, int, float]
 
 
 @dataclass(frozen=True)
@@ -60,7 +59,6 @@ class Video:
     stall_behavior: str
     max_bitrate_kbps: Optional[int] = None
     simulcast: bool = False
-    screencast: bool = False
     width: Optional[int] = None
     height: Optional[int] = None
     meta: Dict[str, Any] = field(default_factory=dict)
@@ -135,25 +133,16 @@ class RobotSchema:
 
 @dataclass(frozen=True)
 class ParticipantSchema:
-    """How an operator or observer describes itself. The data sections
-    (`state`, `action`, `videos`, `views`) belong to the robot's schema."""
+    """How an operator or observer describes itself: the `meta` it was built
+    with and the RPCs it declared. Empty for one with neither."""
 
-    role: str
-    """`operator` or `observer`."""
     meta: Dict[str, Any]
     rpcs: Dict[str, Rpc]
 
     @classmethod
-    def parse(cls, schema: SchemaSource) -> "ParticipantSchema":
-        """Parse a schema. Raises `PortalError.Schema` if it is not valid,
-        or if its `role` is `robot`."""
-        return cls._from_json(_ffi.participant_schema_to_json(schema_text(schema)))
-
-    @classmethod
     def _from_json(cls, text: str) -> "ParticipantSchema":
         doc = json.loads(text)
-        rpcs = {r["name"]: Rpc(**r) for r in doc["rpcs"]}
-        return cls(role=doc["role"], meta=doc["meta"], rpcs=rpcs)
+        return cls(meta=doc["meta"], rpcs={r["name"]: Rpc(**r) for r in doc["rpcs"]})
 
 
 def schema_text(schema: SchemaSource) -> str:

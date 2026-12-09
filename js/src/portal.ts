@@ -35,16 +35,15 @@ import type {
   Action,
   Keypoint,
   Observation,
-  ObservationDrop,
+  Options,
+  ParticipantSchemaJson,
   PortalMetrics,
-  PortalOptions,
   Role,
   Rpc,
   RpcHandler,
   RpcMethod,
   RpcToolSchema,
   SchemaJson,
-  Schemas,
   State,
   Telemetry,
   Values,
@@ -82,7 +81,6 @@ interface JsFrame {
 }
 interface JsRobot {
   identity: string;
-  schemaName: string;
   yaml: string;
   schema: SchemaJson;
   rpcTools: RpcToolSchema[];
@@ -90,9 +88,8 @@ interface JsRobot {
 interface JsParticipant {
   identity: string;
   role: 'operator' | 'observer';
-  schemaName: string | null;
-  yaml: string | null;
-  schema: SchemaJson | null;
+  yaml: string;
+  schema: ParticipantSchemaJson;
   rpcTools: RpcToolSchema[];
 }
 interface RpcResult {
@@ -105,14 +102,11 @@ type CoreEvent =
   | ({ kind: 'telemetry' } & Telemetry)
   | { kind: 'videoFrame'; track: string; frame: JsFrame }
   | ({ kind: 'observation'; frames: Record<string, JsFrame> } & Omit<Observation, 'frames'>)
-  | ({ kind: 'observationDropped' } & ObservationDrop)
   | ({ kind: 'keypoint' } & Keypoint)
   | { kind: 'timeSynced' }
-  | { kind: 'operatorJoined' | 'operatorLeft'; identity: string }
   | { kind: 'activeOperatorChanged'; identity: string | null }
   | { kind: 'robotChanged'; robot: JsRobot | null }
-  | { kind: 'robotRejected'; identity: string; reason: string }
-  | { kind: 'participantChanged'; identity: string; participant: JsParticipant | null }
+  | { kind: 'participantsChanged'; participants: JsParticipant[] }
   | { kind: 'rpcResult'; id: number; result: RpcResult };
 type Bytes = Uint8Array<ArrayBuffer>;
 type Output =
@@ -171,12 +165,9 @@ class Callbacks {
   telemetry?: (t: Telemetry) => void;
   observation?: (o: Observation) => void;
   views = new Map<string, (o: Observation) => void>();
-  observationDropped?: (d: ObservationDrop) => void;
   video = new Map<string, (f: VideoFrameData) => void>();
   keypoint?: (k: Keypoint) => void;
-  timeSynced?: () => void;
-  operatorJoined?: (identity: string) => void;
-  operatorLeft?: (identity: string) => void;
+  participantsChanged?: (participants: Participant[]) => void;
   activeOperatorChanged?: (identity: string | null) => void;
   robotChanged?: (robot: RobotParticipant | null) => void;
 }
@@ -188,8 +179,6 @@ class Latest {
   telemetry = new Map<string, Telemetry>();
   video = new Map<string, VideoFrameData>();
 }
-
-type RobotState = { kind: 'unknown' } | { kind: 'ready'; robot: RobotParticipant } | { kind: 'rejected'; reason: string };
 
 interface RemoteData {
   track: RemoteDataTrack;
@@ -225,11 +214,8 @@ abstract class Callee {
 
 /** The robot, as an operator or observer sees it. */
 export class RobotParticipant extends Callee {
-  /** `portal/` and a hash of the schema's text. */
-  readonly schemaName: string;
   constructor(protected override readonly info: JsRobot, owner: Portal) {
     super(info, owner);
-    this.schemaName = info.schemaName;
   }
   getSchema(): SchemaJson {
     return this.info.schema;
@@ -243,19 +229,16 @@ export class RobotParticipant extends Callee {
 /** An operator or observer, as any other peer sees it. */
 export class Participant extends Callee {
   readonly role: 'operator' | 'observer';
-  /** `portal/` and a hash of its schema's text; `null` without one. */
-  readonly schemaName: string | null;
   constructor(protected override readonly info: JsParticipant, owner: Portal) {
     super(info, owner);
     this.role = info.role;
-    this.schemaName = info.schemaName;
   }
-  /** `null` when it declared no schema. */
-  getSchema(): SchemaJson | null {
+  /** Its `meta` and the RPCs it registered. Empty if its schema could not be read. */
+  getSchema(): ParticipantSchemaJson {
     return this.info.schema;
   }
-  /** The schema as the participant wrote it, comments included, with its RPCs. */
-  getRawSchema(): string | null {
+  /** The schema as Portal stored it for the participant. */
+  getRawSchema(): string {
     return this.info.yaml;
   }
 }
@@ -283,12 +266,12 @@ export class Portal {
   private nextRpc = 0;
   protected readonly cb = new Callbacks();
   protected latest = new Latest();
-  protected robotState: RobotState = { kind: 'unknown' };
+  protected robot?: RobotParticipant;
 
   protected constructor(
     readonly role: Role,
-    private readonly schemas: Schemas,
-    private readonly options: PortalOptions,
+    private readonly options: Options,
+    private readonly schema?: string,
   ) {}
 
   /** The underlying LiveKit room while connected. */
@@ -301,8 +284,8 @@ export class Portal {
     if (this.room) throw new Error('already connected');
     await loadWasm();
     const core = this.makeCore();
-    const own = core.ownSchema() as { schema: { videos?: unknown[] } } | null;
-    if (this.role === 'robot' && own?.schema.videos?.length) {
+    const own = core.ownSchema() as { schema: { videos?: unknown[] } };
+    if (this.role === 'robot' && own.schema.videos?.length) {
       throw new Error('a browser robot cannot publish video tracks yet');
     }
     const room = new Room({
@@ -367,7 +350,7 @@ export class Portal {
     this.localData.clear();
     this.frames.clear();
     this.latest = new Latest();
-    this.robotState = { kind: 'unknown' };
+    this.robot = undefined;
     await room.disconnect();
   }
 
@@ -406,17 +389,7 @@ export class Portal {
   onKeypoint(cb: (k: Keypoint) => void): void {
     this.cb.keypoint = cb;
   }
-  /** Fires on the first sync with the robot's clock, and after each resync. */
-  onTimeSynced(cb: () => void): void {
-    this.cb.timeSynced = cb;
-  }
-  onOperatorJoined(cb: (identity: string) => void): void {
-    this.cb.operatorJoined = cb;
-  }
   /** The active operator is not cleared when it leaves: the same identity resumes control. */
-  onOperatorLeft(cb: (identity: string) => void): void {
-    this.cb.operatorLeft = cb;
-  }
   onActiveOperatorChanged(cb: (identity: string | null) => void): void {
     this.cb.activeOperatorChanged = cb;
   }
@@ -435,42 +408,36 @@ export class Portal {
   getActiveOperator(): string | undefined {
     return this.core?.activeOperator();
   }
-  get robotIdentity(): string | undefined {
-    return this.core?.robotIdentity();
-  }
-  /** This peer's own schema, with the RPCs declared so far; `undefined` before the wasm loads or without one. */
+  /**
+   * This peer's own schema as the core parsed it, with the RPCs registered so
+   * far. `undefined` until the wasm loads (the first `registerRpc` or `connect`).
+   */
   getSchema(): SchemaJson | undefined {
-    return (this.core?.ownSchema() as { schema: SchemaJson } | null)?.schema;
+    return (this.core?.ownSchema() as { schema: SchemaJson } | undefined)?.schema;
   }
-  /** This peer's own schema as stored: as written, with the RPCs declared so far. */
+  /** This peer's own schema as stored, with the RPCs registered so far. */
   getRawSchema(): string | undefined {
-    return (this.core?.ownSchema() as { yaml: string } | null)?.yaml;
+    return (this.core?.ownSchema() as { yaml: string } | undefined)?.yaml;
   }
 
   /**
-   * The operators in the room, each with its schema if it declared one. One
-   * that announced a schema is listed once the schema has arrived. This peer excluded.
+   * Every operator and observer in the room, sorted by identity, each listed
+   * once its schema has arrived. This peer and the robot are not in it.
    */
-  getOperatorParticipants(): Participant[] {
-    return this.participants('operator');
+  getParticipants(): Participant[] {
+    return this.participantsOf((this.core?.participants() as JsParticipant[] | undefined) ?? []);
   }
-  getObserverParticipants(): Participant[] {
-    return this.participants('observer');
+  /** Waits for the operator or observer `identity` and its schema. */
+  findParticipant(identity: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<Participant> {
+    const found = () => this.getParticipants().find((p) => p.identity === identity);
+    return this.waitFor(found, timeoutMs, () => new Error(`no operator or observer '${identity}' in the room, or its schema has not arrived`));
   }
-  /** Waits for the operator `identity` and its schema, if it announced one. */
-  findOperatorParticipant(identity: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<Participant> {
-    return this.findParticipant('operator', identity, timeoutMs);
+  /** Fires with the whole list when a participant joins (once its schema arrived), leaves or changes its schema. */
+  onParticipantsChanged(cb: (participants: Participant[]) => void): void {
+    this.cb.participantsChanged = cb;
   }
-  findObserverParticipant(identity: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<Participant> {
-    return this.findParticipant('observer', identity, timeoutMs);
-  }
-  private participants(role: Participant['role']): Participant[] {
-    const found = (this.core?.participants(role) as JsParticipant[] | undefined) ?? [];
+  private participantsOf(found: JsParticipant[]): Participant[] {
     return found.map((info) => new Participant(info, this));
-  }
-  private findParticipant(role: Participant['role'], identity: string, timeoutMs: number): Promise<Participant> {
-    const found = () => this.participants(role).find((p) => p.identity === identity);
-    return this.waitFor(found, timeoutMs, () => new Error(`no ${role} '${identity}' in the room, or its schema has not arrived`));
   }
 
   // --- RPC ------------------------------------------------------------------
@@ -522,30 +489,16 @@ export class Portal {
     return this.core?.isTimeSynced() ?? false;
   }
 
-  /** Waits until `getTimeUs` is on the robot's clock. */
-  async waitTimeSynced(timeoutMs = DEFAULT_TIMEOUT_MS): Promise<void> {
-    await this.waitFor(
-      () => this.isTimeSynced() || undefined,
-      timeoutMs,
-      () => new Error(`no clock sync with the robot within ${timeoutMs} ms; is it in the room, with the same E2EE key and Portal version?`),
-    );
-  }
-
-  /** Since construction or the last `resetMetrics`. */
+  /** Since construction. */
   getMetrics(): PortalMetrics | undefined {
     return this.core?.metrics();
-  }
-
-  /** Time sync state is kept. */
-  resetMetrics(): void {
-    this.core?.resetMetrics();
   }
 
   // --- Driver ---------------------------------------------------------------
 
   /** Once the wasm is loaded. */
   private makeCore(): Core {
-    return (this.core ??= new Core({ role: this.role, ...this.schemas, options: this.options }));
+    return (this.core ??= new Core({ role: this.role, schema: this.schema, options: this.options }));
   }
 
   protected connected(): Core {
@@ -790,38 +743,26 @@ export class Portal {
         cb.observation?.(o);
         break;
       }
-      case 'observationDropped': {
-        const { kind: _, ...d } = e;
-        cb.observationDropped?.(d);
-        break;
-      }
       case 'keypoint': {
         const { kind: _, ...k } = e;
         cb.keypoint?.(k);
         break;
       }
+      // Only wakes `findRobotParticipant`.
       case 'timeSynced':
-        cb.timeSynced?.();
         break;
-      case 'operatorJoined':
-        cb.operatorJoined?.(e.identity);
-        break;
-      case 'operatorLeft':
-        cb.operatorLeft?.(e.identity);
+      case 'participantsChanged':
+        cb.participantsChanged?.(this.participantsOf(e.participants));
         break;
       case 'activeOperatorChanged':
         cb.activeOperatorChanged?.(e.identity);
         break;
       case 'robotChanged': {
         this.latest = new Latest();
-        const robot = e.robot && new RobotParticipant(e.robot, this);
-        this.robotState = robot ? { kind: 'ready', robot } : { kind: 'unknown' };
-        cb.robotChanged?.(robot);
+        this.robot = e.robot ? new RobotParticipant(e.robot, this) : undefined;
+        cb.robotChanged?.(this.robot ?? null);
         break;
       }
-      case 'robotRejected':
-        this.robotState = { kind: 'rejected', reason: e.reason };
-        break;
       case 'rpcResult':
         this.opWaiters.get(e.id)?.(e.result);
         this.opWaiters.delete(e.id);
@@ -938,9 +879,9 @@ function defaultFrameMetadataWorker(): Worker {
 
 /** The robot: publishes its state, and executes the active operator's actions. */
 export class Robot extends Portal {
-  /** `schema` is the robot's schema as YAML (`role: robot`): it defines everything on the wire. */
-  constructor(schema: string, options: PortalOptions = {}) {
-    super('robot', { schema }, options);
+  /** `schema` is the robot's schema as YAML: it defines everything on the wire. */
+  constructor(schema: string, options: Omit<Options, 'meta'> = {}) {
+    super('robot', options, schema);
   }
 
   /** Splits `values` into the state groups they belong to, or sends one `group`. */
@@ -964,7 +905,7 @@ export class Robot extends Portal {
 export class Remote extends Portal {
   /** `undefined` until the robot is in the room and its schema has arrived. */
   getRobotParticipant(): RobotParticipant | undefined {
-    return this.robotState.kind === 'ready' ? this.robotState.robot : undefined;
+    return this.robot;
   }
 
   /** Fires when the robot's schema arrives or changes, and when the robot leaves (`null`). */
@@ -972,20 +913,25 @@ export class Remote extends Portal {
     this.cb.robotChanged = cb;
   }
 
-  /**
-   * Waits for the robot, its schema, and the first sync with its clock.
-   * Rejects if the schema cannot be used, or on timeout.
-   */
+  /** Waits for the robot, its schema, and the first sync with its clock. Rejects on timeout. */
   async findRobotParticipant(timeoutMs = DEFAULT_TIMEOUT_MS): Promise<RobotParticipant> {
     const deadline = performance.now() + timeoutMs;
-    const state = await this.waitFor(
-      () => (this.robotState.kind === 'unknown' ? undefined : this.robotState),
+    const robot = await this.waitFor(
+      () => this.robot,
       timeoutMs,
       () => new Error('no robot in the room yet, or its schema has not arrived'),
     );
-    if (state.kind === 'rejected') throw new Error(`the robot's schema cannot be used: ${state.reason}`);
-    await this.waitTimeSynced(Math.max(0, deadline - performance.now()));
-    return state.robot;
+    await this.waitFor(
+      () => this.isTimeSynced() || undefined,
+      Math.max(0, deadline - performance.now()),
+      () => new Error(`no clock sync with the robot within ${timeoutMs} ms; is it in the room, with the same E2EE key and Portal version?`),
+    );
+    return robot;
+  }
+
+  /** Its `meta` and the RPCs it registered. `undefined` until the wasm loads. */
+  override getSchema(): ParticipantSchemaJson | undefined {
+    return super.getSchema() as ParticipantSchemaJson | undefined;
   }
 
   /** The robot's views, with this peer's own added or replacing them. */
@@ -1013,11 +959,6 @@ export class Remote extends Portal {
   onObservation(cb: (o: Observation) => void, view?: string): void {
     if (view === undefined) this.cb.observation = cb;
     else this.cb.views.set(view, cb);
-  }
-
-  /** Fires when a view skips a tick because a stream set to `drop` was stale. */
-  onObservationDropped(cb: (d: ObservationDrop) => void): void {
-    this.cb.observationDropped = cb;
   }
 
   /** Receive every state group, not only the groups a view reads. */
@@ -1050,7 +991,7 @@ export class Remote extends Portal {
 
   /** The subscribed WebRTC track, to show it in a `<video>` with `attach()`. */
   videoTrack(name: string): RemoteVideoTrack | undefined {
-    const robot = this.robotIdentity;
+    const robot = this.robot?.identity;
     const p = robot === undefined ? undefined : this.livekitRoom?.remoteParticipants.get(robot);
     return p?.getTrackPublicationByName(name)?.videoTrack as RemoteVideoTrack | undefined;
   }
@@ -1058,8 +999,8 @@ export class Remote extends Portal {
 
 /** Drives the robot: sends actions, and reads what the robot sends. */
 export class Operator extends Remote {
-  constructor(schemas: Schemas = {}, options: PortalOptions = {}) {
-    super('operator', schemas, options);
+  constructor(options: Options = {}) {
+    super('operator', options);
   }
 
   /**
@@ -1075,7 +1016,7 @@ export class Operator extends Remote {
 
 /** Sees everything in the room but never sends state or actions. */
 export class Observer extends Remote {
-  constructor(schemas: Schemas = {}, options: PortalOptions = {}) {
-    super('observer', schemas, options);
+  constructor(options: Options = {}) {
+    super('observer', options);
   }
 }

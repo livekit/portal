@@ -41,9 +41,8 @@ pub use livekit_portal_core::{
     SchemaError, StallBehavior, Video, View,
 };
 pub use peer::{Participant, Peer, RpcMethod};
-pub use remote::{Observer, Operator, Remote, RobotParticipant, Schemas};
+pub use remote::{Observer, Operator, Remote, RobotParticipant};
 pub use robot::Robot;
-pub use sinks::ObservationDrop;
 
 /// A task that stops when its handle is dropped.
 pub(crate) struct AbortOnDrop(pub tokio::task::JoinHandle<()>);

@@ -61,7 +61,7 @@ impl VideoPublisher {
         let VideoPublisherOptions { video, metrics, local_participant } = options;
         let (width, height) = video.resolution.unwrap_or((DEFAULT_WIDTH, DEFAULT_HEIGHT));
         let resolution = VideoResolution { width, height };
-        let source = NativeVideoSource::new(resolution, video.screencast);
+        let source = NativeVideoSource::new(resolution, false);
         let rtc_source = RtcVideoSource::Native(source.clone());
         let track = LocalVideoTrack::create_video_track(&video.name, rtc_source);
 
@@ -91,11 +91,7 @@ impl VideoPublisher {
             }),
             // Unset, the SDK picks `Balanced` for a source that isn't a camera or screen
             // share, which sheds frame rate as well as resolution.
-            degradation_preference: Some(if video.screencast {
-                DegradationPreference::MaintainResolution
-            } else {
-                DegradationPreference::MaintainFramerate
-            }),
+            degradation_preference: Some(DegradationPreference::MaintainFramerate),
             ..Default::default()
         };
         local_participant

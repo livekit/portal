@@ -20,7 +20,7 @@ import json
 
 import pytest
 
-from livekit.portal import CodeEnvironment, Operator, Robot
+from livekit.portal import CodeEnvironment, Observer, Operator, Robot
 from livekit.portal._code_environment import serve_mcp
 
 from .conftest import FOREVER_MS, URL, group, schema, wait_for
@@ -125,7 +125,7 @@ async def test_an_rpc_waits_its_declared_timeout(env):
 
 
 async def test_another_operators_rpcs_are_functions(env, pair):
-    policy = Operator()
+    policy = Operator(meta={"description": "Pi0 policy"})
 
     @policy.rpc
     def run_task(prompt: str) -> str:
@@ -134,14 +134,41 @@ async def test_another_operators_rpcs_are_functions(env, pair):
 
     await pair.add(policy, "policy")
     code = """
-policy = await operator.find_operator_participant("policy")
+policy = await operator.find_participant("policy")
 send_output(policy)
 print(list(operators), await operators["policy"].run_task(prompt="cup"))
 """
     described, printed = (await env.run_code(code)).outputs
-    assert described.value["identity"] == "policy"
+    assert set(described.value) == {"identity", "role", "schema"}
+    assert (described.value["identity"], described.value["role"]) == ("policy", "operator")
+    assert described.value["schema"]["meta"] == {"description": "Pi0 policy"}
     assert described.value["schema"]["rpcs"]["run_task"]["description"] == "Run a task."
     assert printed.value == "['policy'] ran:cup"
+
+
+async def test_operators_follow_joins_and_leaves_and_leave_observers_out(env, pair):
+    plain = await pair.add(Operator(), "human")
+    await pair.add(Observer(meta={"job": "record"}), "recorder")
+    code = """
+while len(operator.get_participants()) < 2:
+    await asyncio.sleep(0.02)
+for p in operator.get_participants():
+    send_output(p)
+print(list(operators), dir(operators["human"]))
+"""
+    human, recorder, printed = (await env.run_code(code)).outputs
+    assert human.value == {"identity": "human", "role": "operator", "schema": {"meta": {}, "rpcs": {}}}
+    assert recorder.value["role"] == "observer" and recorder.value["schema"]["meta"] == {"job": "record"}
+    assert printed.value == "['human'] []"
+
+    await plain.disconnect()
+    code = """
+while "human" in operators:
+    await asyncio.sleep(0.02)
+print(list(operators))
+"""
+    (printed,) = (await env.run_code(code, wait_s=10)).outputs
+    assert printed.value == "[]"
 
 
 async def test_the_code_drives_and_observes_the_robot(env, pair):

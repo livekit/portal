@@ -222,17 +222,9 @@ pub struct RobotInfo {
 pub struct ParticipantInfo {
     pub identity: PeerId,
     pub role: Role,
-    /// `None` when it declared no schema, or its schema could not be read.
-    pub schema_name: Option<String>,
-    /// Exactly as the participant wrote it.
-    pub yaml: Option<Arc<str>>,
-    pub schema: Option<Arc<ParticipantSchema>>,
-}
-
-impl ParticipantInfo {
-    pub(crate) fn bare(identity: &str, role: Role) -> Self {
-        Self { identity: identity.to_string(), role, schema_name: None, yaml: None, schema: None }
-    }
+    /// As Portal stored it for the participant. Empty when it could not be read.
+    pub yaml: Arc<str>,
+    pub schema: Arc<ParticipantSchema>,
 }
 
 #[derive(Debug)]
@@ -245,27 +237,14 @@ pub enum Event<F> {
         frame: F,
     },
     Observation(Observation<F>),
-    /// A view skipped a tick: `stream` was stale and set to `drop`.
-    ObservationDropped {
-        view: String,
-        timestamp_us: u64,
-        stream: String,
-    },
     Keypoint(Keypoint),
+    /// The first sync with the robot's clock, and each resync.
     TimeSynced,
-    OperatorJoined(PeerId),
-    OperatorLeft(PeerId),
     ActiveOperatorChanged(Option<PeerId>),
     RobotChanged(Option<Arc<RobotInfo>>),
-    RobotRejected {
-        identity: PeerId,
-        reason: String,
-    },
-    /// An operator or observer is ready to be read, or left (`None`).
-    ParticipantChanged {
-        identity: PeerId,
-        info: Option<Arc<ParticipantInfo>>,
-    },
+    /// Every operator and observer, sorted by identity, after one joined (once its schema
+    /// arrived), left, or changed its schema.
+    ParticipantsChanged(Vec<Arc<ParticipantInfo>>),
     /// Answers `perform_rpc` or `set_active_operator`.
     RpcResult {
         id: OpId,

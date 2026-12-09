@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use livekit_portal_core::keypoint::Keypoint;
 use livekit_portal_core::types::{Action, Observation, State, Telemetry, VideoFrameData};
-use livekit_portal_core::{Event, RobotInfo};
+use livekit_portal_core::{Event, ParticipantInfo, RobotInfo};
 use parking_lot::Mutex;
 use tokio::sync::watch;
 
@@ -89,21 +89,7 @@ impl<R: Clone> Latest<R> {
     }
 }
 
-/// A skipped observation: the view, its tick, and the stale stream.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ObservationDrop {
-    pub view: String,
-    pub timestamp_us: u64,
-    pub stream: String,
-}
-
-#[derive(Debug, Clone, Default)]
-pub(crate) enum RobotState {
-    #[default]
-    Unknown,
-    Ready(Arc<RobotInfo>),
-    Rejected(String),
-}
+pub(crate) type Participants = Vec<Arc<ParticipantInfo>>;
 
 pub(crate) struct Sinks {
     pub action_by_group: Latest<Action>,
@@ -111,20 +97,16 @@ pub(crate) struct Sinks {
     pub telemetry_by_sender: Latest<Telemetry>,
     pub observation_by_view: Latest<Observation>,
     pub view_callbacks: Mutex<HashMap<String, Shared<Observation>>>,
-    pub observation_dropped: Callback<ObservationDrop>,
     // Filled on the receive task, ahead of the callback, so a slow callback
     // never ages `get_video_frame`.
     pub video_latest: Mutex<HashMap<String, VideoFrameData>>,
     pub video_callbacks: Mutex<HashMap<String, Shared<VideoFrameData>>>,
     pub keypoint: Callback<Keypoint>,
-    pub time_synced: Callback<()>,
-    pub operator_joined: Callback<str>,
-    pub operator_left: Callback<str>,
     pub active_operator_changed: Callback<Option<String>>,
     pub robot_changed: Callback<Option<Arc<RobotInfo>>>,
-    pub robot: watch::Sender<RobotState>,
-    // Bumped whenever an operator or observer becomes readable or leaves.
-    pub participants: watch::Sender<u64>,
+    pub participants_changed: Callback<Participants>,
+    pub robot: watch::Sender<Option<Arc<RobotInfo>>>,
+    pub participants: watch::Sender<Participants>,
     // Counts connections. What was received in an earlier one is delivered
     // to callbacks and never kept for a getter.
     session: AtomicU64,
@@ -138,17 +120,14 @@ impl Default for Sinks {
             telemetry_by_sender: Latest::default(),
             observation_by_view: Latest::default(),
             view_callbacks: Mutex::new(HashMap::new()),
-            observation_dropped: Callback::default(),
             video_latest: Mutex::new(HashMap::new()),
             video_callbacks: Mutex::new(HashMap::new()),
             keypoint: Callback::default(),
-            time_synced: Callback::default(),
-            operator_joined: Callback::default(),
-            operator_left: Callback::default(),
             active_operator_changed: Callback::default(),
             robot_changed: Callback::default(),
-            robot: watch::channel(RobotState::Unknown).0,
-            participants: watch::channel(0).0,
+            participants_changed: Callback::default(),
+            robot: watch::channel(None).0,
+            participants: watch::channel(Vec::new()).0,
             session: AtomicU64::new(0),
         }
     }
@@ -156,7 +135,7 @@ impl Default for Sinks {
 
 impl Sinks {
     pub fn is_camera(&self, peer: &str, track: &str) -> bool {
-        matches!(&*self.robot.borrow(), RobotState::Ready(robot)
+        matches!(&*self.robot.borrow(), Some(robot)
             if robot.identity == peer && robot.schema.video(track).is_some())
     }
 
@@ -183,15 +162,11 @@ impl Sinks {
         match event {
             Event::RobotChanged(info) => {
                 self.clear_latest();
-                self.robot.send_replace(match info {
-                    Some(info) => RobotState::Ready(info.clone()),
-                    None => RobotState::Unknown,
-                });
+                self.robot.send_replace(info.clone());
             }
-            Event::RobotRejected { reason, .. } => {
-                self.robot.send_replace(RobotState::Rejected(reason.clone()));
+            Event::ParticipantsChanged(list) => {
+                self.participants.send_replace(list.clone());
             }
-            Event::ParticipantChanged { .. } => self.participants.send_modify(|n| *n += 1),
             _ => {}
         }
     }
@@ -220,10 +195,6 @@ impl Sinks {
                 }
                 self.observation_by_view.deliver(&view, observation, "observation", current);
             }
-            Event::ObservationDropped { view, timestamp_us, stream } => {
-                let drop = ObservationDrop { view, timestamp_us, stream };
-                self.observation_dropped.fire(&drop, "observation-dropped");
-            }
             Event::VideoFrame { track, frame } => {
                 let callback = self.video_callbacks.lock().get(&track).cloned();
                 if let Some(callback) = callback {
@@ -231,17 +202,15 @@ impl Sinks {
                 }
             }
             Event::Keypoint(keypoint) => self.keypoint.fire(&keypoint, "keypoint"),
-            Event::TimeSynced => self.time_synced.fire(&(), "time-synced"),
-            Event::OperatorJoined(id) => self.operator_joined.fire(&id, "operator-joined"),
-            Event::OperatorLeft(id) => self.operator_left.fire(&id, "operator-left"),
             Event::ActiveOperatorChanged(id) => {
                 self.active_operator_changed.fire(&id, "active-operator-changed")
             }
             Event::RobotChanged(info) => self.robot_changed.fire(&info, "robot-changed"),
+            Event::ParticipantsChanged(list) => {
+                self.participants_changed.fire(&list, "participants-changed")
+            }
             // Applied by `settle`.
-            Event::RobotRejected { .. }
-            | Event::ParticipantChanged { .. }
-            | Event::RpcResult { .. } => {}
+            Event::TimeSynced | Event::RpcResult { .. } => {}
         }
     }
 
@@ -304,7 +273,5 @@ mod tests {
         sinks.dispatch(Event::State(state("arm", 1)), sinks.session());
         sinks.settle(&Event::RobotChanged(None));
         assert!(sinks.state_by_group.get("arm").is_none());
-        sinks.settle(&Event::RobotRejected { identity: "robot".into(), reason: "no".into() });
-        assert!(matches!(&*sinks.robot.borrow(), RobotState::Rejected(reason) if reason == "no"));
     }
 }

@@ -15,11 +15,11 @@
 use std::sync::Arc;
 
 use livekit_portal_wire::{
-    GroupKind, RobotSchema, SchemaError, View, decode_action, decode_group, parse_track_name,
-    track_name,
+    GroupKind, Meta, ParticipantSchema, RobotSchema, Rpc, SchemaError, View, decode_action,
+    decode_group, parse_track_name, schema_name, track_name,
 };
 
-use crate::base::{Base, Call, OwnSchema, check_schema_name};
+use crate::base::{Base, Call, add_rpc, check_schema_name};
 use crate::error::{PortalError, PortalResult};
 use crate::frame::FramePayload;
 use crate::groups::{GroupSender, Pack};
@@ -53,10 +53,6 @@ struct WaitingForRobot {
 pub struct RemoteInit {
     /// `Role::Operator` or `Role::Observer`.
     pub role: Role,
-    /// A robot whose groups or fields differ from this is rejected instead of misread.
-    pub expected_yaml: Option<String>,
-    /// This peer's own schema, `meta` only: RPCs are declared in code.
-    pub own_yaml: Option<String>,
     pub options: Options,
 }
 
@@ -69,6 +65,22 @@ pub struct SendAction<'a> {
     pub now_us: u64,
 }
 
+/// An operator's or observer's own schema, as Portal stores it.
+pub(crate) struct OwnSchema {
+    pub name: String,
+    pub yaml: Arc<str>,
+    pub schema: Arc<ParticipantSchema>,
+}
+
+impl OwnSchema {
+    pub fn new(meta: Meta, rpcs: Vec<Rpc>) -> PortalResult<Self> {
+        let yaml = ParticipantSchema { meta, rpcs }.stored_yaml();
+        // Read back as every other peer will, which also checks its size.
+        let schema = Arc::new(ParticipantSchema::parse(&yaml)?);
+        Ok(Self { name: schema_name(&yaml), yaml: yaml.into(), schema })
+    }
+}
+
 /// Goes when the robot does.
 struct Live<F> {
     info: Arc<RobotInfo>,
@@ -78,15 +90,16 @@ struct Live<F> {
 
 pub struct RemoteCore<F> {
     pub(crate) base: Base<F>,
-    expected: Option<Box<RobotSchema>>,
+    pub(crate) own: OwnSchema,
     live: Option<Live<F>>,
     /// The robot and the schema name it announces.
     announced: Option<(PeerId, String)>,
-    /// A fetch in flight, or the announcement `rejected` refused.
+    /// The announcement last fetched, whether the fetch is in flight or failed: a failed one is
+    /// fetched again only once the robot announces another.
     fetching: Option<(PeerId, String)>,
-    /// That fetch's id: the answer to an earlier one is ignored.
+    /// The fetch in flight: the answer to an earlier one, such as one from before the robot
+    /// rejoined with another schema, is ignored.
     fetch_id: Option<OpId>,
-    rejected: bool,
     /// One named like a robot view replaces it.
     local_views: Vec<View>,
     /// Subscribe to every state group, not only those a view reads.
@@ -96,21 +109,17 @@ pub struct RemoteCore<F> {
 
 impl<F: FramePayload> RemoteCore<F> {
     pub fn new(init: RemoteInit) -> PortalResult<Self> {
-        let RemoteInit { role, expected_yaml, own_yaml, options } = init;
+        let RemoteInit { role, options } = init;
         if role == Role::Robot {
             return Err(PortalError::WrongRole(role));
         }
-        let expected = expected_yaml.as_deref().map(RobotSchema::parse).transpose()?.map(Box::new);
-        let mut base = Base::new(role, options);
-        base.own_schema = own_yaml.map(|yaml| OwnSchema::parse(yaml, role)).transpose()?;
         Ok(Self {
-            base,
-            expected,
+            own: OwnSchema::new(options.meta.clone(), Vec::new())?,
+            base: Base::new(role, options),
             live: None,
             announced: None,
             fetching: None,
             fetch_id: None,
-            rejected: false,
             local_views: Vec::new(),
             raw_state: false,
             waiting_for_robot: Vec::new(),
@@ -118,10 +127,27 @@ impl<F: FramePayload> RemoteCore<F> {
     }
 
     pub fn local_presence(&self) -> Presence {
-        Presence {
-            schema: self.base.own_schema.as_ref().map(|own| own.name.clone()),
-            ..Presence::local(self.base.role)
+        Presence { schema: Some(self.own.name.clone()), ..Presence::local(self.base.role) }
+    }
+
+    /// This peer's own schema: its text and parsed form.
+    pub fn own_schema(&self) -> (Arc<str>, Arc<ParticipantSchema>) {
+        (self.own.yaml.clone(), self.own.schema.clone())
+    }
+
+    /// Before the first connect only: it is added to the schema this peer stores.
+    pub fn declare_rpc(&mut self, rpc: Rpc) -> PortalResult<()> {
+        if self.base.rpcs_sealed {
+            return Err(PortalError::RpcAfterConnect);
         }
+        let rpcs = add_rpc(&self.own.schema.rpcs, rpc)?;
+        self.own = OwnSchema::new(self.own.schema.meta.clone(), rpcs)?;
+        Ok(())
+    }
+
+    fn announce_own_schema(&mut self) {
+        let (name, yaml) = (self.own.name.clone(), self.own.yaml.clone());
+        self.base.out.push(Output::DefineSchema { name, yaml });
     }
 
     pub fn robot(&self) -> Option<&Arc<RobotInfo>> {
@@ -146,7 +172,7 @@ impl<F: FramePayload> RemoteCore<F> {
             self.note_robot(peer, presence);
         }
         self.base.connect(input)?;
-        self.base.announce_own_schema();
+        self.announce_own_schema();
         Ok(self.finish())
     }
 
@@ -160,7 +186,6 @@ impl<F: FramePayload> RemoteCore<F> {
         self.drop_live();
         self.announced = None;
         self.fetching = None;
-        self.rejected = false;
         for waiting in std::mem::take(&mut self.waiting_for_robot) {
             let result = Err(RpcError::new(RPC_RECIPIENT_DISCONNECTED, "disconnected", None));
             self.base.emit(Event::RpcResult { id: waiting.id, result });
@@ -202,7 +227,7 @@ impl<F: FramePayload> RemoteCore<F> {
             Input::PresenceSet { .. } => {}
             Input::LinkRestored => {
                 self.base.link_restored();
-                self.base.announce_own_schema();
+                self.announce_own_schema();
                 if let Some(live) = &mut self.live {
                     live.sync.clear();
                 }
@@ -308,23 +333,17 @@ impl<F: FramePayload> RemoteCore<F> {
     fn finish(&mut self) -> Vec<Output<F>> {
         if self.base.roster_events.contains(&RosterEvent::RobotLeft) {
             self.announced = None;
-            // A rejected robot was never live: say it left, so its rejection is not read again.
-            if self.rejected {
-                self.base.emit(Event::RobotChanged(None));
-            }
         }
         let current = self.live.as_ref().map(|l| (&l.info.identity, &l.info.schema_name));
         let announced = self.announced.as_ref().map(|(peer, name)| (peer, name));
         if current == announced {
             self.fetching = None;
-            self.rejected = false;
         } else {
             if current.is_some() {
                 self.drop_live();
             }
             if self.fetching != self.announced {
                 self.fetching = self.announced.clone();
-                self.rejected = false;
                 self.fetch_id = None;
                 if let Some((peer, name)) = self.announced.clone() {
                     let id = self.base.next_op();
@@ -387,9 +406,10 @@ impl<F: FramePayload> RemoteCore<F> {
     fn on_schema(&mut self, id: OpId, peer: &str, name: &str, result: Result<&str, String>) {
         let wanted = self.fetching.as_ref().is_some_and(|(p, n)| p == peer && n == name)
             && self.fetch_id == Some(id);
-        if !wanted || self.rejected {
+        if !wanted {
             return;
         }
+        self.fetch_id = None;
         match result
             .map_err(PortalError::SchemaFetch)
             .and_then(|yaml| self.build_live(peer, name, yaml))
@@ -409,27 +429,13 @@ impl<F: FramePayload> RemoteCore<F> {
                 self.live = Some(live);
                 self.base.emit(Event::RobotChanged(Some(info)));
             }
-            Err(e) => {
-                log::error!("[schema] cannot use the schema of robot '{peer}': {e}");
-                // Kept as fetched, so only a new announcement fetches again.
-                self.rejected = true;
-                self.base.emit(Event::RobotRejected {
-                    identity: peer.to_string(),
-                    reason: e.to_string(),
-                });
-            }
+            Err(e) => log::error!("[schema] cannot use the schema of robot '{peer}': {e}"),
         }
     }
 
     fn build_live(&mut self, peer: &str, name: &str, yaml: &str) -> PortalResult<Live<F>> {
         check_schema_name(name, yaml).map_err(PortalError::SchemaFetch)?;
         let schema = RobotSchema::parse(yaml)?;
-        if let Some(expected) = &self.expected {
-            let differences = expected.wire_differences(&schema);
-            if !differences.is_empty() {
-                return Err(PortalError::SchemaMismatch(differences));
-            }
-        }
         let groups = schema.state.iter().map(|g| StreamSpec {
             name: g.name.clone(),
             kind: StreamKind::Group { fields: g.fields.len() },
@@ -555,9 +561,9 @@ impl<F: FramePayload> RemoteCore<F> {
         };
         for event in events {
             let event = match event {
-                SyncEvent::Dropped { view, timestamp_us, stream } => {
+                SyncEvent::Dropped { .. } => {
                     self.base.metrics.record_observation_dropped();
-                    Event::ObservationDropped { view, timestamp_us, stream }
+                    continue;
                 }
                 SyncEvent::Observation(observation) => {
                     let ViewObservation { view, timestamp_us, groups, frames } = observation;

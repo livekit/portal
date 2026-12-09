@@ -22,13 +22,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use livekit_portal::{
-    DEFAULT_RPC_TIMEOUT, Observer, Operator, Options, PortalError, Robot, RpcHandler, RpcMethod,
-    Schemas, Source, TypedValue, Values, View,
+    DEFAULT_RPC_TIMEOUT, Observer, Operator, Options, ParticipantSchema, PortalError, Robot, Role,
+    RpcHandler, RpcMethod, Source, TypedValue, Values, View,
 };
 
 const SCHEMA: &str = r#"
 version: 2
-role: robot
 meta: { description: "Test arm" }
 
 state:
@@ -250,38 +249,78 @@ async fn a_session_end_to_end() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_robot_with_another_schema_is_rejected() {
+async fn an_operator_takes_robots_with_different_schemas() {
     let Some(url) = url() else {
         return;
     };
-    let room = room("mismatch");
+    let room = room("any-robot");
+    let op = Operator::new(Options::default()).unwrap();
+    let changes = Arc::new(AtomicU64::new(0));
+    let counted = changes.clone();
+    op.on_robot_changed(move |robot| {
+        if robot.is_some() {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    op.connect(&url, &token(&room, "op")).await.unwrap();
+
+    let other = SCHEMA.replace("{ name: j1, dtype: f32 }", "{ name: j1, dtype: f64 }");
+    for (i, schema) in [SCHEMA, other.as_str()].into_iter().enumerate() {
+        let robot = Robot::new(schema, Options::default()).unwrap();
+        robot.connect(&url, &token(&room, "robot")).await.unwrap();
+        let found = op.find_robot_participant(WAIT).await.unwrap();
+        assert_eq!(found.get_raw_schema(), schema);
+        let action = values(&[("j1_cmd", 1.0f32.into()), ("j2_cmd", 2.0f32.into())]);
+        op.send_action(&action, None, None, None).unwrap();
+        robot.disconnect().await.unwrap();
+        until("the robot to be gone", || op.get_robot_participant().is_none()).await;
+        assert_eq!(changes.load(Ordering::SeqCst), i as u64 + 1);
+    }
+    op.disconnect().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_participant_is_listed_with_its_role_and_meta() {
+    let Some(url) = url() else {
+        return;
+    };
+    let room = room("participants");
     let robot = robot();
+    let lists: Arc<parking_lot::Mutex<Vec<Vec<String>>>> = Arc::default();
+    let seen = lists.clone();
+    robot.on_participants_changed(move |list| {
+        seen.lock().push(list.iter().map(|p| p.identity().to_string()).collect());
+    });
     robot.connect(&url, &token(&room, "robot")).await.unwrap();
 
-    let expected = SCHEMA.replace("{ name: j1, dtype: f32 }", "{ name: j1, dtype: f64 }");
-    let op = Operator::with_schemas(
-        Schemas { robot_schema: Some(expected.clone()), ..Default::default() },
-        Options::default(),
-    )
-    .unwrap();
+    let meta = serde_json::json!({ "description": "A policy." }).as_object().unwrap().clone();
+    let op = Operator::new(Options { meta: meta.clone(), ..Options::default() }).unwrap();
     op.connect(&url, &token(&room, "op")).await.unwrap();
-    let Err(PortalError::RobotRejected(reason)) = op.find_robot_participant(WAIT).await else {
-        panic!("the robot was not rejected");
-    };
-    println!("rejected: {reason}");
-    assert!(reason.contains("state group 'arm'"), "{reason}");
+    let observer = Observer::new(Options::default()).unwrap();
+    observer.connect(&url, &token(&room, "obs")).await.unwrap();
 
-    let expected = SCHEMA.replace("# shoulder", "# the shoulder joint");
-    let same = Operator::with_schemas(
-        Schemas { robot_schema: Some(expected.clone()), ..Default::default() },
-        Options::default(),
-    )
-    .unwrap();
-    same.connect(&url, &token(&room, "op2")).await.unwrap();
-    same.find_robot_participant(WAIT).await.unwrap();
+    let found_op = robot.find_participant("op", WAIT).await.unwrap();
+    assert_eq!((found_op.role(), &found_op.get_schema().meta), (Role::Operator, &meta));
+    let found_obs = robot.find_participant("obs", WAIT).await.unwrap();
+    assert_eq!(found_obs.role(), Role::Observer);
+    assert_eq!(**found_obs.get_schema(), ParticipantSchema::default());
+    assert_eq!(found_obs.get_raw_schema(), "# Written by Portal\nversion: 2\nmeta: {}\n");
+    let from_obs = observer.find_participant("op", WAIT).await.unwrap();
+    assert_eq!(from_obs.get_schema().meta, meta);
+    let ids: Vec<_> = robot.get_participants().iter().map(|p| p.identity().to_string()).collect();
+    assert_eq!(ids, ["obs", "op"]);
+    assert!(observer.get_participants().iter().all(|p| p.identity() != "robot"));
 
-    same.disconnect().await.unwrap();
+    let missing = robot.find_participant("nobody", Duration::from_millis(300)).await;
+    assert!(matches!(missing, Err(PortalError::NoParticipant(id)) if id == "nobody"));
+
     op.disconnect().await.unwrap();
+    until("the operator to be gone", || robot.get_participants().len() == 1).await;
+    let lists = lists.lock().clone();
+    assert_eq!(lists.last().unwrap(), &["obs"], "{lists:?}");
+    assert!(lists.iter().any(|l| l.len() == 2), "{lists:?}");
+
+    observer.disconnect().await.unwrap();
     robot.disconnect().await.unwrap();
 }
 
@@ -313,7 +352,7 @@ async fn rpcs_are_called_with_json_arguments() {
     assert_eq!(names, ["robot_home", "robot_whoami"]);
     assert_eq!(tools[1]["parameters"]["type"], "object");
 
-    let op_seen = robot.find_operator_participant("op", WAIT).await.unwrap();
+    let op_seen = robot.find_participant("op", WAIT).await.unwrap();
     let arguments = serde_json::json!({ "x": [1, 2.5] });
     assert_eq!(op_seen.call("echo", arguments.clone()).await.unwrap(), arguments);
     assert_eq!(op_seen.get_rpc_tool_schemas("")[0]["name"], "echo");
@@ -346,7 +385,7 @@ async fn control_survives_a_reconnect(full: bool) {
         // Past the reconnect and the action's max age, so only actions sent after count.
         tokio::time::sleep(Duration::from_secs(4)).await;
         until(&format!("actions after the {who} reconnected"), drive).await;
-        assert_eq!(robot.get_operator_participants().len(), 1, "after the {who} reconnected");
+        assert_eq!(robot.get_participants().len(), 1, "after the {who} reconnected");
         assert!(op.get_robot_participant().is_some(), "after the {who} reconnected");
         op.set_active_operator(Some("op".into())).await.unwrap();
     }

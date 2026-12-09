@@ -49,18 +49,34 @@ await op.findRobotParticipant(); // the robot, its schema, and clock sync
 await op.setActiveOperator(op.identity!);
 ```
 
-The API mirrors Python's v0.4 API, in camelCase. `new Robot(schemaYaml, options)`
-takes the robot's schema; `new Operator(options)` and `new Observer(options)`
-take no schema: an optional `meta` is stored as theirs, with the RPCs they
-register. Then `send*`, `on*` callbacks and `get*` latest values,
-views (`getViews`, `addView`, `removeView`), `setActiveOperator`,
-`sendKeypoint`, RPCs (`registerRpc` before `connect`, `participant.call`,
-`getRpcToolSchemas`, `performRpc`), the other operators and observers
-(`getParticipants`, `findParticipant`, `onParticipantsChanged`), `getTimeUs`
-and `getMetrics()`. See [JS in the API reference](../docs/reference/api.md#js).
+The API follows the Rust and Python API, in JS idiom: camelCase names,
+optional arguments in an options object, timeouts in milliseconds
+(`timeoutMs`). `new Robot(schemaYaml, options)` takes the robot's schema;
+`new Operator(options)` and `new Observer(options)` take no schema: an
+optional `meta` is stored as theirs, with the RPCs they register. Then `send*`,
+`on*` callbacks and `get*` latest values (`getAction(group)`, `getActions()`),
+views (`getViews`, `addView({ name, rate, include })`, `removeView`),
+`setActiveOperator`, `sendKeypoint`, RPCs (`registerRpc` before `connect`,
+`participant.call`, `getRpcToolSchemas`, `performRpc(method, payload, { destination, timeoutMs })`),
+the other operators and observers (`getParticipants`, `findParticipant`,
+`onParticipantsChanged`), `getTimeUs` and `getMetrics()`. See
+[JS in the API reference](../docs/reference/api.md#js).
+
+**Errors.** Portal throws `PortalError`, whose `kind` names the Rust
+`PortalError` variant (`NotConnected`, `NoRobot`, `TimeSyncTimeout`, ...). A
+failed call is kind `Rpc`, with the `code` and `data` it was answered with; an
+RPC handler answers with a code by throwing `RpcError`. Waits such as
+`findRobotParticipant` reject with `NotConnected` before `connect` and when
+the connection ends.
+
+**Disconnects.** When the server or the network ends the connection,
+`onDisconnected(reason)` fires with LiveKit's name for the reason, such as
+`PARTICIPANT_REMOVED`; the peer is torn down as by `disconnect()` and can
+`connect()` again.
 
 **Frames.** WebRTC tracks deliver browser `VideoFrame`s. Portal closes each
-one a few frames later; `clone()` it to keep it.
+one once the core no longer needs it and a few newer frames have arrived;
+`clone()` it to keep it.
 
 **Limits.** `livekit-client` cannot yet store or read Portal schemas in the
 room, nor tag a data track with its schema. Until it can, every browser peer
@@ -77,5 +93,6 @@ pnpm build      # wasm + TypeScript into dist/
 pnpm typecheck
 pnpm test       # the wasm binding, in Node
 pnpm exec playwright install chromium
-pnpm test:browser   # real peers in Chromium against `livekit-server --dev`
+pnpm test:browser   # real peers in Chromium against `livekit-server --dev`; scenarios
+                    # that need a connected browser peer are reported as skipped
 ```

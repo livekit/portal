@@ -11,6 +11,9 @@ pnpm install
 pnpm dev
 ```
 
+The example links `js/` and runs its built `dist/`: run `pnpm build` in `js/`
+again after pulling or editing it, or the page runs the old build.
+
 Start `robot.py` from `examples/python/basic`, mint a token for the same room
 with `canUpdateOwnMetadata` (for example `lk token create --api-key … --api-secret …
 --identity web-teleop --grant '{"roomJoin":true,"room":"portal-demo","canPublish":true,"canSubscribe":true,"canUpdateOwnMetadata":true}'`),

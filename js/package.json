@@ -1,6 +1,6 @@
 {
   "name": "@livekit/portal",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "LiveKit Portal in the browser: teleoperate robots, run remote policies and record sessions",
   "license": "Apache-2.0",
   "type": "module",

@@ -84,11 +84,12 @@ describe('wasm core', () => {
 
   it('hands the robot to the operator once its schema arrives', () => {
     const { op, out, define } = pair();
-    expect(events(out)).toContainEqual({
-      kind: 'robotChanged',
-      robot: expect.objectContaining({ identity: 'robot', schemaName: define.name, yaml: ROBOT_SCHEMA }),
+    expect(events(out).find((e) => e.kind === 'robotChanged')?.robot).toMatchObject({
+      identity: 'robot',
+      schemaName: define.name,
+      yaml: ROBOT_SCHEMA,
+      schema: { state: [{ name: 'arm', stall_behavior: 'drop' }] },
     });
-    expect(op.robot()).toMatchObject({ identity: 'robot', schema: { state: [{ name: 'arm', stall_behavior: 'drop' }] } });
     expect(op.getViews()).toEqual([{ name: 'policy', rate: 10, include: ['arm'], tick: null }]);
   });
 

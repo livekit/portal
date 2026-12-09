@@ -24,9 +24,7 @@ import {
   RpcError,
 } from '@livekit/portal';
 
-// Every scenario needs a robot, and a browser robot cannot connect until
-// livekit-client can store Portal schemas in the room (see README.md): until
-// then each one fails at the robot's connect.
+// Every scenario fails at the robot's connect until livekit-client can store schemas (README.md).
 
 declare global {
   interface Window {

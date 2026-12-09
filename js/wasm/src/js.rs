@@ -42,8 +42,8 @@ pub fn from_value<T: for<'de> Deserialize<'de>>(value: JsValue) -> Result<T, JsE
     serde_wasm_bindgen::from_value(value).map_err(|e| JsError::new(&e.to_string()))
 }
 
-/// A field value as JS spells it: `boolean` for `bool` fields, `number` otherwise.
-#[derive(Clone, Copy, Serialize, Deserialize)]
+/// `boolean` for `bool` fields, `number` otherwise.
+#[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Value {
     Bool(bool),
@@ -59,8 +59,7 @@ impl From<TypedValue> for Value {
     }
 }
 
-/// A number goes in as `F64`, which the core casts to any numeric field and
-/// to a `bool` field as 0 or 1.
+/// The core casts `F64` to any numeric field, and to a `bool` field as 0 or 1.
 impl From<Value> for TypedValue {
     fn from(v: Value) -> Self {
         match v {
@@ -70,14 +69,13 @@ impl From<Value> for TypedValue {
     }
 }
 
-/// Values as JS passes them in.
 pub type InValues = HashMap<String, Value>;
 
 pub fn typed(values: InValues) -> livekit_portal_core::Values {
     values.into_iter().map(|(k, v)| (k, v.into())).collect()
 }
 
-/// Values as the core built them, kept in its order (the schema's).
+/// Serialized in the schema's field order.
 pub struct Values(Vec<(String, Value)>);
 
 impl Serialize for Values {
@@ -127,64 +125,19 @@ impl From<RpcResult> for Result<String, RpcError> {
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum JsOutput {
-    DefineSchema {
-        name: String,
-        yaml: Arc<str>,
-    },
-    FetchSchema {
-        id: u64,
-        peer: String,
-        name: String,
-    },
-    OpenTrack {
-        track: String,
-        schema: String,
-    },
-    CloseTrack {
-        track: String,
-    },
-    PushFrame {
-        track: String,
-        timestamp_us: u64,
-        payload: ByteBuf,
-    },
-    Subscribe {
-        peer: String,
-        track: String,
-    },
-    Unsubscribe {
-        peer: String,
-        track: String,
-    },
-    /// A LiveKit data packet on `topic`.
-    SendPacket {
-        topic: &'static str,
-        payload: ByteBuf,
-        reliable: bool,
-        to: Option<String>,
-    },
-    /// The LiveKit attributes for `Output::SetPresence`.
-    SetAttributes {
-        id: Option<u64>,
-        attributes: HashMap<String, String>,
-    },
-    Rpc {
-        id: u64,
-        to: String,
-        method: String,
-        payload: String,
-        timeout_ms: Option<u32>,
-    },
-    RpcReply {
-        id: u64,
-        result: RpcResult,
-    },
-    Event {
-        event: JsEvent,
-    },
-    ScheduleWake {
-        at_us: Option<u64>,
-    },
+    DefineSchema { name: String, yaml: Arc<str> },
+    FetchSchema { id: u64, peer: String, name: String },
+    OpenTrack { track: String, schema: String },
+    CloseTrack { track: String },
+    PushFrame { track: String, timestamp_us: u64, payload: ByteBuf },
+    Subscribe { peer: String, track: String },
+    Unsubscribe { peer: String, track: String },
+    SendPacket { topic: &'static str, payload: ByteBuf, reliable: bool, to: Option<String> },
+    SetAttributes { id: Option<u64>, attributes: HashMap<String, String> },
+    Rpc { id: u64, to: String, method: String, payload: String, timeout_ms: Option<u32> },
+    RpcReply { id: u64, result: RpcResult },
+    Event { event: JsEvent },
+    ScheduleWake { at_us: Option<u64> },
 }
 
 impl From<Output<WebFrame>> for JsOutput {
@@ -228,7 +181,6 @@ pub fn outputs(out: Vec<Output<WebFrame>>) -> Result<JsValue, JsError> {
     to_value(&out)
 }
 
-/// What a call that the core answers later returns: its id, and the outputs.
 #[derive(Serialize)]
 struct Call {
     id: u64,
@@ -344,8 +296,7 @@ impl From<GroupSample> for JsGroupSample {
     }
 }
 
-/// A frame as JS sees it: a `handle` to a browser `VideoFrame` the driver
-/// holds, or rendered RGB24 `data`.
+/// A `handle` to a browser `VideoFrame` the driver holds, or rendered RGB24 `data`.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JsFrame {
@@ -388,7 +339,6 @@ fn source_name(source: Source) -> &'static str {
     }
 }
 
-/// `schema` is the parsed schema with its defaults filled in, spelled as in YAML.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JsRobot {

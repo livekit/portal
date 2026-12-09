@@ -12,7 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-/** A field value: `boolean` for `bool` fields, `number` for every other dtype. */
+import type { RpcInvocationData } from 'livekit-client';
+
+export type { RpcInvocationData };
+
+/** `boolean` for `bool` fields, `number` for every other dtype. */
 export type FieldValue = number | boolean;
 
 /** Field name to value, per the robot's schema. */
@@ -149,13 +153,6 @@ export interface Participant {
   schemaName: string | null;
   yaml: string | null;
   schema: SchemaJson | null;
-}
-
-export interface RpcInvocationData {
-  requestId: string;
-  callerIdentity: string;
-  payload: string;
-  responseTimeout: number;
 }
 
 export type RpcHandler = (data: RpcInvocationData) => Promise<string>;

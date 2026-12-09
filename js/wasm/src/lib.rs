@@ -12,10 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `livekit-portal-core` for the browser. The TypeScript driver in `js/src`
-//! owns the LiveKit room; this crate owns every decision, exactly as the
-//! native driver does. Inputs come in as plain JS values with the local time,
-//! and the core's outputs go back as plain JS objects (see `js.rs`).
+//! `livekit-portal-core` for the browser driver in `js/src`.
 //!
 //! Times cross the boundary as `number` microseconds: Unix-epoch µs stay
 //! below 2^53 for the next two centuries, so no precision is lost.

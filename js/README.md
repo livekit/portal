@@ -7,7 +7,6 @@ It is the same Portal: `livekit-portal-core` compiled to WebAssembly
 ([`wasm/`](wasm)) makes every decision (sync, clock, control handoff, wire
 format), and a thin TypeScript driver ([`src/portal.ts`](src/portal.ts))
 connects it to [`livekit-client`](https://github.com/livekit/client-sdk-js).
-See [transports](../docs/transports.md#in-the-browser) for how it maps.
 
 ## Install
 

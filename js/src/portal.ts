@@ -12,10 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// The browser driver. Every decision lives in `livekit-portal-core` (via
-// wasm); this file only maps LiveKit room events to core inputs with the
-// local time, and carries out the core's outputs as LiveKit calls. It
-// mirrors `livekit-portal/src/peer.rs`, `driver.rs` and `data.rs`.
+// Every decision lives in the wasm core; this driver feeds it LiveKit events
+// and carries out its outputs. It mirrors `livekit-portal/src/peer.rs` and `driver.rs`.
 
 import {
   ExternalE2EEKeyProvider,
@@ -71,7 +69,7 @@ export interface RpcOptions {
   responseTimeoutMs?: number;
 }
 
-// Shapes the wasm core takes and emits (js/wasm/src/core.rs, js.rs).
+// The wasm core's shapes (js/wasm/src/core.rs, js.rs).
 interface JsFrame {
   handle: number | null;
   data: Uint8Array | null;
@@ -137,10 +135,6 @@ interface WireNames {
   rpcNotConnected: number;
 }
 
-/** Floor on a wake-up's delay, so rounding never spins the loop. */
-const MIN_WAKE_DELAY_MS = 1;
-/** Browser `VideoFrame`s kept open per track for the core's sync buffer to match. */
-const FRAMES_KEPT = 8;
 const DEFAULT_TIMEOUT_MS = 10_000;
 
 let wasmReady: Promise<unknown> | undefined;
@@ -148,10 +142,7 @@ let logLevel: string | undefined;
 const loadWasm = () => (wasmReady ??= init().then(() => logLevel && setWasmLogLevel(logLevel)));
 const wire = () => wireNames() as WireNames;
 
-/**
- * Route Portal's logs at or above `level` ("error", "warn", "info", "debug",
- * "trace" or "off") to the console. Defaults to "warn"; safe to call any time.
- */
+/** Route Portal's logs at or above `level` to the console. Defaults to "warn"; safe to call any time. */
 export function setLogLevel(level: 'error' | 'warn' | 'info' | 'debug' | 'trace' | 'off'): void {
   logLevel = level;
   if (wasmReady) void wasmReady.then(() => setWasmLogLevel(level));
@@ -198,8 +189,7 @@ export class Portal {
   private session = 0;
   /** Room events reach the core only once it is connected. */
   private live = false;
-  private clock = { timeSyncSource: 'portal', clockSkewUs: 0 };
-  private frames = new FrameStore(FRAMES_KEPT);
+  private readonly frames = new FrameStore();
   private timer?: ReturnType<typeof setTimeout>;
   private wakeAtUs?: number;
   private readonly receivers = new Map<string, VideoReceiver>();
@@ -230,7 +220,8 @@ export class Portal {
   /** The token needs `canUpdateOwnMetadata`: a peer announces its role as participant attributes. */
   async connect(url: string, token: string, options: ConnectOptions = {}): Promise<void> {
     if (this.room) throw new Error('already connected');
-    const core = await this.ensureCore();
+    await loadWasm();
+    const core = (this.core ??= new Core({ role: this.role, ...this.schemas, options: this.options }));
     const missing = core.declaredRpcs().find((method) => !this.rpcHandlers.has(method));
     if (missing) throw new Error(`rpc '${missing}' is declared in the schema but has no handler registered`);
     const own = core.ownSchema() as { schema: { videos?: unknown[] } } | null;
@@ -260,9 +251,9 @@ export class Portal {
         nowUs: this.rawNowUs(),
       }) as Output[];
       this.live = true;
-      // The schema is stored before this peer announces its name, so whoever reads the name can fetch it.
-      for (const o of out) if (o.type === 'defineSchema') await this.defineSchema(o);
-      this.execute(out.filter((o) => o.type !== 'defineSchema'));
+      // The schema must be stored before this peer announces its name, so whoever reads the name can fetch it.
+      for (const o of out) if (o.type === 'defineSchema') throw schemaStoreError(o.name);
+      this.execute(out);
       await setAttributes(lp, core.connectAttributes()).catch((e: unknown) => {
         throw new Error(`the role attribute was not set (the token may be missing canUpdateOwnMetadata): ${e}`);
       });
@@ -284,7 +275,7 @@ export class Portal {
     this.live = false;
     this.session++;
     // With no room, only the events and replies are carried out.
-    if (this.core) this.execute(this.core.disconnect() as Output[]);
+    this.execute(this.core!.disconnect() as Output[]);
     const notConnected: RpcResult = { ok: null, error: { code: wire().rpcNotConnected, message: 'not connected', data: null } };
     this.opWaiters.forEach((resolve) => resolve(notConnected));
     this.opWaiters.clear();
@@ -320,7 +311,7 @@ export class Portal {
     const out = core.sendKeypoint({ type, payload, timestampUs, nowUs: this.rawNowUs() }) as Output[];
     for (const o of out) {
       // Awaited here, not queued, so a failure reaches the caller.
-      if (o.type === 'sendPacket') await this.sendPacket(this.room!.localParticipant, o);
+      if (o.type === 'sendPacket') await publish(this.room!.localParticipant, o);
       else this.execute([o]);
     }
     return core.observers();
@@ -376,19 +367,24 @@ export class Portal {
    * that announced a schema is listed once the schema has arrived. This peer excluded.
    */
   getOperatorParticipants(): Participant[] {
-    return (this.core?.participants('operator') as Participant[] | undefined) ?? [];
+    return this.participants('operator');
   }
   getObserverParticipants(): Participant[] {
-    return (this.core?.participants('observer') as Participant[] | undefined) ?? [];
+    return this.participants('observer');
   }
   /** Waits for the operator `identity` and its schema, if it announced one. */
   findOperatorParticipant(identity: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<Participant> {
-    const found = () => this.getOperatorParticipants().find((p) => p.identity === identity);
-    return this.waitFor(found, timeoutMs, () => new Error(`no operator '${identity}' in the room, or its schema has not arrived`));
+    return this.findParticipant('operator', identity, timeoutMs);
   }
   findObserverParticipant(identity: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<Participant> {
-    const found = () => this.getObserverParticipants().find((p) => p.identity === identity);
-    return this.waitFor(found, timeoutMs, () => new Error(`no observer '${identity}' in the room, or its schema has not arrived`));
+    return this.findParticipant('observer', identity, timeoutMs);
+  }
+  private participants(role: Participant['role']): Participant[] {
+    return (this.core?.participants(role) as Participant[] | undefined) ?? [];
+  }
+  private findParticipant(role: Participant['role'], identity: string, timeoutMs: number): Promise<Participant> {
+    const found = () => this.participants(role).find((p) => p.identity === identity);
+    return this.waitFor(found, timeoutMs, () => new Error(`no ${role} '${identity}' in the room, or its schema has not arrived`));
   }
 
   // --- RPC ------------------------------------------------------------------
@@ -413,6 +409,11 @@ export class Portal {
     return this.call((core, nowUs) =>
       core.performRpc({ to: opts.destination, method, payload, timeoutMs: opts.responseTimeoutMs, nowUs }),
     );
+  }
+
+  /** Asks the robot to execute `identity`'s actions; `null` drops every action. */
+  async setActiveOperator(identity: string | null): Promise<void> {
+    await this.call((core, nowUs) => core.setActiveOperator({ identity, nowUs }));
   }
 
   // --- Clock and metrics ----------------------------------------------------
@@ -450,16 +451,6 @@ export class Portal {
 
   // --- Driver ---------------------------------------------------------------
 
-  protected async ensureCore(): Promise<Core> {
-    if (this.core) return this.core;
-    await loadWasm();
-    const { e2eeKey, ...rest } = this.options;
-    const options = { ...rest, e2eeKey: typeof e2eeKey === 'string' ? new TextEncoder().encode(e2eeKey) : e2eeKey };
-    this.core = new Core({ role: this.role, ...this.schemas, options });
-    this.clock = this.core.clockOptions();
-    return this.core;
-  }
-
   protected connected(): Core {
     if (!this.core || !this.room) throw new Error('not connected');
     return this.core;
@@ -472,10 +463,9 @@ export class Portal {
     // The waiter is in place before the result can arrive.
     const result = new Promise<RpcResult>((resolve) => this.opWaiters.set(id, resolve));
     this.execute(outputs);
-    const { ok, error } = await result;
-    if (!error) return ok ?? '';
-    if (error.code === wire().rpcNoRobot) throw new Error('no robot in the room yet, or its schema has not arrived');
-    throw new RpcError(error.code, error.message, error.data ?? undefined);
+    const r = await result;
+    if (r.error?.code === wire().rpcNoRobot) throw new Error('no robot in the room yet, or its schema has not arrived');
+    return unwrap(r);
   }
 
   /** Resolves once `probe` returns a value, re-checked whenever the core reports something. */
@@ -506,21 +496,21 @@ export class Portal {
     if (!key) return undefined;
     if (!options.e2eeWorker) throw new Error('an E2EE key is set: pass ConnectOptions.e2eeWorker');
     const keyProvider = new ExternalE2EEKeyProvider();
-    const bytes = typeof key === 'string' ? new TextEncoder().encode(key) : key;
-    await keyProvider.setKey(bytes.slice().buffer);
+    const bytes = typeof key === 'string' ? new TextEncoder().encode(key) : key.slice();
+    await keyProvider.setKey(bytes.buffer);
     return { keyProvider, worker: options.e2eeWorker };
   }
 
   /** Raw local time: wall time advanced monotonically, or the host clock as is. */
   protected rawNowUs(): number {
-    const ms = this.clock.timeSyncSource === 'system' ? Date.now() : performance.timeOrigin + performance.now();
-    return Math.floor(ms * 1000) + this.clock.clockSkewUs;
+    const ms = this.options.timeSyncSource === 'system' ? Date.now() : performance.timeOrigin + performance.now();
+    return Math.floor(ms * 1000) + (this.options.clockSkewUs ?? 0);
   }
 
   /** One input at the local time, if `session` is still the current one. */
   private input(input: Input, session = this.session): void {
-    if (!this.core || !this.live || session !== this.session) return;
-    this.execute(this.core.step(input, this.rawNowUs()) as Output[]);
+    if (!this.live || session !== this.session) return;
+    this.execute(this.core!.step(input, this.rawNowUs()) as Output[]);
   }
 
   protected execute(out: Output[]): void {
@@ -552,10 +542,10 @@ export class Portal {
     const lp = room.localParticipant;
     switch (o.type) {
       case 'defineSchema':
-        this.defineSchema(o).catch((e: Error) => console.warn(`[livekit-portal] [schema] ${e.message}`));
+        console.warn(`[livekit-portal] [schema] ${schemaStoreError(o.name).message}`);
         break;
       case 'fetchSchema': {
-        // TODO: read the peer's schema blob (`get_schema` in the Rust SDK) once livekit-client can.
+        // TODO: `get_schema`, as in the Rust SDK, once livekit-client has it.
         const error = 'reading a schema from the room is not supported by livekit-client yet';
         queueMicrotask(() => this.input({ type: 'schema', id: o.id, peer: o.peer, name: o.name, yaml: null, error }, session));
         break;
@@ -585,7 +575,7 @@ export class Portal {
         break;
       }
       case 'sendPacket':
-        this.sendPacket(lp, o).catch((e) => console.warn(`[livekit-portal] [publish-failed] ${o.topic}: ${e}`));
+        publish(lp, o).catch((e) => console.warn(`[livekit-portal] [publish-failed] ${o.topic}: ${e}`));
         break;
       case 'setAttributes':
         void setAttributes(lp, o.attributes).then(
@@ -611,17 +601,11 @@ export class Portal {
     }
   }
 
-  private async defineSchema(o: { name: string }): Promise<void> {
-    // The Rust SDK stores it with `define_schema`, under `wireNames().schemaEncoding`.
-    throw new Error(`storing the schema '${o.name}' in the room is not supported by livekit-client yet`);
-  }
-
   private openTrack(lp: LocalParticipant, track: string, session: number): void {
     if (this.localData.has(track)) return;
     this.localData.set(track, null);
-    // TODO: tag the track with its schema (the output's `schema`, under
-    // `wireNames().schemaEncoding`) once livekit-client's DataTrackOptions can.
-    // Until then no Portal peer subscribes to it: the core requires the tag.
+    // TODO: tag the track with the output's `schema` once livekit-client can;
+    // until then no Portal peer subscribes to it.
     lp.publishDataTrack({ name: track }).then(
       (published) => {
         if (session === this.session && this.localData.has(track)) this.localData.set(track, published);
@@ -637,7 +621,7 @@ export class Portal {
   private dataTrackPublished(track: RemoteDataTrack): void {
     const peer = track.publisherIdentity;
     this.remoteData.set(key(peer, track.info.name), { track });
-    // TODO: pass the track's schema name once livekit-client exposes it on DataTrackInfo.
+    // TODO: pass the track's schema tag once livekit-client exposes it.
     this.input({ type: 'trackPublished', peer, track: track.info.name, schema: null });
   }
 
@@ -662,19 +646,12 @@ export class Portal {
     })();
   }
 
-  private async sendPacket(lp: LocalParticipant, o: Extract<Output, { type: 'sendPacket' }>): Promise<void> {
-    await lp.publishData(o.payload, { topic: o.topic, reliable: o.reliable, destinationIdentities: o.to ? [o.to] : undefined });
-  }
-
-  /**
-   * One timer for the core's latest wake-up. Re-armed after every fire: a
-   * timer that fires early leaves the core with nothing to do, and it does
-   * not repeat an unchanged wake-up.
-   */
+  /** Re-armed after every fire: the core does not repeat an unchanged wake-up. */
   private armWake(): void {
     clearTimeout(this.timer);
     if (this.wakeAtUs === undefined) return;
-    const delay = Math.max(MIN_WAKE_DELAY_MS, (this.wakeAtUs - this.rawNowUs()) / 1000);
+    // The 1 ms floor keeps a rounding gap between the clocks from spinning the loop.
+    const delay = Math.max(1, (this.wakeAtUs - this.rawNowUs()) / 1000);
     this.timer = setTimeout(() => {
       this.input({ type: 'wake' });
       this.armWake();
@@ -746,8 +723,6 @@ export class Portal {
       case 'robotRejected':
         this.robotState = { kind: 'rejected', reason: e.reason };
         break;
-      case 'participantChanged':
-        break;
       case 'rpcResult':
         this.opWaiters.get(e.id)?.(e.result);
         this.opWaiters.delete(e.id);
@@ -781,11 +756,7 @@ export class Portal {
           entry.reader?.abort();
           this.remoteData.delete(k);
         }
-        for (const [k, receiver] of this.receivers) {
-          if (!k.startsWith(key(p.identity, ''))) continue;
-          receiver.stop();
-          this.receivers.delete(k);
-        }
+        // Its video receivers already stopped on `TrackUnsubscribed`.
         input({ type: 'peerLeft', peer: p.identity });
       })
       .on(RoomEvent.DataTrackPublished, (track) => {
@@ -835,14 +806,25 @@ export class Portal {
     const reply = new Promise<RpcResult>((resolve) => this.rpcWaiters.set(id, resolve));
     const method = wire().setActiveOperatorRpc;
     this.input({ type: 'rpcRequest', id, method, from: data.callerIdentity, payload: data.payload });
-    return reply.then(({ ok, error }) => {
-      if (error) throw new RpcError(error.code, error.message, error.data ?? undefined);
-      return ok ?? '';
-    });
+    return reply.then(unwrap);
   };
 }
 
-/** Tolerates a lost reply when the attributes did land. */
+function unwrap({ ok, error }: RpcResult): string {
+  if (error) throw new RpcError(error.code, error.message, error.data ?? undefined);
+  return ok ?? '';
+}
+
+// TODO: `define_schema`, as in the Rust SDK, once livekit-client has it.
+function schemaStoreError(name: string): Error {
+  return new Error(`storing the schema '${name}' in the room is not supported by livekit-client yet`);
+}
+
+function publish(lp: LocalParticipant, o: Extract<Output, { type: 'sendPacket' }>): Promise<void> {
+  return lp.publishData(o.payload, { topic: o.topic, reliable: o.reliable, destinationIdentities: o.to ? [o.to] : undefined });
+}
+
+// The SDK can miss the server's reply although the attributes landed: they themselves say.
 async function setAttributes(lp: LocalParticipant, attributes: Record<string, string>): Promise<void> {
   try {
     await lp.setAttributes(attributes);
@@ -877,19 +859,10 @@ export class Robot extends Portal {
   onAction(cb: (a: Action) => void): void {
     this.cb.action = cb;
   }
-
-  /** With `null` every action is dropped. */
-  async setActiveOperator(identity: string | null): Promise<void> {
-    await this.call((core, nowUs) => core.setActiveOperator({ identity, nowUs }));
-  }
 }
 
 /** What an operator and an observer share: the robot and its streams, as seen from the room. */
 export class Remote extends Portal {
-  protected constructor(role: 'operator' | 'observer', schemas: Schemas, options: PortalOptions) {
-    super(role, schemas, options);
-  }
-
   /** `undefined` until the robot is in the room and its schema has arrived. */
   getRobotParticipant(): RobotParticipant | undefined {
     return this.robotState.kind === 'ready' ? this.robotState.robot : undefined;
@@ -912,7 +885,6 @@ export class Remote extends Portal {
       () => new Error('no robot in the room yet, or its schema has not arrived'),
     );
     if (state.kind === 'rejected') throw new Error(`the robot's schema cannot be used: ${state.reason}`);
-    if (state.kind !== 'ready') throw new Error('no robot in the room yet, or its schema has not arrived');
     await this.waitTimeSynced(Math.max(0, deadline - performance.now()));
     return state.robot;
   }
@@ -982,11 +954,6 @@ export class Remote extends Portal {
     const robot = this.robotIdentity;
     const p = robot === undefined ? undefined : this.livekitRoom?.remoteParticipants.get(robot);
     return p?.getTrackPublicationByName(name)?.videoTrack as RemoteVideoTrack | undefined;
-  }
-
-  /** Asks the robot to execute `identity`'s actions; `null` drops every action. Waits up to 1.5 s for a robot. */
-  async setActiveOperator(identity: string | null): Promise<void> {
-    await this.call((core, nowUs) => core.setActiveOperator({ identity, nowUs }));
   }
 }
 

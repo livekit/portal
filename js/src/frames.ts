@@ -14,24 +14,21 @@
 
 import type { RemoteVideoTrack } from 'livekit-client';
 
-/**
- * Browser `VideoFrame`s the core refers to by handle. Each track keeps its
- * newest `keep` frames open, which covers every frame the sync buffer can
- * still match, and closes older ones.
- */
+/** Frames kept open per track: every frame the core's sync buffer can still match. */
+const FRAMES_KEPT = 8;
+
+/** Browser `VideoFrame`s the core refers to by handle. */
 export class FrameStore {
   private nextId = 1;
   private readonly frames = new Map<number, VideoFrame>();
   private readonly perTrack = new Map<string, number[]>();
-
-  constructor(private readonly keep: number) {}
 
   add(track: string, frame: VideoFrame): number {
     const id = this.nextId++;
     this.frames.set(id, frame);
     const ids = this.perTrack.get(track) ?? [];
     ids.push(id);
-    while (ids.length > this.keep) {
+    while (ids.length > FRAMES_KEPT) {
       const old = ids.shift()!;
       this.frames.get(old)?.close();
       this.frames.delete(old);
@@ -50,8 +47,6 @@ export class FrameStore {
     this.perTrack.clear();
   }
 }
-
-export type OnFrame = (frame: VideoFrame, timestampUs: number) => void;
 
 declare class MediaStreamTrackProcessor {
   constructor(init: { track: MediaStreamTrack });
@@ -74,7 +69,7 @@ export class VideoReceiver {
 
   constructor(
     private readonly track: RemoteVideoTrack,
-    private readonly onFrame: OnFrame,
+    private readonly onFrame: (frame: VideoFrame, timestampUs: number) => void,
   ) {
     // Hand frames over as soon as they decode instead of smoothing playout.
     const receiver = track.receiver as (RTCRtpReceiver & { jitterBufferTarget?: number }) | undefined;

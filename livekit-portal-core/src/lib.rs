@@ -29,6 +29,7 @@ mod sync;
 pub mod types;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 pub use livekit_portal_wire as wire;
 pub use livekit_portal_wire::{
@@ -41,7 +42,8 @@ pub use error::{PortalError, PortalResult};
 pub use frame::FramePayload;
 pub use io::{
     Connect, Event, Input, OpId, Output, Packet, ParticipantInfo, RPC_APPLICATION_ERROR,
-    RPC_NO_ROBOT, RPC_NOT_AUTHORIZED, RobotInfo, RpcId, RpcRequest, SET_ACTIVE_OPERATOR_RPC, Step,
+    RPC_NO_ROBOT, RPC_NOT_AUTHORIZED, RobotInfo, RpcId, RpcRequest, SET_ACTIVE_OPERATOR_RPC,
+    SetActiveOperator, Step,
 };
 pub use keypoint::Keypoint;
 pub use metrics::{
@@ -63,7 +65,7 @@ pub struct PerformRpc {
     pub to: Option<PeerId>,
     pub method: String,
     pub payload: String,
-    pub timeout_ms: Option<u32>,
+    pub timeout: Option<Duration>,
     pub now_us: u64,
 }
 
@@ -134,23 +136,23 @@ impl<F: FramePayload> PortalCore<F> {
         Ok(std::mem::take(&mut base.out))
     }
 
-    /// The outcome arrives as `Event::RpcResult` for the returned id. Without `timeout_ms` the
+    /// The outcome arrives as `Event::RpcResult` for the returned id. Without `timeout` the
     /// caller waits the timeout the destination declared for `method`, if it declared one.
     pub fn perform_rpc(&mut self, input: PerformRpc) -> PortalResult<(OpId, Vec<Output<F>>)> {
-        let PerformRpc { to, method, payload, timeout_ms, now_us } = input;
+        let PerformRpc { to, method, payload, timeout, now_us } = input;
         let default = match self {
-            PortalCore::Robot(_) => self.get_active_operator(),
+            PortalCore::Robot(_) => self.active_operator(),
             PortalCore::Remote(_) => self.robot_identity(),
         };
         let to = self.base().rpc_destination(to.or(default))?;
-        let timeout_ms = timeout_ms.or_else(|| {
+        let timeout = timeout.or_else(|| {
             let rpc = self.peer_rpcs(&to).iter().find(|r| r.name == method)?;
-            Some(u32::try_from(rpc.timeout.as_millis()).unwrap_or(u32::MAX))
+            Some(rpc.timeout)
         });
         let base = self.base_mut();
         base.now_us = now_us;
         let id = base.next_op();
-        base.send_rpc(id, Call { to, method, payload, timeout_ms });
+        base.send_rpc(id, Call { to, method, payload, timeout });
         Ok((id, std::mem::take(&mut base.out)))
     }
 
@@ -178,7 +180,7 @@ impl<F: FramePayload> PortalCore<F> {
 
     /// Every operator and observer ready to be read, sorted by identity. Excludes this peer
     /// and the robot.
-    pub fn get_participants(&self) -> Vec<Arc<ParticipantInfo>> {
+    pub fn participants(&self) -> Vec<Arc<ParticipantInfo>> {
         self.base().participants()
     }
 
@@ -203,7 +205,7 @@ impl<F: FramePayload> PortalCore<F> {
         self.base().local_peer.as_deref()
     }
 
-    pub fn get_active_operator(&self) -> Option<PeerId> {
+    pub fn active_operator(&self) -> Option<PeerId> {
         self.base().roster.active_operator.clone()
     }
 
@@ -218,7 +220,7 @@ impl<F: FramePayload> PortalCore<F> {
     }
 
     /// The robot's clock, as this peer estimates it.
-    pub fn get_time_us(&mut self, raw_us: u64) -> u64 {
+    pub fn time_us(&mut self, raw_us: u64) -> u64 {
         self.base_mut().clock.now(raw_us)
     }
 
@@ -230,7 +232,7 @@ impl<F: FramePayload> PortalCore<F> {
         &self.base().metrics
     }
 
-    pub fn get_metrics(&self) -> PortalMetrics {
+    pub fn metrics(&self) -> PortalMetrics {
         let mut snapshot = self.base().metrics.snapshot();
         snapshot.time_sync = self.base().clock.metrics();
         snapshot

@@ -22,7 +22,8 @@ use livekit_portal_core::types::{
     Action, Observation, Options, Role, State, Values, VideoFrameData,
 };
 use livekit_portal_core::{
-    ParticipantSchema, PortalCore, RemoteCore, RemoteInit, RobotInfo, RobotSchema, SendAction, View,
+    ParticipantSchema, PortalCore, RemoteCore, RemoteInit, RobotInfo, RobotSchema, SendAction,
+    SetActiveOperator, View,
 };
 
 use serde_json::Value;
@@ -148,7 +149,7 @@ impl Remote {
     /// The robot's views, with this peer's own added or replacing them.
     pub fn get_views(&self) -> Vec<View> {
         self.shared
-            .with_core(|core, _| core.remote().map(|remote| remote.get_views()))
+            .with_core(|core, _| core.remote().map(|remote| remote.views()))
             .unwrap_or_default()
     }
 
@@ -226,8 +227,9 @@ impl Remote {
     /// Asks the robot to execute `identity`'s actions. With `None` the robot
     /// drops every action. Waits up to 1.5 s for a robot to ask, else `NoRobot`.
     pub async fn set_active_operator(&self, identity: Option<String>) -> PortalResult<()> {
-        let call =
-            self.shared.call(|core, now_us| core.remote()?.set_active_operator(identity, now_us));
+        let call = self.shared.call(|core, now_us| {
+            core.remote()?.set_active_operator(SetActiveOperator { identity, now_us })
+        });
         call.await.map(|_| ())
     }
 }

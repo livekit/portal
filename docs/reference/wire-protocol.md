@@ -15,7 +15,7 @@ in [`livekit-portal-wire/vectors/`](../../livekit-portal-wire/vectors).
 | State | `portal.state.<group>` | data track, one per group | robot |
 | Action | `portal.action.<group>` | data track, one per group | each operator |
 | Telemetry | `portal.telemetry` | data track | any role |
-| Video | the camera name | WebRTC video track | robot |
+| Video | the video name | WebRTC video track | robot |
 | Clock | `portal_clock` | data packet, lossy | robot answers, others ping |
 | Keypoint | `portal_keypoint` | data packet, reliable | any role |
 | Active operator | `portal.set_active_operator` | RPC | robot answers |
@@ -144,7 +144,7 @@ byte other than `0` or `1` makes the payload invalid, and it is dropped.
 
 ## Video
 
-One WebRTC video track per camera, named after the camera in the schema, with
+One WebRTC video track per entry of `videos:`, named after it, with
 the codec the schema declares: `h264`, `vp8`, `vp9`, `av1` or `h265`. There is
 no other video transport.
 
@@ -153,7 +153,7 @@ microseconds on the robot's clock. The publisher enables
 `FrameMetadataFeatures.user_timestamp` on the track. A frame without it cannot
 be placed in an observation and is skipped.
 
-Portal publishes with `max_framerate` set to twice the camera's `rate`, and
+Portal publishes with `max_framerate` set to twice the video's `rate`, and
 with simulcast off unless the schema says otherwise. Neither is required for
 interop.
 
@@ -257,7 +257,7 @@ To act as an **operator** against a Portal robot:
 2. Find the robot: the remote participant with `lk.portal.role == "robot"`.
    Read `lk.portal.schema`, fetch that blob from it and parse the yaml.
 3. Ping the robot on `portal_clock` and estimate its clock.
-4. Subscribe to its video tracks by camera name and read `user_timestamp` from
+4. Subscribe to its video tracks by name and read `user_timestamp` from
    each frame's metadata.
 5. Subscribe to the `portal.state.<group>` data tracks you need. Unpack each
    frame with the group's fields. The frame's `user_timestamp` is the sample's
@@ -276,7 +276,7 @@ To act as a **robot** against Portal operators:
 2. Store the yaml as a data blob under its schema ID and set `lk.portal.schema`
    to the name.
 3. Answer every ping on `portal_clock`.
-4. Publish one video track per camera. Enable
+4. Publish one video track per entry of `videos:`. Enable
    `FrameMetadataFeatures.user_timestamp` and stamp every frame.
 5. Publish one `portal.state.<group>` data track per state group, tagged with
    the schema ID, with timestamps from the same clock as your frames.

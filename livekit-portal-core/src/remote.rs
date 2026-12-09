@@ -19,13 +19,16 @@ use livekit_portal_wire::{
     parse_track_name, schema_name, track_name,
 };
 
-use crate::base::{Base, Call, DataFrame, SchemaReply, add_rpc, check_schema_name, listed};
+use crate::base::{
+    Base, Call, DataFrame, Published, ReceivedPacket, SchemaReply, add_rpc, check_schema_name,
+    listed,
+};
 use crate::error::{PortalError, PortalResult};
 use crate::frame::FramePayload;
 use crate::groups::{GroupSender, Pack};
 use crate::io::{
     Connect, Event, Input, OpId, Output, PEER_WAIT_US, RPC_NO_ROBOT, RPC_RECIPIENT_DISCONNECTED,
-    RobotInfo, RpcRequest, SET_ACTIVE_OPERATOR_RPC, Step,
+    RobotInfo, RpcRequest, SET_ACTIVE_OPERATOR_RPC, SetActiveOperator, Step,
 };
 use crate::metrics::{DataStream, Received};
 use crate::rpc::RpcError;
@@ -155,7 +158,7 @@ impl<F: FramePayload> RemoteCore<F> {
     }
 
     /// The robot's, with this peer's own added or replacing them.
-    pub fn get_views(&self) -> Vec<View> {
+    pub fn views(&self) -> Vec<View> {
         let Some(live) = &self.live else {
             return self.local_views.clone();
         };
@@ -206,14 +209,16 @@ impl<F: FramePayload> RemoteCore<F> {
             }
             Input::PeerLeft { peer } => self.base.peer_left(peer),
             Input::TrackPublished { peer, track, schema } => {
-                self.base.track_published(peer, track, schema)
+                self.base.track_published(Published { peer, track, schema })
             }
             Input::TrackUnpublished { peer, track } => self.base.track_unpublished(peer, track),
             Input::Frame { peer, track, timestamp_us: Some(timestamp_us), payload } => {
                 self.on_frame(DataFrame { peer, track, timestamp_us, payload })
             }
             Input::Frame { timestamp_us: None, .. } => {}
-            Input::Packet { kind, from, payload } => self.base.on_packet(kind, from, payload),
+            Input::Packet { kind, from, payload } => {
+                self.base.on_packet(ReceivedPacket { kind, from, payload })
+            }
             Input::Schema { id, peer, name, result } => {
                 let reply = SchemaReply { id, peer, name, result };
                 match self.base.is_participant_fetch(&reply) {
@@ -221,7 +226,9 @@ impl<F: FramePayload> RemoteCore<F> {
                     false => self.on_schema(reply),
                 }
             }
-            Input::VideoFrame { peer, track, frame } => self.on_video_frame(peer, track, frame),
+            Input::VideoFrame { peer, track, frame } => {
+                self.on_video_frame(ReceivedFrame { peer, track, frame })
+            }
             Input::RpcRequest(RpcRequest { id, .. }) => {
                 let result = Err(RpcError::unsupported_method());
                 self.base.out.push(Output::RpcReply { id, result });
@@ -258,7 +265,8 @@ impl<F: FramePayload> RemoteCore<F> {
         if self.base.role != Role::Operator {
             return Err(PortalError::WrongRole(self.base.role));
         }
-        let timestamp_us = self.base.stamp(timestamp_us, now_us);
+        self.base.now_us = now_us;
+        let timestamp_us = self.base.stamp(timestamp_us);
         let live = self.live.as_mut().ok_or(PortalError::NoRobot)?;
         let pack = Pack { values, only: group, timestamp_us, in_reply_to_ts_us };
         let packed = live.actions.pack(pack)?;
@@ -270,14 +278,14 @@ impl<F: FramePayload> RemoteCore<F> {
         for packed in packed {
             self.base.metrics.bump_sent(DataStream::Action);
             if let Some(sender) = &sender {
-                self.base.out.push(Output::Emit(Event::Action(Action {
+                self.base.out.push(Output::Emit(Event::Action(Arc::new(Action {
                     group: packed.group.to_string(),
                     values: to_values(packed.fields, &packed.values),
                     timestamp_us,
                     in_reply_to_ts_us,
                     sender: sender.clone(),
                     active,
-                })));
+                }))));
             }
             let track = packed.track.to_string();
             self.base.out.push(Output::PushFrame { track, timestamp_us, payload: packed.payload });
@@ -288,9 +296,9 @@ impl<F: FramePayload> RemoteCore<F> {
     /// The outcome arrives as `Event::RpcResult` for the returned id.
     pub fn set_active_operator(
         &mut self,
-        identity: Option<PeerId>,
-        now_us: u64,
+        input: SetActiveOperator,
     ) -> PortalResult<(OpId, Vec<Output<F>>)> {
+        let SetActiveOperator { identity, now_us } = input;
         self.base.now_us = now_us;
         if self.base.local_peer.is_none() {
             return Err(PortalError::NotConnected);
@@ -382,7 +390,7 @@ impl<F: FramePayload> RemoteCore<F> {
         for waiting in std::mem::take(&mut self.waiting_for_robot) {
             if let Some(to) = self.base.roster.robot.clone() {
                 let method = SET_ACTIVE_OPERATOR_RPC.to_string();
-                let call = Call { to, method, payload: waiting.payload, timeout_ms: None };
+                let call = Call { to, method, payload: waiting.payload, timeout: None };
                 self.base.send_rpc(waiting.id, call);
             } else if self.base.now_us >= waiting.deadline_us {
                 let result = Err(RpcError::new(RPC_NO_ROBOT, "no robot in the room"));
@@ -449,14 +457,14 @@ impl<F: FramePayload> RemoteCore<F> {
             max_age_us: g.max_age_us(),
             stall_behavior: g.stall_behavior,
         });
-        let cameras = schema.videos.iter().map(|v| StreamSpec {
+        let videos = schema.videos.iter().map(|v| StreamSpec {
             name: v.name.as_str().into(),
             kind: StreamKind::Video { size: v.resolution },
             period_us: v.period_us(),
             max_age_us: v.max_age_us(),
             stall_behavior: v.stall_behavior,
         });
-        let mut sync = Sync::new(groups.chain(cameras).collect());
+        let mut sync = Sync::new(groups.chain(videos).collect());
         for view in &schema.views {
             add_view(&mut sync, view);
         }
@@ -529,6 +537,10 @@ impl<F: FramePayload> RemoteCore<F> {
                     return;
                 };
                 let Ok((in_reply_to_ts_us, values)) = decode_action(&group.fields, payload) else {
+                    log::warn!(
+                        "[bad-payload] action '{}' from '{peer}' does not fit the schema",
+                        group.name
+                    );
                     return;
                 };
                 self.base.metrics.record_received(Received {
@@ -538,31 +550,31 @@ impl<F: FramePayload> RemoteCore<F> {
                     timestamp_us,
                     now_us: self.base.now_us,
                 });
-                self.base.emit(Event::Action(Action {
+                self.base.emit(Event::Action(Arc::new(Action {
                     group: group.name.clone(),
                     values: to_values(&group.fields, &values),
                     timestamp_us,
                     in_reply_to_ts_us,
                     sender: peer.to_string(),
                     active,
-                }));
+                })));
             }
         }
     }
 
-    fn on_video_frame(&mut self, peer: &str, track: &str, frame: F) {
-        // Anyone can publish a track named like a camera: only the robot's counts.
-        let is_camera =
-            |l: &&mut Live<F>| l.info.identity == peer && l.info.schema.video(track).is_some();
-        let Some(live) = self.live.as_mut().filter(is_camera) else {
+    fn on_video_frame(&mut self, received: ReceivedFrame<'_, F>) {
+        let ReceivedFrame { peer, track: video, frame } = received;
+        // Anyone can publish a track named like a video: only the robot's counts.
+        let is_robots =
+            |l: &&mut Live<F>| l.info.identity == peer && l.info.schema.video(video).is_some();
+        let Some(live) = self.live.as_mut().filter(is_robots) else {
             return;
         };
         self.base.out.push(Output::Emit(Event::VideoFrame {
-            track: track.to_string(),
+            video: video.to_string(),
             frame: frame.clone(),
         }));
-        let events =
-            live.sync.push_frame(PushFrame { camera: track, frame, now_us: self.base.now_us });
+        let events = live.sync.push_frame(PushFrame { video, frame, now_us: self.base.now_us });
         self.emit_sync(events);
     }
 
@@ -640,4 +652,10 @@ struct FetchedSchema<'a> {
     peer: &'a str,
     name: &'a str,
     yaml: &'a str,
+}
+
+struct ReceivedFrame<'a, F> {
+    peer: &'a str,
+    track: &'a str,
+    frame: F,
 }

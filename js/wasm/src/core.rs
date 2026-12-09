@@ -23,7 +23,7 @@ use livekit_portal_core::{
     ActionSubscription, Connect, DEFAULT_RPC_TIMEOUT, Input, OpId, Options, Packet, PerformRpc,
     PortalCore, Presence, RemoteCore, RemoteInit, RobotCore, RobotInit, Role, Rpc, RpcId,
     RpcRequest, SET_ACTIVE_OPERATOR_RPC, SendAction, SendKeypoint, SendState, SendTelemetry,
-    Source, Step, TimeSyncSource, View,
+    SetActiveOperator, Source, Step, TimeSyncSource, View,
 };
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
@@ -439,10 +439,10 @@ impl Core {
     #[wasm_bindgen(js_name = setActiveOperator)]
     pub fn set_active_operator(&mut self, input: JsValue) -> Result<JsValue, JsError> {
         let SetActiveOperatorInput { identity, now_us } = js::from_value(input)?;
-        let now_us = us(now_us);
+        let input = SetActiveOperator { identity, now_us: us(now_us) };
         let (id, out) = match &mut self.inner {
-            PortalCore::Robot(robot) => robot.set_active_operator(identity, now_us),
-            PortalCore::Remote(remote) => remote.set_active_operator(identity, now_us),
+            PortalCore::Robot(robot) => robot.set_active_operator(input),
+            PortalCore::Remote(remote) => remote.set_active_operator(input),
         }
         .map_err(err)?;
         js::call(id, out)
@@ -452,7 +452,8 @@ impl Core {
     #[wasm_bindgen(js_name = performRpc)]
     pub fn perform_rpc(&mut self, input: JsValue) -> Result<JsValue, JsError> {
         let PerformRpcInput { to, method, payload, timeout_ms, now_us } = js::from_value(input)?;
-        let input = PerformRpc { to, method, payload, timeout_ms, now_us: us(now_us) };
+        let timeout = timeout_ms.map(|ms| Duration::from_millis(ms.into()));
+        let input = PerformRpc { to, method, payload, timeout, now_us: us(now_us) };
         let (id, out) = self.inner.perform_rpc(input).map_err(err)?;
         js::call(id, out)
     }
@@ -475,15 +476,15 @@ impl Core {
 
     #[wasm_bindgen(js_name = getAction)]
     pub fn get_action(&mut self, now_us: f64) -> Result<JsValue, JsError> {
-        let actions = self.inner.robot().map_err(err)?.get_action(us(now_us));
+        let actions = self.inner.robot().map_err(err)?.actions(us(now_us));
         let actions: HashMap<String, JsAction> =
-            actions.into_iter().map(|(group, a)| (group, a.into())).collect();
+            actions.into_iter().map(|(group, a)| (group, Arc::unwrap_or_clone(a).into())).collect();
         js::to_value(&actions)
     }
 
     #[wasm_bindgen(js_name = getViews)]
     pub fn get_views(&mut self) -> Result<JsValue, JsError> {
-        let views = self.inner.remote().map_err(err)?.get_views();
+        let views = self.inner.remote().map_err(err)?.views();
         js::to_value(&views.iter().map(js::view).collect::<Vec<_>>())
     }
 
@@ -518,7 +519,7 @@ impl Core {
     }
 
     pub fn participants(&self) -> Result<JsValue, JsError> {
-        js::to_value(&js::participants(&self.inner.get_participants()))
+        js::to_value(&js::participants(&self.inner.participants()))
     }
 
     pub fn identity(&self) -> Option<String> {
@@ -527,7 +528,7 @@ impl Core {
 
     #[wasm_bindgen(js_name = activeOperator)]
     pub fn active_operator(&self) -> Option<String> {
-        self.inner.get_active_operator()
+        self.inner.active_operator()
     }
 
     pub fn observers(&self) -> Vec<String> {
@@ -536,7 +537,7 @@ impl Core {
 
     #[wasm_bindgen(js_name = getTimeUs)]
     pub fn get_time_us(&mut self, raw_us: f64) -> f64 {
-        self.inner.get_time_us(us(raw_us)) as f64
+        self.inner.time_us(us(raw_us)) as f64
     }
 
     #[wasm_bindgen(js_name = isTimeSynced)]
@@ -545,7 +546,7 @@ impl Core {
     }
 
     pub fn metrics(&self) -> Result<JsValue, JsError> {
-        js::to_value(&js::metrics(self.inner.get_metrics()))
+        js::to_value(&js::metrics(self.inner.metrics()))
     }
 }
 

@@ -14,6 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use livekit_portal_wire::{
     Field, ParticipantSchema, Rpc, SchemaError, TELEMETRY_TRACK, decode_group, schema_name,
@@ -63,7 +64,7 @@ pub(crate) struct Call {
     pub to: PeerId,
     pub method: String,
     pub payload: String,
-    pub timeout_ms: Option<u32>,
+    pub timeout: Option<Duration>,
 }
 
 pub(crate) struct Base<F> {
@@ -190,8 +191,9 @@ impl<F> Base<F> {
         std::mem::take(&mut self.out)
     }
 
-    pub fn stamp(&mut self, timestamp_us: Option<u64>, now_us: u64) -> u64 {
-        timestamp_us.unwrap_or_else(|| self.clock.now(now_us))
+    /// The timestamp given, else the robot's clock at `now_us`.
+    pub fn stamp(&mut self, timestamp_us: Option<u64>) -> u64 {
+        timestamp_us.unwrap_or_else(|| self.clock.now(self.now_us))
     }
 
     pub fn is_self(&self, peer: &str) -> bool {
@@ -334,7 +336,8 @@ impl<F> Base<F> {
         self.subscribed.clear();
     }
 
-    pub fn track_published(&mut self, peer: &str, track: &str, schema: Option<&str>) {
+    pub fn track_published(&mut self, published: Published<'_>) {
+        let Published { peer, track, schema } = published;
         if self.is_self(peer) {
             return;
         }
@@ -407,19 +410,33 @@ impl<F> Base<F> {
         if self.local_peer.is_none() {
             return Err(PortalError::NotConnected);
         }
-        let timestamp_us = self.stamp(timestamp_us, now_us);
+        self.now_us = now_us;
+        let timestamp_us = self.stamp(timestamp_us);
         let link = self.telemetry.as_mut().ok_or(PortalError::NoTelemetrySchema)?;
-        // Until every field has been sent once, the sample is incomplete and refused.
-        let mut merged = link.last.clone();
-        merged.extend(values.iter().map(|(name, value)| (name.clone(), *value)));
-        let pack = Pack { values: &merged, only: None, timestamp_us, in_reply_to_ts_us: None };
-        let packed = link.sender.pack(pack)?;
+        // Fields left out keep their last value. Until every field has been sent once, the
+        // sample is incomplete and refused, and a refused sample changes nothing.
+        let previous: Vec<_> = values
+            .iter()
+            .map(|(name, value)| (name, link.last.insert(name.clone(), *value)))
+            .collect();
+        let pack = Pack { values: &link.last, only: None, timestamp_us, in_reply_to_ts_us: None };
+        let packed = match link.sender.pack(pack) {
+            Ok(packed) => packed,
+            Err(e) => {
+                for (name, value) in previous {
+                    match value {
+                        Some(value) => link.last.insert(name.clone(), value),
+                        None => link.last.shift_remove(name),
+                    };
+                }
+                return Err(e);
+            }
+        };
         for packed in packed {
             self.metrics.bump_sent(DataStream::Telemetry);
             let track = packed.track.to_string();
             self.out.push(Output::PushFrame { track, timestamp_us, payload: packed.payload });
         }
-        link.last = merged;
         Ok(())
     }
 
@@ -443,7 +460,8 @@ impl<F> Base<F> {
     pub fn send_keypoint(&mut self, input: SendKeypoint<'_>) -> PortalResult<()> {
         let SendKeypoint { kind, payload, timestamp_us, now_us } = input;
         let sender = self.local_peer.clone().ok_or(PortalError::NotConnected)?;
-        let timestamp_us = self.stamp(timestamp_us, now_us);
+        self.now_us = now_us;
+        let timestamp_us = self.stamp(timestamp_us);
         self.out.push(Output::SendPacket {
             kind: Packet::Keypoint,
             payload: keypoint::encode(kind, &payload, timestamp_us),
@@ -459,7 +477,8 @@ impl<F> Base<F> {
         Ok(())
     }
 
-    pub fn on_packet(&mut self, kind: Packet, from: &str, payload: &[u8]) {
+    pub fn on_packet(&mut self, packet: ReceivedPacket<'_>) {
+        let ReceivedPacket { kind, from, payload } = packet;
         if self.is_self(from) {
             return;
         }
@@ -552,9 +571,9 @@ impl<F> Base<F> {
     }
 
     pub fn send_rpc(&mut self, id: OpId, call: Call) {
-        let Call { to, method, payload, timeout_ms } = call;
+        let Call { to, method, payload, timeout } = call;
         self.calls.insert(id);
-        self.out.push(Output::Rpc { id, to, method, payload, timeout_ms });
+        self.out.push(Output::Rpc { id, to, method, payload, timeout });
     }
 
     pub fn rpc_response(&mut self, id: OpId, result: Result<String, RpcError>) {
@@ -581,6 +600,20 @@ pub(crate) fn check_schema_name(name: &str, yaml: &str) -> Result<(), String> {
         return Err(format!("the stored text does not match its name '{name}'"));
     }
     Ok(())
+}
+
+/// A data track another peer published, with the schema it is tagged with.
+#[derive(Clone, Copy)]
+pub(crate) struct Published<'a> {
+    pub peer: &'a str,
+    pub track: &'a str,
+    pub schema: Option<&'a str>,
+}
+
+pub(crate) struct ReceivedPacket<'a> {
+    pub kind: Packet,
+    pub from: &'a str,
+    pub payload: &'a [u8],
 }
 
 /// A data track frame with its timestamp.
@@ -626,7 +659,7 @@ mod tests {
     fn a_peer_that_left_is_warned_about_again() {
         let mut base = Base::<()>::new(Role::Robot, Options::default());
         base.presence_changed("op", &Presence::local(Role::Operator));
-        base.on_packet(Packet::Keypoint, "op", b"not json");
+        base.on_packet(ReceivedPacket { kind: Packet::Keypoint, from: "op", payload: b"not json" });
         assert!(base.keypoint_warned.contains("op"));
         base.peer_left("op");
         assert!(base.keypoint_warned.is_empty());

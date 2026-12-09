@@ -158,7 +158,8 @@ impl From<Output<WebFrame>> for JsOutput {
                 id: Some(id.0),
                 attributes: presence.active_operator_attributes(),
             },
-            Output::Rpc { id, to, method, payload, timeout_ms } => {
+            Output::Rpc { id, to, method, payload, timeout } => {
+                let timeout_ms = timeout.map(|t| u32::try_from(t.as_millis()).unwrap_or(u32::MAX));
                 JsOutput::Rpc { id: id.0, to, method, payload, timeout_ms }
             }
             Output::RpcReply { id, result } => {
@@ -378,7 +379,7 @@ pub fn view(v: &View) -> serde_json::Value {
 impl From<Event<WebFrame>> for JsEvent {
     fn from(event: Event<WebFrame>) -> Self {
         match event {
-            Event::Action(a) => JsEvent::Action(a.into()),
+            Event::Action(a) => JsEvent::Action(Arc::unwrap_or_clone(a).into()),
             Event::State(s) => {
                 JsEvent::State { group: s.group, values: s.values, timestamp_us: s.timestamp_us }
             }
@@ -387,7 +388,7 @@ impl From<Event<WebFrame>> for JsEvent {
                 timestamp_us: t.timestamp_us,
                 sender: t.sender,
             },
-            Event::VideoFrame { track, frame } => JsEvent::VideoFrame { track, frame },
+            Event::VideoFrame { video, frame } => JsEvent::VideoFrame { track: video, frame },
             Event::Observation(o) => JsEvent::Observation {
                 view: o.view,
                 timestamp_us: o.timestamp_us,

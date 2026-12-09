@@ -20,7 +20,7 @@ use std::sync::Arc;
 use livekit_portal_core::error::{PortalError, PortalResult};
 use livekit_portal_core::types::{Action, Options, Values, VideoFrameData};
 use livekit_portal_core::{
-    PortalCore, RobotCore, RobotInit, RobotSchema, SendState, SendVideoFrame,
+    PortalCore, RobotCore, RobotInit, RobotSchema, SendState, SendVideoFrame, SetActiveOperator,
 };
 
 use crate::peer::Peer;
@@ -91,7 +91,7 @@ impl Robot {
         timestamp_us: Option<u64>,
     ) -> PortalResult<()> {
         let stamped = self.shared.with_core(|core, now_us| {
-            core.robot()?.send_video_frame(SendVideoFrame { track, timestamp_us, now_us })
+            core.robot()?.send_video_frame(SendVideoFrame { video: track, timestamp_us, now_us })
         })?;
         let Some(timestamp_us) = stamped else {
             return Ok(());
@@ -106,14 +106,18 @@ impl Robot {
     /// older than its `max_age` is left out, so a missing key means stop.
     pub fn get_action(&self) -> HashMap<String, Action> {
         self.shared
-            .with_core(|core, now_us| core.robot().map(|robot| robot.get_action(now_us)))
+            .with_core(|core, now_us| core.robot().map(|robot| robot.actions(now_us)))
             .unwrap_or_default()
+            .into_iter()
+            .map(|(group, action)| (group, Arc::unwrap_or_clone(action)))
+            .collect()
     }
 
     /// With `None` every action is dropped.
     pub async fn set_active_operator(&self, identity: Option<String>) -> PortalResult<()> {
-        let call =
-            self.shared.call(|core, now_us| core.robot()?.set_active_operator(identity, now_us));
+        let call = self.shared.call(|core, now_us| {
+            core.robot()?.set_active_operator(SetActiveOperator { identity, now_us })
+        });
         call.await.map(|_| ())
     }
 }

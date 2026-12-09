@@ -45,9 +45,29 @@ pub fn min_gap_us(period_us: u64) -> u64 {
     period_us.saturating_mul(4) / 5
 }
 
-/// Earlier than `last` is a new timeline, not too soon: the first clock sync steps back.
-pub fn too_soon(last: Option<u64>, gap_us: u64, ts: u64) -> bool {
-    last.is_some_and(|last| (last..last.saturating_add(gap_us)).contains(&ts))
+/// A sender's spacing of one stream to its rate.
+#[derive(Debug, Default)]
+pub struct Thinning {
+    pub gap_us: u64,
+    pub last_us: Option<u64>,
+}
+
+impl Thinning {
+    pub fn new(period_us: u64) -> Self {
+        Self { gap_us: min_gap_us(period_us), last_us: None }
+    }
+
+    /// Whether a sample stamped `timestamp_us` goes out, which it then counts as the last.
+    /// Earlier than the last is a new timeline, not too soon: the first clock sync steps back.
+    pub fn admit(&mut self, timestamp_us: u64) -> bool {
+        let too_soon = self
+            .last_us
+            .is_some_and(|last| (last..last.saturating_add(self.gap_us)).contains(&timestamp_us));
+        if !too_soon {
+            self.last_us = Some(timestamp_us);
+        }
+        !too_soon
+    }
 }
 
 /// How long a tick waits for a stream that is late.
@@ -295,7 +315,7 @@ impl<F: FramePayload> Sync<F> {
             timestamp_us: input.frame.timestamp_us(),
             payload: Payload::Frame(input.frame),
         };
-        self.push(input.camera, sample, input.now_us)
+        self.push(input.video, sample, input.now_us)
     }
 
     /// Call when local time reaches `next_deadline_us`.
@@ -520,7 +540,7 @@ pub struct PushValues<'a> {
 }
 
 pub struct PushFrame<'a, F> {
-    pub camera: &'a str,
+    pub video: &'a str,
     pub frame: F,
     pub now_us: u64,
 }
@@ -615,9 +635,9 @@ mod tests {
             })
         }
 
-        fn frame(&mut self, camera: &str, ts_ms: u64) -> Vec<SyncEvent<Frame>> {
+        fn frame(&mut self, video: &str, ts_ms: u64) -> Vec<SyncEvent<Frame>> {
             let frame = Frame { timestamp_us: ts_ms * MS, source: Source::Live };
-            self.sync.push_frame(PushFrame { camera, frame, now_us: self.now_us })
+            self.sync.push_frame(PushFrame { video, frame, now_us: self.now_us })
         }
 
         fn wake_at(&mut self, now_ms: u64) -> Vec<SyncEvent<Frame>> {

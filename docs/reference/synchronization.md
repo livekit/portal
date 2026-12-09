@@ -7,7 +7,7 @@ Views are built on operators and observers. Nothing here runs on the robot.
 
 ## The rule
 
-**An observation at time T takes, from each state group and camera in its
+**An observation at time T takes, from each state group and video in its
 view, the newest sample stamped at or before T.**
 
 - Every timestamp is on the robot's clock, so the result does not depend on
@@ -29,7 +29,7 @@ stream to show what it had at T.
 
 A view picks its timestamps from one stream, its **driver**: the one named by
 the view's `tick`, or by default the first state group in `include` (the first
-camera if the view has no state group). If the driver stops, the view stops.
+video if the view has no state group). If the driver stops, the view stops.
 
 A driver sample stamped `ts` becomes a tick when `ts` is at least 0.8 view
 periods after the last tick. T is always the timestamp of a real sample.
@@ -45,7 +45,7 @@ periods after the last tick. T is always the timestamp of a real sample.
 The 0.8 keeps a view at its rate when the driver jitters.
 
 The robot thins with the same test: a state sample or a frame is sent only if
-its timestamp is at least 0.8 periods of its group or camera after the last
+its timestamp is at least 0.8 periods of its group or video after the last
 one sent.
 
 ## Waiting
@@ -69,7 +69,7 @@ at least 150 ms, measured on the local clock. When that runs out:
 - Every stream it was still waiting for is marked stalled. Later ticks do not
   wait for a stalled stream. The mark clears when the stream delivers again.
 
-So a camera that dies delays one tick by the wait budget, not every tick.
+So a video that dies delays one tick by the wait budget, not every tick.
 
 **The rate must be honest.** The second test relies on the sender keeping its
 gap. A stream that delivers two samples closer than 0.8 of its period is
@@ -81,7 +81,7 @@ Portal's own senders never do this.
 
 Once a tick is settled, each stream's pick is checked against its
 `max_age_ms`. A sample is fresh when `T - sample timestamp <= max_age_ms`.
-The default is two periods of the group or camera.
+The default is two periods of the group or video.
 
 A stream with no fresh sample falls to its `stall_behavior`:
 
@@ -89,10 +89,10 @@ A stream with no fresh sample falls to its `stall_behavior`:
 |---|---|---|
 | `drop` | No observation for this tick. | |
 | `hold` | The old sample, with its own timestamp. | `Source.HELD` |
-| `omit` | Zeros for a group. For a camera, a magenta striped placeholder naming the camera, at the size of its last frame. | `Source.OMITTED` |
+| `omit` | Zeros for a group. For a video, a magenta striped placeholder naming the video, at the size of its last frame. | `Source.OMITTED` |
 
 - A fresh sample has `Source.LIVE`.
-- `hold` with no sample at all drops the tick. So does `omit` on a camera that
+- `hold` with no sample at all drops the tick. So does `omit` on a video that
   never delivered a frame and declares no `width` and `height`. With a declared
   size, the placeholder is built from it and has `timestamp_us == 0`.
 - `sync.observations_dropped` counts every dropped tick, for any of these

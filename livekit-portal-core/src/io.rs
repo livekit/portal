@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use livekit_portal_wire::{ParticipantSchema, RobotSchema};
 
@@ -196,7 +197,8 @@ pub enum Output<F> {
         to: PeerId,
         method: String,
         payload: String,
-        timeout_ms: Option<u32>,
+        /// `None`: LiveKit's default.
+        timeout: Option<Duration>,
     },
     /// Answers `Input::RpcRequest`.
     RpcReply {
@@ -208,6 +210,13 @@ pub enum Output<F> {
     ScheduleWake {
         at_us: Option<u64>,
     },
+}
+
+/// With `None` the pointer is cleared.
+#[derive(Debug, Clone)]
+pub struct SetActiveOperator {
+    pub identity: Option<PeerId>,
+    pub now_us: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -231,11 +240,11 @@ pub struct ParticipantInfo {
 
 #[derive(Debug)]
 pub enum Event<F> {
-    Action(Action),
+    Action(Arc<Action>),
     State(State),
     Telemetry(Telemetry),
     VideoFrame {
-        track: String,
+        video: String,
         frame: F,
     },
     Observation(Observation<F>),

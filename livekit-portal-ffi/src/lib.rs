@@ -525,7 +525,7 @@ macro_rules! portal_errors {
 portal_errors! {
     core {
         Room, AlreadyConnected, NotConnected, NoRobot, NoPeer, NoParticipant, AmbiguousPeer, Schema,
-        SchemaFile, NoTelemetrySchema, UnknownGroup, UnknownField, MissingFields, UnknownView, InvalidView, UnknownVideoTrack, WrongFrameSize,
+        SchemaFile, NoTelemetrySchema, UnknownGroup, UnknownField, MissingFields, UnknownView, InvalidView, UnknownVideo, WrongFrameSize,
         InvalidFrameDimensions, WrongRole, DtypeMismatch, RpcAfterConnect, InvalidRpc, Rpc,
         TimeSyncTimeout,
     }

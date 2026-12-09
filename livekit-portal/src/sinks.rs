@@ -187,7 +187,10 @@ impl Sinks {
     pub fn dispatch(&self, event: Event<VideoFrameData>, session: u64) {
         let current = || self.session() == session;
         match event {
-            Event::Action(action) => self.action_by_group.deliver(action, "action", current),
+            Event::Action(action) => {
+                let action = Arc::unwrap_or_clone(action);
+                self.action_by_group.deliver(action, "action", current)
+            }
             Event::State(state) => self.state_by_group.deliver(state, "state", current),
             Event::Telemetry(telemetry) => {
                 self.telemetry_by_sender.deliver(telemetry, "telemetry", current)
@@ -199,8 +202,8 @@ impl Sinks {
                 }
                 self.observation_by_view.deliver(observation, "observation", current);
             }
-            Event::VideoFrame { track, frame } => {
-                let callback = self.video_callbacks.lock().get(&track).cloned();
+            Event::VideoFrame { video, frame } => {
+                let callback = self.video_callbacks.lock().get(&video).cloned();
                 if let Some(callback) = callback {
                     fire(&callback, &frame, "video frame");
                 }

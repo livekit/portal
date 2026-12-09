@@ -75,8 +75,8 @@ pub enum PortalError {
     #[error("invalid view: {0}")]
     InvalidView(String),
 
-    #[error("unknown video track: {name}")]
-    UnknownVideoTrack { name: String },
+    #[error("unknown video: {name}")]
+    UnknownVideo { name: String },
 
     #[error("wrong frame size: expected {expected} bytes, got {got}")]
     WrongFrameSize { expected: usize, got: usize },

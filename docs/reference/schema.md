@@ -1,7 +1,7 @@
 # Schema
 
 The schema is the robot's yaml. It declares the robot's state and action
-groups, cameras, views and telemetry fields. RPCs are not in it: they are
+groups, videos, views and telemetry fields. RPCs are not in it: they are
 [declared in code](#rpcs-declared-in-code), and Portal adds them to the schema
 it stores.
 
@@ -80,11 +80,11 @@ either all groups or all bare fields.
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `version` | int | **required** | Version of the schema format. Currently `2`. Any other value is rejected. |
-| `meta` | map | `{}` | Free-form, here and on a group, field or camera. Portal carries it and never reads it. Use it for descriptions, units, limits and frames of reference. |
+| `meta` | map | `{}` | Free-form, here and on a group, field or video. Portal carries it and never reads it. Use it for descriptions, units, limits and frames of reference. |
 | `state` | list | `[]` | State groups, sent by the robot. |
 | `action` | list | `[]` | Action groups, sent by operators. |
 | `telemetry` | list | `[]` | Telemetry fields. |
-| `videos` | list | `[]` | Cameras, sent by the robot. |
+| `videos` | list | `[]` | Video streams, from cameras for instance, sent by the robot. |
 | `views` | list | one view of everything | Observations offered to every operator and observer. |
 
 An unknown key at any level is an error, and so is `rpcs`: Portal writes it.
@@ -135,7 +135,7 @@ Telemetry has no rate, is never thinned and never enters an observation.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `name` | string | **required** | The camera's name and its track name. Letters, digits, `_` and `-`, in segments separated by dots, not starting with `portal.`. Unique, and different from every state group name. |
+| `name` | string | **required** | The video's name and its track name. Letters, digits, `_` and `-`, in segments separated by dots, not starting with `portal.`. Unique, and different from every state group name. |
 | `codec` | string | **required** | `h264`, `vp8`, `vp9`, `av1` or `h265`. Lowercase. AV1 and H265 depend on both peers negotiating them. |
 | `rate` | number | `30` | Frames per second. The sender thins to it. |
 | `max_age_ms` | int | two periods | How old a frame may be in an observation. |
@@ -158,14 +158,14 @@ A view is an observation a consumer can ask for.
 |---|---|---|
 | `name` | string | **required**. Unique. |
 | `rate` | number | **required**. Observations per second. |
-| `include` | list | **required**. Names of state groups and cameras. Not empty, no duplicates. |
-| `tick` | string | The entry of `include` whose samples time the observations. Default: the first state group, or the first camera in a view of cameras. |
+| `include` | list | **required**. Names of state groups and videos. Not empty, no duplicates. |
+| `tick` | string | The entry of `include` whose samples time the observations. Default: the first state group, or the first video in a view of videos. |
 
 - **One stream sets the tick.** A view produces an observation on that
   stream's samples, thinned to the view's rate. If it stops, the view stops,
   so pick the stream the consumer cannot work without.
 - **No `views:` key.** One view named `default` holds every state group and
-  camera, at the rate of the first state group (the first camera if there is
+  video, at the rate of the first state group (the first video if there is
   no state).
 - **`views: []`.** No observations. Peers read `on_state`, after
   `set_raw_state(True)`, and `on_video_frame`.

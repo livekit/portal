@@ -254,15 +254,15 @@ impl Shared {
                     }
                 });
             }
-            Output::Rpc { id, to, method, payload, timeout_ms } => {
+            Output::Rpc { id, to, method, payload, timeout } => {
                 let mut data = PerformRpcData {
                     destination_identity: to,
                     method,
                     payload,
                     ..Default::default()
                 };
-                if let Some(ms) = timeout_ms {
-                    data.response_timeout = Duration::from_millis(ms.into());
+                if let Some(timeout) = timeout {
+                    data.response_timeout = timeout;
                 }
                 let (lp, this) = (lp(), self.this.clone());
                 tokio::spawn(async move {
@@ -439,7 +439,7 @@ pub(crate) async fn call_peer(peer: &Weak<Shared>, call: CallPeer<'_>) -> Portal
         to: Some(to.to_string()),
         method: method.to_string(),
         payload: arguments.to_string(),
-        timeout_ms: None,
+        timeout: None,
         now_us,
     };
     let reply = shared.call(|core, now_us| core.perform_rpc(input(now_us))).await?;
@@ -661,7 +661,7 @@ impl Peer {
     /// step, possibly backwards. After that it never repeats, and goes back only
     /// if the robot's clock turns out more than 1 s behind (a restarted robot).
     pub fn get_time_us(&self) -> u64 {
-        self.shared.with_core(|core, raw_us| core.get_time_us(raw_us))
+        self.shared.with_core(|core, raw_us| core.time_us(raw_us))
     }
 
     pub fn is_time_synced(&self) -> bool {
@@ -733,7 +733,7 @@ impl Peer {
 
     /// The operator whose actions the robot executes.
     pub fn get_active_operator(&self) -> Option<String> {
-        self.shared.with_core(|core, _| core.get_active_operator())
+        self.shared.with_core(|core, _| core.active_operator())
     }
 
     /// Every operator and observer in the room, sorted by identity, each listed once its
@@ -812,7 +812,7 @@ impl Peer {
             to: destination.map(str::to_string),
             method: method.to_string(),
             payload,
-            timeout_ms: response_timeout.map(millis),
+            timeout: response_timeout,
             now_us,
         };
         self.shared.call(|core, now_us| core.perform_rpc(input(now_us))).await
@@ -830,7 +830,7 @@ impl Peer {
 
     /// Since construction.
     pub fn get_metrics(&self) -> PortalMetrics {
-        self.shared.with_core(|core, _| core.get_metrics())
+        self.shared.with_core(|core, _| core.metrics())
     }
 }
 

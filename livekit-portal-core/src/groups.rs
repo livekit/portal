@@ -21,7 +21,7 @@ use livekit_portal_wire::{
 };
 
 use crate::error::{PortalError, PortalResult};
-use crate::sync::{min_gap_us, too_soon};
+use crate::sync::Thinning;
 use crate::types::{TypedValue, Values};
 
 const CLAMP_WARN_INTERVAL_US: u64 = 5_000_000;
@@ -50,8 +50,7 @@ struct Slot {
     name: String,
     track: String,
     fields: Vec<Field>,
-    min_gap_us: u64,
-    last_sent_us: Option<u64>,
+    thinning: Thinning,
     last_clamp_warn_us: Option<u64>,
 }
 
@@ -68,7 +67,7 @@ impl GroupSender {
             name: g.name.clone(),
             track: track_name(kind, &g.name),
             fields: g.fields.clone(),
-            min_gap_us: min_gap_us(g.period_us()),
+            thinning: Thinning::new(g.period_us()),
             ..Slot::default()
         });
         Self::from_slots(slots.collect(), kind == GroupKind::Action)
@@ -155,10 +154,9 @@ impl GroupSender {
             // An answer is spaced by the observation it answers, so one answer per observation
             // goes out however unevenly the answers are sent.
             let spaced_us = in_reply_to_ts_us.unwrap_or(timestamp_us);
-            if too_soon(slot.last_sent_us, slot.min_gap_us, spaced_us) {
+            if !slot.thinning.admit(spaced_us) {
                 continue;
             }
-            slot.last_sent_us = Some(spaced_us);
             let mut payload = Vec::with_capacity(8 + payload_len(&slot.fields));
             let (fields, values) = (&slot.fields[..], &row[..]);
             let clamped = match actions {

@@ -23,7 +23,7 @@ use livekit_portal_core::{
     Options, Output, ParticipantInfo, ParticipantSchema, PerformRpc, PortalCore, PortalError,
     Presence, RemoteCore, RemoteInit, RobotCore, RobotInit, RobotSchema, Role, Rpc, RpcError,
     RpcId, RpcRequest, SET_ACTIVE_OPERATOR_RPC, SendAction, SendKeypoint, SendState, SendTelemetry,
-    SendVideoFrame, Source, Step, TypedValue, Values, View,
+    SendVideoFrame, SetActiveOperator, Source, Step, TypedValue, Values, View,
 };
 
 const MS: u64 = 1_000;
@@ -567,7 +567,7 @@ impl Room {
 
     fn send_video(&mut self, robot: &str, track: &str) {
         let now_us = self.local_us(robot);
-        let input = SendVideoFrame { track, timestamp_us: None, now_us };
+        let input = SendVideoFrame { video: track, timestamp_us: None, now_us };
         let Some(timestamp_us) = self.core(robot).robot().unwrap().send_video_frame(input).unwrap()
         else {
             return;
@@ -597,8 +597,12 @@ impl Room {
         let now_us = self.local_us(from);
         let identity = identity.map(str::to_string);
         let out = match self.core(from) {
-            Core::Robot(robot) => robot.set_active_operator(identity, now_us).unwrap().1,
-            Core::Remote(remote) => remote.set_active_operator(identity, now_us).unwrap().1,
+            Core::Robot(robot) => {
+                robot.set_active_operator(SetActiveOperator { identity, now_us }).unwrap().1
+            }
+            Core::Remote(remote) => {
+                remote.set_active_operator(SetActiveOperator { identity, now_us }).unwrap().1
+            }
         };
         self.execute(from, out);
     }
@@ -656,7 +660,7 @@ fn actions(events: &[Event<Frame>]) -> Vec<livekit_portal_core::Action> {
     events
         .iter()
         .filter_map(|e| match e {
-            Event::Action(a) => Some(a.clone()),
+            Event::Action(a) => Some((**a).clone()),
             _ => None,
         })
         .collect()
@@ -777,7 +781,7 @@ fn a_held_observation_is_counted() {
         room.run_for(10 * MS);
     }
     // Which sample is held is sync.rs's; that it is counted is the core's.
-    let held = room.core("op").get_metrics().sync.held_observations_emitted;
+    let held = room.core("op").metrics().sync.held_observations_emitted;
     assert!(held > 0);
 }
 
@@ -793,7 +797,7 @@ fn the_robot_executes_only_the_active_operator() {
 
     room.set_active_operator("robot", "op");
     room.run_for(20 * MS);
-    assert_eq!(room.core("shadow").get_active_operator().as_deref(), Some("op"));
+    assert_eq!(room.core("shadow").active_operator().as_deref(), Some("op"));
     room.run_for(40 * MS);
     room.send_action("op", &action(2.0)).unwrap();
     room.send_action("shadow", &action(9.0)).unwrap();
@@ -812,15 +816,18 @@ fn pointer_writes_land_one_at_a_time_in_the_order_asked() {
         out.iter().filter(|o| matches!(o, Output::SetPresence { .. })).count()
     };
     let robot = room.core("robot").robot().unwrap();
-    let (_, claim) = robot.set_active_operator(Some("op".into()), now_us).unwrap();
-    let (_, clear) = robot.set_active_operator(None, now_us).unwrap();
+    let (_, claim) = robot
+        .set_active_operator(SetActiveOperator { identity: Some("op".into()), now_us })
+        .unwrap();
+    let (_, clear) =
+        robot.set_active_operator(SetActiveOperator { identity: None, now_us }).unwrap();
     assert_eq!((writes(&claim), writes(&clear)), (1, 0), "the second waits for the first");
     room.execute("robot", claim);
     room.execute("robot", clear);
     room.run_for(40 * MS);
 
-    assert_eq!(room.core("robot").get_active_operator(), None);
-    assert_eq!(room.core("op").get_active_operator(), None);
+    assert_eq!(room.core("robot").active_operator(), None);
+    assert_eq!(room.core("op").active_operator(), None);
     let changes: Vec<_> = room
         .events("robot")
         .into_iter()
@@ -861,7 +868,7 @@ fn a_pointer_asked_for_before_the_robot_arrives_waits_for_it() {
     room.run_for(500 * MS);
     room.robot("robot", YAML);
     room.run_for(200 * MS);
-    assert_eq!(room.core("robot").get_active_operator().as_deref(), Some("op"));
+    assert_eq!(room.core("robot").active_operator().as_deref(), Some("op"));
     assert!(
         room.events("recorder").iter().any(|e| matches!(e, Event::RpcResult { result: Ok(_), .. }))
     );
@@ -891,7 +898,7 @@ fn a_non_portal_peer_cannot_steer() {
     let request = RpcRequest { id: rpc, from: "stranger", payload: "op" };
     room.step("robot", Input::RpcRequest(request));
     room.run_for(2_000 * MS);
-    assert_eq!(room.core("robot").get_active_operator(), None);
+    assert_eq!(room.core("robot").active_operator(), None);
 }
 
 #[test]
@@ -906,7 +913,7 @@ fn a_disconnect_clears_the_pointer_and_says_so() {
             .into_iter()
             .any(|o| matches!(o, Output::Emit(Event::ActiveOperatorChanged(None))));
         assert!(cleared, "{id}");
-        assert_eq!(core.get_active_operator(), None, "{id}");
+        assert_eq!(core.active_operator(), None, "{id}");
     }
 }
 
@@ -987,7 +994,7 @@ fn own_yaml(core: &mut Core) -> String {
 
 /// Each participant `id` lists: identity, role and declared RPCs.
 fn listed(room: &mut Room, id: &str) -> Vec<(String, Role, Vec<String>)> {
-    let participants = room.core(id).get_participants();
+    let participants = room.core(id).participants();
     let rpcs = |p: &ParticipantInfo| p.schema.rpcs.iter().map(|r| r.name.clone()).collect();
     participants.iter().map(|p| (p.identity.clone(), p.role, rpcs(p))).collect()
 }
@@ -1026,7 +1033,7 @@ fn operators_and_observers_describe_themselves_to_every_peer() {
         let expected: Vec<_> = everyone.iter().filter(|(id, ..)| id != reader).cloned().collect();
         assert_eq!(listed(&mut room, reader), expected, "as {reader} sees the room");
     }
-    let policy = room.core("human").get_participants()[0].clone();
+    let policy = room.core("human").participants()[0].clone();
     assert_eq!(policy.schema.meta, policy_meta());
     assert_eq!(&*policy.yaml, stored);
     assert_eq!(policy.schema.rpcs, [rpc("run_task")]);
@@ -1056,7 +1063,7 @@ fn meta_is_stored_on_one_line_and_a_bare_peer_has_an_empty_schema() {
     room.join("bare", bare);
     room.remote("reader", Role::Observer, Options::default());
     room.run_for(100 * MS);
-    let seen = room.core("reader").get_participants()[0].clone();
+    let seen = room.core("reader").participants()[0].clone();
     assert_eq!(
         (seen.identity.as_str(), seen.role, &*seen.yaml),
         ("bare", Role::Operator, &*stored)
@@ -1104,12 +1111,12 @@ fn the_participant_list_changes_on_schema_arrival_and_leave() {
         let id = fetch.expect("a fetch");
         let answer = Input::Schema { id, peer: "policy", name: &name, result: Ok(&yaml) };
         assert_eq!(step(&mut obs, answer).1, [["policy"]]);
-        lists.push(obs.get_participants()[0].clone());
+        lists.push(obs.participants()[0].clone());
     }
     assert_eq!(lists[0].schema.meta, policy_meta());
     assert_eq!(*lists[1].schema, ParticipantSchema::default());
     assert_eq!(step(&mut obs, Input::PeerLeft { peer: "policy" }).1, [Vec::<String>::new()]);
-    assert!(obs.get_participants().is_empty());
+    assert!(obs.participants().is_empty());
 }
 
 /// A fetch the driver retried until the peer left can fail after the peer rejoined and was
@@ -1165,7 +1172,7 @@ fn a_failure_from_before_a_rejoin_does_not_stand() {
         step(&mut obs, Input::Schema { id: *id, peer, name, result });
     }
     assert!(events.iter().any(|e| matches!(e, Event::RobotChanged(Some(_)))));
-    let listed = obs.get_participants();
+    let listed = obs.participants();
     assert_eq!(listed[0].schema.rpcs, [rpc("run_task")], "listed without its schema");
 }
 
@@ -1211,7 +1218,7 @@ fn an_unusable_robot_schema_is_fetched_once_per_announcement() {
     // The robot's presence changes, its schema does not.
     room.set_active_operator("robot", "op");
     room.run_for(100 * MS);
-    assert_eq!(room.core("op").get_active_operator().as_deref(), Some("op"));
+    assert_eq!(room.core("op").active_operator().as_deref(), Some("op"));
     assert_eq!(room.fetches["robot"], 1);
 
     room.leave("robot");
@@ -1239,8 +1246,11 @@ fn a_pointer_write_pending_at_disconnect_is_answered() {
     let mut room = pair(Options::default());
     let now_us = room.now_us;
     let robot = room.core("robot").robot().unwrap();
-    let (claim, _) = robot.set_active_operator(Some("op".into()), now_us).unwrap();
-    let (clear, _) = robot.set_active_operator(None, now_us).unwrap();
+    let (claim, _) = robot
+        .set_active_operator(SetActiveOperator { identity: Some("op".into()), now_us })
+        .unwrap();
+    let (clear, _) =
+        robot.set_active_operator(SetActiveOperator { identity: None, now_us }).unwrap();
     let results: Vec<_> = robot
         .disconnect()
         .into_iter()
@@ -1371,8 +1381,12 @@ fn random_room(seed: u64) -> Room {
                 let identity = ["op1", "op2", ""][rng.below(3) as usize];
                 let identity = (!identity.is_empty()).then(|| identity.to_string());
                 let made = match room.core(&from) {
-                    Core::Robot(robot) => robot.set_active_operator(identity, now_us),
-                    Core::Remote(remote) => remote.set_active_operator(identity, now_us),
+                    Core::Robot(robot) => {
+                        robot.set_active_operator(SetActiveOperator { identity, now_us })
+                    }
+                    Core::Remote(remote) => {
+                        remote.set_active_operator(SetActiveOperator { identity, now_us })
+                    }
                 };
                 if let Ok((id, out)) = made {
                     calls.entry(from.clone()).or_default().push(id);
@@ -1388,7 +1402,7 @@ fn random_room(seed: u64) -> Room {
                     to,
                     method: method.into(),
                     payload: String::new(),
-                    timeout_ms: None,
+                    timeout: None,
                     now_us,
                 };
                 if let Ok((id, out)) = room.core(&from).perform_rpc(rpc) {
@@ -1466,7 +1480,7 @@ fn random_room(seed: u64) -> Room {
     room.run_for(5_000 * MS);
 
     let robot = room.peers.contains_key("robot");
-    let pointer = robot.then(|| room.peers["robot"].core.get_active_operator()).flatten();
+    let pointer = robot.then(|| room.peers["robot"].core.active_operator()).flatten();
     // Every peer lists every operator and observer but itself, with the meta it joined with.
     let mut remotes: Vec<_> =
         REMOTES.iter().filter(|(id, _)| room.peers.contains_key(*id)).collect();
@@ -1479,7 +1493,7 @@ fn random_room(seed: u64) -> Room {
             .collect();
         let listed: Vec<_> = peer
             .core
-            .get_participants()
+            .participants()
             .iter()
             .map(|p| (p.identity.clone(), p.role, p.schema.meta.clone()))
             .collect();
@@ -1490,7 +1504,7 @@ fn random_room(seed: u64) -> Room {
         });
         assert_eq!(
             last.unwrap_or_default(),
-            peer.core.get_participants(),
+            peer.core.participants(),
             "seed {seed}: {id} was last told of another list"
         );
     }
@@ -1525,7 +1539,7 @@ fn random_room(seed: u64) -> Room {
         );
         if robot {
             assert_eq!(
-                peer.core.get_active_operator(),
+                peer.core.active_operator(),
                 pointer,
                 "seed {seed}: {id} disagrees on the pointer"
             );
@@ -1654,7 +1668,7 @@ fn rpcs_declared_in_code_are_added_to_an_operators_schema() {
         room.remote("reader", Role::Observer, Options::default());
         room.run_for(100 * MS);
 
-        let seen = &room.core("reader").get_participants()[0];
+        let seen = &room.core("reader").participants()[0];
         assert_eq!((seen.identity.as_str(), seen.role, &*seen.yaml), ("policy", role, &*yaml));
         assert_eq!(seen.schema.rpc_tools()[0]["name"], "run_task");
     }
@@ -1694,15 +1708,15 @@ fn a_call_waits_the_timeout_its_destination_declared() {
     room.remote("op", Role::Operator, Options::default());
     room.run_for(100 * MS);
 
-    let mut timeout_of = |from: &str, to: Option<&str>, method: &str, timeout_ms| {
+    let mut timeout_of = |from: &str, to: Option<&str>, method: &str, ms: Option<u64>| {
         let now_us = room.now_us;
         let to = to.map(str::to_string);
-        let rpc =
-            PerformRpc { to, method: method.into(), payload: "{}".into(), timeout_ms, now_us };
+        let timeout = ms.map(Duration::from_millis);
+        let rpc = PerformRpc { to, method: method.into(), payload: "{}".into(), timeout, now_us };
         let (_, out) = room.core(from).perform_rpc(rpc).unwrap();
         out.iter()
             .find_map(|o| match o {
-                Output::Rpc { timeout_ms, .. } => Some(*timeout_ms),
+                Output::Rpc { timeout, .. } => Some(timeout.map(|t| t.as_millis() as u64)),
                 _ => None,
             })
             .expect("an rpc")
@@ -1742,7 +1756,7 @@ fn any_peer_with_a_role_moves_the_pointer() {
             room.point(mover, target);
             room.run_for(100 * MS);
             for peer in everyone {
-                let seen = room.core(peer).get_active_operator();
+                let seen = room.core(peer).active_operator();
                 assert_eq!(seen.as_deref(), target, "{mover} moved it, {peer} disagrees");
             }
         }
@@ -1774,11 +1788,11 @@ fn the_pointer_survives_its_operator_leaving() {
     room.run_for(50 * MS);
     room.leave("op");
     room.run_for(100 * MS);
-    assert_eq!(room.core("robot").get_active_operator().as_deref(), Some("op"));
+    assert_eq!(room.core("robot").active_operator().as_deref(), Some("op"));
 
     room.remote("op", Role::Operator, Options::default());
     room.run_for(100 * MS);
-    assert_eq!(room.core("op").get_active_operator().as_deref(), Some("op"));
+    assert_eq!(room.core("op").active_operator().as_deref(), Some("op"));
     room.events("robot");
     room.send_action("op", &action(7.0)).unwrap();
     room.run_for(20 * MS);
@@ -1791,10 +1805,10 @@ fn the_pointer_survives_its_operator_leaving() {
 fn a_token_seeds_the_robots_pointer() {
     let mut room = Room::new();
     room.enter(Joining { id: "robot", core: robot_core(YAML), active_operator: Some("op") });
-    assert_eq!(room.core("robot").get_active_operator().as_deref(), Some("op"));
+    assert_eq!(room.core("robot").active_operator().as_deref(), Some("op"));
     room.remote("op", Role::Operator, Options::default());
     room.run_for(100 * MS);
-    assert_eq!(room.core("op").get_active_operator().as_deref(), Some("op"));
+    assert_eq!(room.core("op").active_operator().as_deref(), Some("op"));
     room.send_action("op", &action(1.0)).unwrap();
     room.run_for(20 * MS);
     assert_eq!(actions(&room.events("robot")).len(), 1);
@@ -1823,13 +1837,13 @@ fn an_action_ages_out_after_its_max_age() {
         room.execute("op", out);
         room.run_for(20 * MS);
         let now_us = room.now_us;
-        let first = room.core("robot").robot().unwrap().get_action(now_us);
-        assert_eq!(!first.is_empty(), at_first, "{offset_us}");
+        let first = room.core("robot").robot().unwrap().action("arm", now_us);
+        assert_eq!(first.is_some(), at_first, "{offset_us}");
         room.run_for(100 * MS);
         let now_us = room.now_us;
-        let second = room.core("robot").robot().unwrap().get_action(now_us);
+        let second = room.core("robot").robot().unwrap().actions(now_us);
         assert_eq!(!second.is_empty(), later, "{offset_us}");
-        let stale = room.core("robot").get_metrics().transport.actions_dropped_stale;
+        let stale = room.core("robot").metrics().transport.actions_dropped_stale;
         assert_eq!(stale, u64::from(!at_first), "{offset_us}");
     }
 }
@@ -1844,14 +1858,14 @@ fn an_action_goes_when_its_sender_leaves_or_loses_control() {
         room.send_action("op", &action(1.0)).unwrap();
         room.run_for(20 * MS);
         let now_us = room.now_us;
-        assert!(!room.core("robot").robot().unwrap().get_action(now_us).is_empty());
+        assert!(!room.core("robot").robot().unwrap().actions(now_us).is_empty());
         match leaves {
             true => room.leave("op"),
             false => room.set_active_operator("robot", "shadow"),
         }
         room.run_for(20 * MS);
         let now_us = room.now_us;
-        let left = room.core("robot").robot().unwrap().get_action(now_us);
+        let left = room.core("robot").robot().unwrap().actions(now_us);
         assert!(left.is_empty(), "the sender left: {leaves}");
     }
 }
@@ -1879,13 +1893,8 @@ fn a_call_without_a_destination_goes_to_the_obvious_peer() {
             room.run_for(20 * MS);
         }
         let now_us = room.now_us;
-        let rpc = PerformRpc {
-            to: None,
-            method: "go".into(),
-            payload: "".into(),
-            timeout_ms: None,
-            now_us,
-        };
+        let rpc =
+            PerformRpc { to: None, method: "go".into(), payload: "".into(), timeout: None, now_us };
         let to = room.core("robot").perform_rpc(rpc).map(|(_, out)| {
             out.into_iter()
                 .find_map(|o| match o {
@@ -1991,6 +2000,9 @@ fn telemetry_fields_left_out_keep_their_last_value() {
     assert!(matches!(first, Err(PortalError::MissingFields { .. })), "{first:?}");
     send(&mut room, &[("volts", 12.0), ("amps", 2.0)]).unwrap();
     send(&mut room, &[("volts", 11.0)]).unwrap();
+    let refused = send(&mut room, &[("volts", 99.0), ("nope", 1.0)]);
+    assert!(matches!(refused, Err(PortalError::UnknownField { .. })), "{refused:?}");
+    send(&mut room, &[("amps", 3.0)]).unwrap();
     let heard: Vec<Values> = room
         .events("op")
         .into_iter()
@@ -2001,7 +2013,12 @@ fn telemetry_fields_left_out_keep_their_last_value() {
         .collect();
     assert_eq!(
         heard,
-        [values(&[("volts", 12.0), ("amps", 2.0)]), values(&[("volts", 11.0), ("amps", 2.0)])]
+        [
+            values(&[("volts", 12.0), ("amps", 2.0)]),
+            values(&[("volts", 11.0), ("amps", 2.0)]),
+            values(&[("volts", 11.0), ("amps", 3.0)]),
+        ],
+        "a refused sample changes nothing"
     );
 }
 
@@ -2098,7 +2115,7 @@ fn a_peers_own_views_are_checked_and_replace_the_robots_until_removed() {
     room.robot("robot", YAML);
     room.run_for(100 * MS);
     let names = |room: &mut Room| -> Vec<(String, Vec<String>)> {
-        let views = room.core("op").remote().unwrap().get_views();
+        let views = room.core("op").remote().unwrap().views();
         views.into_iter().map(|v| (v.name, v.include)).collect()
     };
     let mut robots = names(&mut room);
@@ -2124,7 +2141,7 @@ fn frames_beyond_a_cameras_rate_are_skipped() {
     let mut sent = Vec::new();
     for _ in 0..100 {
         let now_us = room.now_us;
-        let input = SendVideoFrame { track: "front", timestamp_us: None, now_us };
+        let input = SendVideoFrame { video: "front", timestamp_us: None, now_us };
         sent.extend(room.core("robot").robot().unwrap().send_video_frame(input).unwrap());
         room.run_for(10 * MS);
     }
@@ -2214,7 +2231,7 @@ fn an_explicit_timestamp_is_the_samples_own() {
     });
     assert_eq!(state_at, Some(at));
     // Too old to execute: the metric says it arrived with its own timestamp.
-    assert_eq!(room.core("robot").get_metrics().transport.actions_dropped_stale, 1);
+    assert_eq!(room.core("robot").metrics().transport.actions_dropped_stale, 1);
 }
 
 #[test]
@@ -2224,7 +2241,7 @@ fn a_clock_correction_is_not_jitter() {
     room.robot("robot", YAML);
     room.remote("op", Role::Operator, Options::default());
     room.stream("robot", 3_000 * MS);
-    let metrics = room.core("op").get_metrics();
+    let metrics = room.core("op").metrics();
     assert!(room.core("op").is_time_synced());
     assert!(metrics.transport.states_received > 100);
     assert!(metrics.rtt.pongs_received > 0);
@@ -2253,7 +2270,7 @@ fn an_answer_to_an_observation_measures_the_policys_latency() {
             room.execute("op", out);
         }
     }
-    let policy = room.core("robot").get_metrics().policy;
+    let policy = room.core("robot").metrics().policy;
     assert!(policy.correlated_received > 0);
     let p50 = policy.e2e_us_p50.expect("a latency");
     // A state's trip, the wait for the view's tick, an action's trip.
@@ -2270,7 +2287,7 @@ fn a_peer_with_no_schema_is_listed_at_once() {
     let bare = Presence { schema: None, ..Presence::local(Role::Observer) };
     room.step("reader", Input::PresenceChanged { peer: "bare", presence: bare });
     assert_eq!(participants_changed(&room.events("reader")), [["bare"]]);
-    let listed = room.core("reader").get_participants()[0].clone();
+    let listed = room.core("reader").participants()[0].clone();
     assert_eq!((listed.role, &*listed.yaml), (Role::Observer, ""));
     assert_eq!(*listed.schema, ParticipantSchema::default());
 }

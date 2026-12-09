@@ -209,7 +209,8 @@ class LiveKitRobot(Robot):
 
     def get_observation(self) -> dict[str, Any]:
         """Latest observation of ``config.view``: state fields as floats,
-        cameras as ``(H, W, 3)`` uint8 RGB. Empty until the first one."""
+        cameras as read-only ``(H, W, 3)`` uint8 RGB views over Portal's
+        memory (``.copy()`` to write). Empty until the first one."""
         if self._portal is None:
             return {}
         obs = self._portal.get_observation(self.config.view)

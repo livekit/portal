@@ -16,10 +16,9 @@ view, the newest sample stamped at or before T.**
   at its own rate.
 - Each stream keeps at least its newest 128 samples, and as many as arrive
   while a tick of its slowest view waits, up to 16384. A video also keeps at
-  most 128 MiB of frames (43 decoded 1080p frames, 14 once read as RGB), and
-  always its newest. Frames let go over that budget are counted in
-  `sync.frames_evicted`, and a view that still needed them may drop or hold
-  its tick.
+  most 128 MiB of frames (21 1080p RGB frames), and always its newest.
+  Frames let go over that budget are counted in `sync.frames_evicted`, and a
+  view that still needed them may drop or hold its tick.
 
 Streams cannot be paired by arrival: each travels on its own track, video
 arrives later than state stamped at the same instant, rates differ, and any

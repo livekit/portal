@@ -300,7 +300,7 @@ class MySink:
 |---|---|---|
 | `open` | `SessionInfo` | `session` (the room name), `identity`, `schema` (a `RobotSchema`), `raw_schema` (the robot's yaml), `time_sync_source`, `started_at_us`, `get_time_us` |
 | `write_state` | `State` | `group`, `values`, `timestamp_us`. One call per group sample |
-| `write_frame` | `str`, `VideoFrameData` | `width`, `height`, `data` (RGB24 `bytearray`, converted when first read), `timestamp_us` |
+| `write_frame` | `str`, `VideoFrameData` | `width`, `height`, `data` (RGB24, a read-only `memoryview` over Portal's memory), `timestamp_us` |
 | `write_action` | `Action` | `group`, `values`, `timestamp_us`, `sender`, `active`, `in_reply_to_ts_us` |
 | `write_keypoint` | `Keypoint` | `type`, `payload` (a `dict`), `timestamp_us`, `sender` |
 | `write_telemetry` | `Telemetry` | `values`, `timestamp_us`, `sender` |

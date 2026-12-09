@@ -161,34 +161,35 @@ def test_a_frame_is_handed_over_as_rgb_bytes():
     assert sent[1][1] is whole and sent[2][1] is whole
 
 
-def test_a_received_frame_is_converted_once_when_its_data_is_first_read():
-    reads = []
-
-    def read_rgb(out: bytearray) -> None:
-        reads.append(len(out))
-        out[:] = bytes(range(len(out)))
-
-    handle = SimpleNamespace(
-        width=lambda: 2, height=lambda: 1, timestamp_us=lambda: 7, source=lambda: Source.LIVE, read_rgb=read_rgb
-    )
-    frame = VideoFrameData._wrap(handle)
-    assert (frame.width, frame.height, frame.timestamp_us, reads) == (2, 1, 7, [])
-    assert frame.data == bytearray(range(6)) and frame.data is frame.data
-    assert reads == [6]
-
-
-def test_reading_a_frame_leaves_no_ctypes_cycle_pinning_its_buffer():
+def test_a_received_frame_is_a_read_only_view_that_keeps_its_handle_alive():
     import ctypes
 
-    size = 3 * 64 * 64
-    # As the generated FFI lends the bytearray to Rust.
-    read_rgb = lambda out: ffi._UniffiFfiConverterByMutRefBytes.lower(out)  # noqa: E731
-    handle = SimpleNamespace(
-        width=lambda: 64, height=lambda: 64, timestamp_us=lambda: 0, source=lambda: Source.LIVE, read_rgb=read_rgb
-    )
-    VideoFrameData._wrap(handle).data
-    pinned = [o for o in gc.get_objects() if isinstance(o, ctypes.Array) and len(o) == size]
-    assert pinned == []
+    rgb = (ctypes.c_uint8 * 6)(*range(6))
+
+    class Handle:
+        width = staticmethod(lambda: 2)
+        height = staticmethod(lambda: 1)
+        timestamp_us = staticmethod(lambda: 7)
+        source = staticmethod(lambda: Source.LIVE)
+        rgb_len = staticmethod(lambda: 6)
+        rgb_address = staticmethod(lambda: ctypes.addressof(rgb))
+
+    handle = Handle()
+    alive = weakref.ref(handle)
+    frame = VideoFrameData._wrap(handle)
+    del handle
+    assert (frame.width, frame.height, frame.timestamp_us) == (2, 1, 7)
+    assert frame.data.readonly and frame.data.tobytes() == bytes(range(6)) and frame.data is frame.data
+    pixels = frame_bytes_to_numpy_rgb(frame.data, 2, 1)
+    assert not pixels.flags.writeable and pixels[0, 1].tolist() == [3, 4, 5]
+    rgb[3] = 9  # The same memory, not a copy.
+    assert pixels[0, 1, 0] == 9
+
+    # Freed by refcount, with the last view or array over it.
+    del frame
+    assert alive() is not None
+    del pixels
+    assert alive() is None
 
 
 def test_frame_bytes_read_as_rows_of_rgb_pixels():

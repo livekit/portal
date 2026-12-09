@@ -14,8 +14,8 @@
 
 from __future__ import annotations
 
-import gc
-from typing import Optional, Union
+import ctypes
+from typing import Union
 
 import numpy as np
 
@@ -25,18 +25,18 @@ from . import livekit_portal_ffi as _ffi
 class VideoFrameData:
     """One frame of a video. `data` is packed RGB24 (`W*H*3` bytes).
 
-    A received frame holds Portal's decoded pixels, and converts them into a
-    `bytearray` the first time `data` is read: a frame nobody reads costs no
-    conversion and no copy.
+    A received frame's `data` is a read-only `memoryview` over Portal's own
+    memory: no copy. It, and any array over it, keeps the frame's memory
+    alive.
     """
 
-    __slots__ = ("width", "height", "timestamp_us", "source", "_data", "_handle")
+    __slots__ = ("width", "height", "timestamp_us", "source", "data")
 
     def __init__(
         self,
         width: int,
         height: int,
-        data: Union[bytes, bytearray],
+        data: Union[bytes, bytearray, memoryview],
         timestamp_us: int,
         source: _ffi.Source = _ffi.Source.LIVE,
     ) -> None:
@@ -44,8 +44,7 @@ class VideoFrameData:
         self.height = height
         self.timestamp_us = timestamp_us
         self.source = source
-        self._data: Optional[Union[bytes, bytearray]] = data
-        self._handle: Optional[_ffi.VideoFrame] = None
+        self.data = data
 
     @classmethod
     def _wrap(cls, handle: _ffi.VideoFrame) -> "VideoFrameData":
@@ -54,29 +53,8 @@ class VideoFrameData:
         frame.height = handle.height()
         frame.timestamp_us = handle.timestamp_us()
         frame.source = handle.source()
-        frame._data = None
-        frame._handle = handle
+        frame.data = _rgb_view(handle)
         return frame
-
-    @property
-    def data(self) -> Union[bytes, bytearray]:
-        """Packed RGB24. For a received frame, a `bytearray` read on first
-        access and kept; `np.frombuffer` views it without a copy."""
-        # The handle is let go only after `_data` is set, so a reader on
-        # another thread finds one or the other.
-        handle = self._handle
-        data = self._data
-        if data is not None:
-            return data
-        assert handle is not None
-        data = bytearray(self.width * self.height * 3)
-        handle.read_rgb(data)
-        # UniFFI lends the bytearray through a ctypes reference cycle that pins
-        # it until a collection; the youngest generation frees it (~20 us).
-        gc.collect(0)
-        self._data = data
-        self._handle = None
-        return data
 
     def __repr__(self) -> str:
         return (
@@ -85,12 +63,20 @@ class VideoFrameData:
         )
 
 
-def frame_bytes_to_numpy_rgb(data: Union[bytes, bytearray], width: int, height: int) -> np.ndarray:
+def _rgb_view(handle: _ffi.VideoFrame) -> memoryview:
+    """A read-only view of the frame's RGB in Rust, which Rust keeps while
+    `handle` lives and never writes. The view holds the handle: freed with
+    the last view or array over it."""
+    rgb = (ctypes.c_uint8 * handle.rgb_len()).from_address(handle.rgb_address())
+    rgb._owner = handle  # type: ignore[attr-defined]
+    return memoryview(rgb).cast("B").toreadonly()
+
+
+def frame_bytes_to_numpy_rgb(data: Union[bytes, bytearray, memoryview], width: int, height: int) -> np.ndarray:
     """`VideoFrameData.data` as a `(H, W, 3)` uint8 RGB array.
 
-    Zero-copy: the array views the input buffer. Over a received frame's
-    `bytearray` it is writable and shares its memory: copy before mutating
-    if the frame is read elsewhere too.
+    Zero-copy: the array views the input buffer. Over a received frame it is
+    read-only; `.copy()` it for an array you can write.
     """
     expected = width * height * 3
     if len(data) != expected:

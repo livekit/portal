@@ -138,7 +138,7 @@ impl TryFrom<Options> for core::Options {
     }
 }
 
-/// A received frame, passed by handle. Its pixels stay as decoded until `read_rgb`.
+/// A received frame, passed by handle. Its packed RGB24 stays in Rust, read in place.
 #[derive(Debug, uniffi::Object)]
 pub struct VideoFrame(core::VideoFrameData);
 
@@ -164,9 +164,15 @@ impl VideoFrame {
         self.0.source.into()
     }
 
-    /// Writes packed RGB24 into `out`, which must be `width * height * 3` bytes.
-    pub fn read_rgb(&self, out: &mut [u8]) -> PortalResult<()> {
-        Ok(self.0.pixels.write_rgb(out)?)
+    /// Address of the packed RGB24, `rgb_len` bytes. Valid for as long as this object lives;
+    /// never written.
+    pub fn rgb_address(&self) -> u64 {
+        self.0.data.as_ptr() as u64
+    }
+
+    /// `width * height * 3`.
+    pub fn rgb_len(&self) -> u64 {
+        self.0.data.len() as u64
     }
 }
 
@@ -1211,20 +1217,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn read_rgb_refuses_a_buffer_of_another_size() {
+    fn a_frame_exposes_the_cores_rgb_without_a_copy() {
         let frame = core::VideoFrameData {
             width: 2,
             height: 2,
-            pixels: bytes::Bytes::from(vec![9u8; 12]).into(),
+            data: bytes::Bytes::from(vec![9u8; 12]),
             timestamp_us: 1,
             source: core::Source::Live,
         };
-        let frame = VideoFrame(frame);
-        let err = frame.read_rgb(&mut [0u8; 11]).unwrap_err();
-        assert!(matches!(err, PortalError::WrongFrameSize { .. }), "{err:?}");
-        let mut out = [0u8; 12];
-        frame.read_rgb(&mut out).unwrap();
-        assert_eq!(out, [9; 12]);
+        let exposed = video_frame(&frame);
+        assert_eq!((exposed.rgb_address(), exposed.rgb_len()), (frame.data.as_ptr() as u64, 12));
     }
 
     #[test]

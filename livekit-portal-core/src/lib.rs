@@ -21,7 +21,6 @@ mod groups;
 pub mod io;
 pub mod keypoint;
 pub mod metrics;
-pub mod pixels;
 mod placeholder;
 mod remote;
 mod robot;
@@ -52,7 +51,6 @@ pub use keypoint::Keypoint;
 pub use metrics::{
     PolicyMetrics, PortalMetrics, RttMetrics, SyncMetrics, TimeSyncMetrics, TransportMetrics,
 };
-pub use pixels::{PixelSource, Pixels};
 pub use remote::{RemoteCore, RemoteInit, SendAction};
 pub use robot::{RobotCore, RobotInit, SendState, SendVideoFrame};
 pub use rpc::RpcError;

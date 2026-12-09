@@ -29,8 +29,7 @@ use crate::types::Source;
 /// slowest view waits. The ceiling bounds memory whatever the schema declares.
 const MIN_SAMPLES: usize = 128;
 const MAX_SAMPLES: usize = 16_384;
-/// A video keeps at most this many bytes of frames, and at least its newest: 43 decoded 1080p
-/// frames, 14 once read as RGB.
+/// A video keeps at most this many bytes of frames, and at least its newest: 21 1080p RGB frames.
 /// Beyond it the oldest go, and a view whose next tick could still read them may drop or hold it.
 pub const MAX_VIDEO_BYTES: usize = 128 << 20;
 const MIN_WAIT_BUDGET_US: u64 = 150_000;
@@ -153,6 +152,8 @@ struct Stream<F> {
     spec: StreamSpec,
     /// Ascending by timestamp.
     samples: VecDeque<Sample<F>>,
+    /// Of the frames in `samples`.
+    bytes: usize,
     /// Two samples came closer than `min_gap_us`, so "not due yet" can no longer be trusted.
     irregular: bool,
     /// Samples in a row at the declared spacing since then. Enough of them earn the trust back.
@@ -171,13 +172,20 @@ impl<F: FramePayload> Stream<F> {
         self.samples.back().map(|s| s.timestamp_us)
     }
 
-    /// Counted afresh: a frame grows once its pixels are read as RGB.
-    fn bytes(&self) -> usize {
-        self.samples.iter().map(Sample::size_bytes).sum()
+    fn push(&mut self, sample: Sample<F>) {
+        self.bytes += sample.size_bytes();
+        self.samples.push_back(sample);
+    }
+
+    fn pop_front(&mut self) {
+        if let Some(sample) = self.samples.pop_front() {
+            self.bytes -= sample.size_bytes();
+        }
     }
 
     fn reset(&mut self) {
         self.samples.clear();
+        self.bytes = 0;
         self.irregular = false;
         self.regular_run = 0;
         self.stalled = false;
@@ -222,6 +230,7 @@ impl<F: FramePayload> Sync<F> {
             .map(|spec| Stream {
                 spec,
                 samples: VecDeque::new(),
+                bytes: 0,
                 irregular: false,
                 regular_run: 0,
                 stalled: false,
@@ -373,13 +382,11 @@ impl<F: FramePayload> Sync<F> {
             }
         }
         stream.stalled = false;
-        let is_frame = matches!(sample.payload, Payload::Frame(_));
-        stream.samples.push_back(sample);
+        stream.push(sample);
         if stream.samples.len() > stream.capacity {
-            stream.samples.pop_front();
+            stream.pop_front();
         }
-        let mut bytes = if is_frame { stream.bytes() } else { 0 };
-        while bytes > MAX_VIDEO_BYTES && stream.samples.len() > 1 {
+        while stream.bytes > MAX_VIDEO_BYTES && stream.samples.len() > 1 {
             if !stream.evicting {
                 stream.evicting = true;
                 log::warn!(
@@ -388,10 +395,7 @@ impl<F: FramePayload> Sync<F> {
                     MAX_VIDEO_BYTES >> 20
                 );
             }
-            let Some(evicted) = stream.samples.pop_front() else {
-                break;
-            };
-            bytes -= evicted.size_bytes();
+            stream.pop_front();
             events.push(SyncEvent::FrameEvicted { video: stream.spec.name.clone() });
         }
 
@@ -522,7 +526,7 @@ impl<F: FramePayload> Sync<F> {
                 .unwrap_or(u64::MAX);
             let stream = &mut self.streams[i];
             while stream.samples.get(1).is_some_and(|s| s.timestamp_us <= bound_us) {
-                stream.samples.pop_front();
+                stream.pop_front();
             }
         }
     }
@@ -582,14 +586,9 @@ mod tests {
     /// A raw 1080p frame.
     const FRAME_BYTES: usize = 1920 * 1080 * 3;
 
-    thread_local! {
-        /// Every frame's size, in `FRAME_BYTES`: frames grow while held, as when read as RGB.
-        static FRAME_SIZE: std::cell::Cell<usize> = const { std::cell::Cell::new(1) };
-    }
-
     impl FramePayload for Frame {
         fn size_bytes(&self) -> usize {
-            FRAME_BYTES * FRAME_SIZE.get()
+            FRAME_BYTES
         }
 
         fn timestamp_us(&self) -> u64 {
@@ -1024,13 +1023,8 @@ mod tests {
         }
         let front = &rig.sync.streams[1];
         assert_eq!(front.samples.len(), MAX_VIDEO_BYTES / FRAME_BYTES);
-        assert_eq!(front.bytes(), front.samples.len() * FRAME_BYTES);
+        assert_eq!(front.bytes, front.samples.len() * FRAME_BYTES);
         assert_eq!(evicted, 60 - front.samples.len());
-
-        // Frames held grow, and the next push counts them as they are now.
-        FRAME_SIZE.set(2);
-        rig.frame("front", 1000 + 60 * 33);
-        assert_eq!(rig.sync.streams[1].samples.len(), MAX_VIDEO_BYTES / (2 * FRAME_BYTES));
     }
 
     #[test]

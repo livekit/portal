@@ -24,14 +24,13 @@ pub mod rpc;
 mod sinks;
 mod video;
 
-pub use livekit_portal_core::{error, keypoint, metrics, pixels, session, types, wire};
+pub use livekit_portal_core::{error, keypoint, metrics, session, types, wire};
 
 pub use livekit_portal_core::error::{PortalError, PortalResult};
 pub use livekit_portal_core::keypoint::Keypoint;
 pub use livekit_portal_core::metrics::{
     PolicyMetrics, PortalMetrics, RttMetrics, SyncMetrics, TimeSyncMetrics, TransportMetrics,
 };
-pub use livekit_portal_core::pixels::Pixels;
 pub use livekit_portal_core::types::{
     Action, ActionSubscription, GroupSample, Observation, Options, Role, Source, State, Telemetry,
     TimeSyncSource, TypedValue, Values, VideoFrameData,

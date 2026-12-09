@@ -452,13 +452,51 @@ class CodeEnvironment:
 
     def get_tools(self) -> List[Any]:
         """The four tools as LiveKit Agents function tools. Each returns its
-        result as JSON text, images base64-encoded. Needs `livekit-agents`."""
-        from . import _function_tools
+        result as JSON text. Images go into the agent's chat as a user message
+        the model can see, since a tool's result can only be text. Needs
+        `livekit-agents`."""
+        try:
+            from livekit.agents import RunContext, function_tool
+        except ImportError as e:
+            raise ImportError(
+                "this builds LiveKit Agents tools: install `livekit-agents`, or use "
+                "get_tool_schemas() and call_tool() with another framework"
+            ) from e
 
-        async def call(name: str, arguments: Dict[str, Any]) -> str:
-            return json.dumps((await self.call_tool(name, arguments)).to_json())
+        def tool(name: str) -> Any:
+            async def run(raw_arguments: Dict[str, Any], context: RunContext = None) -> str:  # type: ignore[assignment]
+                result = await self.call_tool(name, raw_arguments)
+                if context is None:
+                    return json.dumps(result.to_json())
+                return await _show_images(result, context)
 
-        return _function_tools(TOOL_SCHEMAS, call, "get_tool_schemas() and call_tool()")
+            # Resolved types, so LiveKit Agents finds the context: this module's are strings.
+            run.__annotations__ = {"raw_arguments": Dict[str, Any], "context": RunContext, "return": str}
+            return run
+
+        return [function_tool(tool(spec["name"]), raw_schema=spec) for spec in TOOL_SCHEMAS]
+
+
+async def _show_images(result: RunResult, context: Any) -> str:
+    """The result as JSON text, each image replaced by a note pointing to a
+    user message added to the agent's chat that holds the images."""
+    from livekit.agents.llm import ImageContent
+
+    items, content = [], []
+    for output in result.outputs:
+        if output.type != "image":
+            items.append(output.to_json())
+            continue
+        label = f"image {len(content) // 2 + 1}: {output.name or 'frame'} ts={output.ts}"
+        encoded = base64.b64encode(output.data or b"").decode("ascii")
+        content += [label, ImageContent(image=f"data:{output.mime};base64,{encoded}")]
+        items.append({"type": "image", "name": output.name, "ts": output.ts, "shown": label})
+    if content:
+        agent = context.session.current_agent
+        chat = agent.chat_ctx.copy()
+        chat.add_message(role="user", content=["Images from the code environment:", *content])
+        await agent.update_chat_ctx(chat)
+    return json.dumps({"outputs": items, "running": result.running})
 
 
 def _mcp_content(result: RunResult) -> List[Dict[str, Any]]:

@@ -552,6 +552,10 @@ livekit-portal code-env --url ... --token ...   # the same tools over MCP, on st
 | `get_outputs(wait_s=30)` | What a run that is still going has pushed since the last read. Each output goes to one reader. |
 | `interrupt()` | Stops the run, and any task a run started that is still going. Variables are kept. |
 
+A tool's result is text. With `get_tools()`, camera frames go into the agent's chat as
+images in a user message, and the result names each one. Over MCP, they are image content.
+`call_tool()` returns them as `Output` with `data`.
+
 | In the code | |
 |---|---|
 | `operator` | A connected `Operator`. |

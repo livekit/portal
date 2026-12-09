@@ -118,7 +118,7 @@ Robot only.
 
 ```text
 robot.send_state(values, *, group=None, timestamp_us=None)
-robot.send_video_frame(track_name, frame, width=None, height=None, timestamp_us=None)
+robot.send_video_frame(video, frame, width=None, height=None, timestamp_us=None)
 ```
 
 - `values` is one flat dict and may span several groups. Each group whose
@@ -155,7 +155,7 @@ short: a slow callback delays the ones queued behind it.
 |---|---|---|
 | `on_observation(cb, *, view=None)` | `get_observation(view=None)` | `Observation` of that view. Without `view`, the callback gets every view and the accessor the first view. |
 | `on_state(cb)` | `get_state(group)` | `State`: every sample of every group, as it arrives. |
-| `on_video_frame(track_name, cb)` | `get_video_frame(track_name)` | `cb(track_name, VideoFrameData)`, as it arrives. |
+| `on_video_frame(video, cb)` | `get_video_frame(video)` | `cb(video, VideoFrameData)`, as it arrives. |
 
 `on_state` and `on_video_frame` are raw streams outside any view. Use
 `on_observation` when frames and state must agree. How an observation is built

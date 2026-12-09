@@ -279,7 +279,7 @@ def read_archive(path: "str | os.PathLike[str]", view: Optional[str] = None) -> 
     (text,) = _texts(schema_chunk.to_record_batch(), "TextDocument:text")
     doc = json.loads(text)
     if doc.get("version", 1) < _LAYOUT or "robot_schema" not in doc:
-        raise ValueError(f"{path.name} was recorded before v0.4: record it again to convert it")
+        raise ValueError(f"{path.name} uses an older recording layout than this convert reads (version {_LAYOUT}): record it again with this release")
     raw_schema = doc["robot_schema"]
     robot = RobotSchema.parse(raw_schema)
     streams = {**robot.state, **robot.videos}

@@ -304,13 +304,13 @@ class _Dispatcher(_ffi.PortalCallbacks):
             if cb is not None:
                 self._schedule(cb, wrapped)
 
-    def on_video_frame(self, track_name: str, frame: VideoFrameData) -> None:
+    def on_video_frame(self, video: str, frame: VideoFrameData) -> None:
         tap = self.tap
         if tap is not None:
-            tap("frame", (track_name, frame))
-        cb = self.video_callbacks.get(track_name)
+            tap("frame", (video, frame))
+        cb = self.video_callbacks.get(video)
         if cb is not None:
-            self._schedule(cb, track_name, frame)
+            self._schedule(cb, video, frame)
 
     def on_participants_changed(self, participants: List[_ffi.ParticipantInfo]) -> None:
         self._fire("participants_changed", participants)
@@ -659,7 +659,7 @@ class Robot(_Peer):
 
     def send_video_frame(
         self,
-        track_name: str,
+        video: str,
         frame: Any,
         width: Optional[int] = None,
         height: Optional[int] = None,
@@ -685,7 +685,7 @@ class Robot(_Peer):
                 raise ValueError(f"raw RGB frame size mismatch: {w}x{h} needs {w * h * 3} bytes, got {len(rgb)}")
         else:
             raise TypeError(f"a frame is bytes or an (H, W, 3) uint8 np.ndarray, not {type(frame).__name__}")
-        frame = _ffi.SendVideoFrame(video=track_name, rgb=rgb, width=w, height=h, timestamp_us=timestamp_us)
+        frame = _ffi.SendVideoFrame(video=video, rgb=rgb, width=w, height=h, timestamp_us=timestamp_us)
         self._inner.send_video_frame(frame)
 
     def get_action(self, group: str) -> Optional[Action]:

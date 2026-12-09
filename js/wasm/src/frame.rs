@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use bytes::Bytes;
 use livekit_portal_core::FramePayload;
-use livekit_portal_core::placeholder;
-use livekit_portal_core::types::{FrameSource, VideoFrameData};
+use livekit_portal_core::types::{Source, VideoFrameData};
 
 /// A frame the core buffers and matches. WebRTC frames stay in the browser
 /// as `VideoFrame`s and the core only holds their handle; placeholders are
@@ -31,7 +31,7 @@ pub struct FrameHandle {
     pub width: u32,
     pub height: u32,
     pub timestamp_us: u64,
-    pub source: FrameSource,
+    pub source: Source,
 }
 
 impl FramePayload for WebFrame {
@@ -42,31 +42,44 @@ impl FramePayload for WebFrame {
         }
     }
 
-    fn set_source(&mut self, source: FrameSource) {
+    fn source(&self) -> Source {
+        match self {
+            WebFrame::Pixels(f) => f.source,
+            WebFrame::Handle(h) => h.source,
+        }
+    }
+
+    fn set_source(&mut self, source: Source) {
         match self {
             WebFrame::Pixels(f) => f.source = source,
             WebFrame::Handle(h) => h.source = source,
         }
     }
 
-    /// A handle's stand-in is rendered pixels: there is no browser frame
-    /// to point at.
+    /// A handle's stand-in is rendered pixels: there is no browser frame to point at.
     fn placeholder(&self, track_name: &str, cached: Option<&Self>) -> Self {
-        let shape = match self {
-            WebFrame::Pixels(f) => f.clone(),
-            WebFrame::Handle(h) => VideoFrameData {
-                width: h.width,
-                height: h.height,
-                data: placeholder::render(h.width, h.height, track_name),
-                timestamp_us: h.timestamp_us,
-                source: FrameSource::Live,
-            },
-        };
         let cached = match cached {
             Some(WebFrame::Pixels(c)) => Some(c),
             _ => None,
         };
-        WebFrame::Pixels(shape.placeholder(track_name, cached))
+        let placeholder = match self {
+            WebFrame::Pixels(f) => f.placeholder(track_name, cached),
+            WebFrame::Handle(h) => {
+                let shape = VideoFrameData {
+                    width: h.width,
+                    height: h.height,
+                    data: Bytes::new(),
+                    timestamp_us: h.timestamp_us,
+                    source: h.source,
+                };
+                shape.placeholder(track_name, cached)
+            }
+        };
+        WebFrame::Pixels(placeholder)
+    }
+
+    fn blank(track_name: &str, width: u32, height: u32) -> Self {
+        WebFrame::Pixels(VideoFrameData::blank(track_name, width, height))
     }
 }
 
@@ -81,13 +94,13 @@ mod tests {
             width: 8,
             height: 6,
             timestamp_us: 42,
-            source: FrameSource::Live,
+            source: Source::Live,
         });
         let WebFrame::Pixels(p) = handle.placeholder("cam", None) else {
             panic!("expected pixels");
         };
         assert_eq!((p.width, p.height, p.timestamp_us), (8, 6, 42));
-        assert_eq!(p.source, FrameSource::Omitted);
+        assert_eq!(p.source, Source::Omitted);
         assert_eq!(p.data.len(), 8 * 6 * 3);
     }
 }

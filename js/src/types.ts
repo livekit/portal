@@ -15,21 +15,36 @@
 /** A field value: `boolean` for `bool` fields, `number` for every other dtype. */
 export type FieldValue = number | boolean;
 
-/** Field name to value, per the declared schema. */
+/** Field name to value, per the robot's schema. */
 export type Values = Record<string, FieldValue>;
 
 export type Role = 'robot' | 'operator' | 'observer';
 
-export type DType = 'f64' | 'f32' | 'i32' | 'i16' | 'i8' | 'u32' | 'u16' | 'u8' | 'bool';
+export interface PortalOptions {
+  /** Encrypt every stream end to end with a key shared by all peers. */
+  e2eeKey?: Uint8Array | string;
+  /** `system` trusts the host clock (PTP, GPS) instead of syncing to the robot's. */
+  timeSyncSource?: 'portal' | 'system';
+  /** Which operators' actions an operator or observer receives. Defaults to `none`. */
+  actionSubscription?: 'none' | 'active' | 'all';
+  /** Test hook: shifts this peer's raw clock. */
+  clockSkewUs?: number;
+}
 
-export type Codec = 'h264' | 'vp8' | 'vp9' | 'av1' | 'h265';
+/** An operator's or observer's schemas, as YAML text. Both optional. */
+export interface Schemas {
+  /** This peer's own schema (`role:`, `meta`, `rpcs`), stored in the room for others to read. */
+  schema?: string;
+  /** The robot this peer expects: one whose wire format differs is rejected. */
+  robotSchema?: string;
+}
 
 /**
- * Where an observation's frame came from: a live match, a reused earlier
- * frame, or a placeholder for a silent track. Always `live` outside of
+ * Where a sample came from: live, held past its `max_age` (`stall_behavior:
+ * hold`), or a stand-in (`stall_behavior: omit`). Always `live` outside of
  * observations.
  */
-export type FrameSource = 'live' | 'stale' | 'omitted';
+export type Source = 'live' | 'held' | 'omitted';
 
 /**
  * One received video frame, stamped with the robot's capture time.
@@ -45,15 +60,14 @@ export interface VideoFrameData {
   width: number;
   height: number;
   timestampUs: number;
-  source: FrameSource;
+  source: Source;
   frame?: VideoFrame;
   data?: Uint8Array;
 }
 
 export interface Action {
+  group: string;
   values: Values;
-  /** The same payload as plain numbers. */
-  rawValues: Record<string, number>;
   timestampUs: number;
   /** Timestamp of the observation the sender produced this action from. */
   inReplyToTsUs: number | null;
@@ -63,24 +77,46 @@ export interface Action {
 }
 
 export interface State {
+  group: string;
   values: Values;
-  rawValues: Record<string, number>;
   timestampUs: number;
 }
 
 export interface Telemetry {
   values: Values;
-  rawValues: Record<string, number>;
   timestampUs: number;
   sender: string;
 }
 
-/** A state matched with the frame of every video track captured with it. */
-export interface Observation {
-  state: Values;
-  rawState: Record<string, number>;
-  frames: Record<string, VideoFrameData>;
+export interface GroupSample {
+  values: Values;
+  /** The sample's own timestamp. 0 if the group was never heard from. */
   timestampUs: number;
+  source: Source;
+}
+
+/** One tick of a view: each group and camera it includes, matched in time. */
+export interface Observation {
+  view: string;
+  /** Pass this as `inReplyToTsUs` when answering with an action. */
+  timestampUs: number;
+  groups: Record<string, GroupSample>;
+  frames: Record<string, VideoFrameData>;
+}
+
+/** A view skipped a tick: `stream` was stale and set to `drop`. */
+export interface ObservationDrop {
+  view: string;
+  timestampUs: number;
+  stream: string;
+}
+
+export interface View {
+  name: string;
+  rate: number;
+  include: string[];
+  /** Defaults to the first state group, or the first camera in a view of cameras. */
+  tick?: string | null;
 }
 
 /** An annotation. Portal doesn't interpret `type` or `payload`. */
@@ -89,6 +125,30 @@ export interface Keypoint {
   payload: Record<string, unknown>;
   timestampUs: number;
   sender: string;
+}
+
+/**
+ * A parsed schema with its defaults filled in, spelled as in YAML
+ * (`max_age_ms`, `stall_behavior`, ...).
+ */
+export type SchemaJson = { version: number; role: Role; meta: Record<string, unknown> } & Record<string, unknown>;
+
+export interface RobotParticipant {
+  identity: string;
+  /** `portal/` and a hash of the schema's text. */
+  schemaName: string;
+  /** The schema as the robot wrote it, comments included. */
+  yaml: string;
+  schema: SchemaJson;
+}
+
+/** An operator or observer, with its schema if it declared one. */
+export interface Participant {
+  identity: string;
+  role: 'operator' | 'observer';
+  schemaName: string | null;
+  yaml: string | null;
+  schema: SchemaJson | null;
 }
 
 export interface RpcInvocationData {
@@ -103,12 +163,11 @@ export type RpcHandler = (data: RpcInvocationData) => Promise<string>;
 export interface PortalMetrics {
   sync: {
     observationsEmitted: number;
-    staleObservationsEmitted: number;
-    statesDropped: number;
+    heldObservationsEmitted: number;
+    observationsDropped: number;
     framesOmitted: Record<string, number>;
-    matchDeltaUsP50: number | null;
-    matchDeltaUsP95: number | null;
-    lastBlockerTrack: string | null;
+    sampleAgeUsP50: number | null;
+    sampleAgeUsP95: number | null;
   };
   transport: {
     framesSent: Record<string, number>;
@@ -123,11 +182,6 @@ export interface PortalMetrics {
     frameJitterUs: Record<string, number>;
     stateJitterUs: number;
     actionJitterUs: number;
-  };
-  buffers: {
-    videoFill: Record<string, number>;
-    stateFill: number;
-    evictions: Record<string, number>;
   };
   rtt: {
     rttUsLast: number | null;

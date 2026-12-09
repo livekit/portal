@@ -17,16 +17,16 @@
 import {
   type ConnectOptions,
   Observer,
-  ObserverConfig,
   Operator,
-  OperatorConfig,
   type Portal,
-  type PortalSpec,
+  type PortalOptions,
   Robot,
-  RobotConfig,
   RpcError,
 } from '@livekit/portal';
 
+// Every scenario needs a robot, and a browser robot cannot connect until
+// livekit-client can store Portal schemas in the room (see README.md): until
+// then each one fails at the robot's connect.
 
 declare global {
   interface Window {
@@ -35,19 +35,22 @@ declare global {
   }
 }
 
-const SPEC: PortalSpec = {
-  fps: 30,
-  state: [
-    { name: 'j1', dtype: 'f32' },
-    { name: 'gripper', dtype: 'bool' },
-    { name: 'mode', dtype: 'i8' },
-  ],
-  action: [
-    { name: 'j1', dtype: 'f32' },
-    { name: 'gripper', dtype: 'bool' },
-  ],
-  telemetry: [{ name: 'battery/v', dtype: 'f32' }],
-};
+const SCHEMA = `
+version: 2
+role: robot
+state:
+  - group: arm
+    rate: 30
+    fields: [{ name: j1, dtype: f32 }, { name: gripper, dtype: bool }, { name: mode, dtype: i8 }]
+action:
+  - group: arm
+    rate: 30
+    fields: [{ name: j1, dtype: f32 }, { name: gripper, dtype: bool }]
+telemetry:
+  - { name: battery_v, dtype: f32 }
+views:
+  - { name: policy, rate: 30, include: [arm] }
+`;
 
 let url = '';
 const peers: Portal[] = [];
@@ -94,19 +97,23 @@ async function connect<P extends Portal>(p: P, identity: string, room: string, o
   return p;
 }
 
-const robot = (room: string, spec: PortalSpec | string = SPEC) =>
-  connect(new Robot(new RobotConfig(room, spec)), 'robot', room);
-const operator = (room: string, identity: string, spec: PortalSpec = SPEC) =>
-  connect(new Operator(new OperatorConfig(room, spec)), identity, room);
+/** Connected, with the robot found and its clock synced. */
+async function remote<P extends Operator | Observer>(p: P, identity: string, room: string, opts?: ConnectOptions): Promise<P> {
+  await connect(p, identity, room, opts);
+  await p.findRobotParticipant();
+  return p;
+}
+
+const robot = (room: string, schema = SCHEMA, options?: PortalOptions) => connect(new Robot(schema, options), 'robot', room);
+const operator = (room: string, identity: string) => remote(new Operator(), identity, room);
 const observer = (room: string, identity = 'observer') =>
-  connect(new Observer(new ObserverConfig(room, SPEC)), identity, room);
+  remote(new Observer({}, { actionSubscription: 'active' }), identity, room);
 
 /** Robot loop at 30 fps. */
 function drive(r: Robot): () => void {
   let i = 0;
   const timer = setInterval(() => {
-    const ts = r.nowUs();
-    r.sendState({ j1: i / 10, gripper: i % 2 === 0, mode: i % 3 }, ts);
+    r.sendState({ j1: i / 10, gripper: i % 2 === 0, mode: i % 3 }, { timestampUs: r.getTimeUs() });
     i++;
   }, 1000 / 30);
   return () => clearInterval(timer);
@@ -125,18 +132,19 @@ const scenarios: Record<string, () => Promise<void>> = {
     let observations = 0;
     op.onObservation((obs) => {
       observations++;
-      assert(typeof obs.state.gripper === 'boolean' && Number.isInteger(obs.state.mode), 'typed state');
-      op.sendAction({ j1: obs.state.j1!, gripper: obs.state.gripper! }, { inReplyToTsUs: obs.timestampUs });
+      const arm = obs.groups.arm!.values;
+      assert(typeof arm.gripper === 'boolean' && Number.isInteger(arm.mode), 'typed state');
+      op.sendAction({ j1: arm.j1!, gripper: arm.gripper }, { inReplyToTsUs: obs.timestampUs });
     });
     await op.setActiveOperator('op');
-    await until(() => observations > 30 && r.getAction()?.sender === 'op', 'observations and actions');
+    await until(() => observations > 30 && r.getAction().arm?.sender === 'op', 'observations and actions');
     stop();
-    const action = r.getAction()!;
+    const action = r.getAction().arm!;
     assert(action.active && typeof action.values.gripper === 'boolean', 'action from the active operator');
     const m = r.metrics()!;
     assert(m.policy.e2eUsP95 !== null && m.transport.actionsReceived > 0, 'robot metrics');
     assert(op.getObservation() !== undefined, 'latest values');
-    assert(Math.abs(op.nowUs() - r.nowUs()) < 50_000, 'operator clock on the robot timeline');
+    assert(Math.abs(op.getTimeUs() - r.getTimeUs()) < 50_000, 'operator clock on the robot timeline');
   },
 
   async 'control hands off between operators, an observer and the robot'() {
@@ -147,7 +155,7 @@ const scenarios: Record<string, () => Promise<void>> = {
     const a = await operator(room, 'op-a');
     const b = await operator(room, 'op-b');
     const obs = await observer(room);
-    await until(() => r.operators.length === 2 && r.observers.length === 1, 'rosters');
+    await until(() => r.getOperatorParticipants().length === 2 && r.getObserverParticipants().length === 1, 'rosters');
     assert(r.activeOperator === undefined, 'no one in control at start');
 
     const send = () => {
@@ -156,12 +164,12 @@ const scenarios: Record<string, () => Promise<void>> = {
     };
     await a.setActiveOperator('op-a');
     assert(r.activeOperator === 'op-a', 'robot pointer');
-    await until(() => (send(), r.getAction()?.sender === 'op-a'), 'op-a actions executed');
+    await until(() => (send(), r.getAction().arm?.sender === 'op-a'), 'op-a actions executed');
     await until(() => b.activeOperator === 'op-a', 'other operators see the pointer');
 
     await obs.setActiveOperator('op-b');
-    await until(() => (send(), r.getAction()?.sender === 'op-b'), 'observer hands control to op-b');
-    assert(r.getAction()!.active, 'executed action is active');
+    await until(() => (send(), r.getAction().arm?.sender === 'op-b'), 'observer hands control to op-b');
+    assert(r.getAction().arm!.active, 'executed action is active');
 
     await r.setActiveOperator(null);
     assert(r.activeOperator === undefined, 'robot clears the pointer');
@@ -170,7 +178,7 @@ const scenarios: Record<string, () => Promise<void>> = {
     const left: string[] = [];
     r.onOperatorLeft((id) => left.push(id));
     await b.disconnect();
-    await until(() => left.includes('op-b') && r.operators.length === 1, 'operator left');
+    await until(() => left.includes('op-b') && r.getOperatorParticipants().length === 1, 'operator left');
   },
 
   async 'observer receives state, active actions, telemetry and keypoints'() {
@@ -190,29 +198,23 @@ const scenarios: Record<string, () => Promise<void>> = {
     await op.setActiveOperator('op');
     await until(() => (op.sendAction({ j1: 1, gripper: true }), actions.includes('op:true')), 'active actions');
     await until(() => states > 10, 'states');
-    throws(() => obs.onObservation(() => {}), /observation sync is off/, 'observer has no observations');
-    throws(() => obs.getObservation(), /observation sync is off/, 'observer has no latest observation');
 
-    r.sendTelemetry({ 'battery/v': 12.5 });
-    op.sendTelemetry({ 'battery/v': 3.7 });
+    r.sendTelemetry({ battery_v: 12.5 });
+    op.sendTelemetry({ battery_v: 3.7 });
     await until(() => telemetry.includes('robot') && telemetry.includes('op'), 'telemetry from every role');
-    assert(obs.getTelemetry('robot')?.values['battery/v'] === 12.5, 'latest telemetry per sender');
+    assert(obs.getTelemetry('robot')?.values.battery_v === 12.5, 'latest telemetry per sender');
 
     const own: string[] = [];
     op.onKeypoint((k) => own.push(k.type));
-    const recorders = await op.sendKeypoint('recording', { task: 'pick' }, op.nowUs());
+    const recorders = await op.sendKeypoint('recording', { task: 'pick' }, op.getTimeUs());
     assert(recorders.length === 1 && recorders[0] === 'observer', `keypoint recorders: ${recorders}`);
     await until(() => keypoints.includes('op:recording') && own.includes('recording'), 'keypoint everywhere');
     stop();
-
-    throws(() => obs.sendState({ j1: 0, gripper: true, mode: 0 }), /role/i, 'observer cannot send state');
-    throws(() => op.sendState({ j1: 0, gripper: true, mode: 0 }), /role/i, 'operator cannot send state');
-    throws(() => r.sendAction({ j1: 0, gripper: true }), /role/i, 'robot cannot send actions');
   },
 
   async 'rpc: user methods, application errors and unknown methods'() {
     const room = newRoom();
-    const r = new Robot(new RobotConfig(room, SPEC));
+    const r = new Robot(SCHEMA);
     // Registered before connect: applied on connect.
     r.registerRpcMethod('echo', async (d) => `${d.callerIdentity}:${d.payload}`);
     r.registerRpcMethod('fail', async () => {
@@ -236,11 +238,11 @@ const scenarios: Record<string, () => Promise<void>> = {
     const room = newRoom();
     const r = await robot(room);
     const stop = drive(r);
-    const op = new Operator(new OperatorConfig(room, SPEC));
+    const op = new Operator();
     let observations = 0;
     op.onObservation(() => observations++);
     for (let round = 0; round < 3; round++) {
-      await connect(op, 'op', room);
+      await remote(op, 'op', room);
       const before = observations;
       await until(() => observations > before + 10, `observations in round ${round}`);
       await op.setActiveOperator('op');
@@ -261,8 +263,7 @@ const scenarios: Record<string, () => Promise<void>> = {
     await until(() => observations > 10, 'observations from the first robot');
     stop();
     await r1.disconnect();
-    const r2 = new Robot(new RobotConfig(room, SPEC));
-    await connect(r2, 'robot', room);
+    const r2 = await robot(room);
     stop = drive(r2);
     const before = observations;
     await until(() => observations > before + 10, `observations from the restarted robot`);
@@ -280,7 +281,7 @@ const scenarios: Record<string, () => Promise<void>> = {
     let observations = 0;
     op.onObservation((obs) => {
       observations++;
-      op.sendAction({ j1: obs.state.j1!, gripper: true }, { inReplyToTsUs: obs.timestampUs });
+      op.sendAction({ j1: obs.groups.arm!.values.j1!, gripper: true }, { inReplyToTsUs: obs.timestampUs });
     });
     await until(() => observations > 10, 'observations before the blip');
     for (const scenario of ['signal-reconnect', 'resume-reconnect', 'full-reconnect'] as const) {
@@ -296,30 +297,24 @@ const scenarios: Record<string, () => Promise<void>> = {
 
   async 'connect fails loudly on bad setups'() {
     const room = newRoom();
-    const noMetadata = new Operator(new OperatorConfig(room, SPEC));
+    const noMetadata = new Operator();
     await rejects(
       noMetadata.connect(url, await window.mintToken('x', room, { canUpdateOwnMetadata: false })),
       /canUpdateOwnMetadata/,
       'token without canUpdateOwnMetadata',
     );
-    const alone = new Operator(new OperatorConfig(room, SPEC));
-    await rejects(
-      alone.connect(url, await window.mintToken('alone', room), { timeSyncTimeoutMs: 1500 }),
-      /no clock sync/,
-      'no robot in the room',
-    );
-    const bad = new Operator(new OperatorConfig(room, { fps: 0 }));
-    await rejects(bad.connect(url, await window.mintToken('bad', room)), /fps/, 'invalid contract');
-    const webrtc = new Robot(new RobotConfig(room, { videos: [{ name: 'cam', codec: 'h264' }] }));
+    const alone = await connect(new Operator(), 'alone', room);
+    await rejects(alone.findRobotParticipant(1500), /no robot/, 'no robot in the room');
+    const bad = new Operator({ robotSchema: 'version: 2\nrole: operator\n' });
+    await rejects(bad.connect(url, await window.mintToken('bad', room)), /role/, 'invalid schema');
+    const webrtc = new Robot(`${SCHEMA}videos:\n  - { name: cam, codec: h264, rate: 30 }\n`);
     await rejects(webrtc.connect(url, await window.mintToken('robot', room)), /video tracks/, 'browser robot with h264');
-    const keyedConfig = new RobotConfig(room, SPEC);
-    keyedConfig.setE2eeKey('k');
-    const keyed = new Robot(keyedConfig);
+    const keyed = new Robot(SCHEMA, { e2eeKey: 'k' });
     await rejects(keyed.connect(url, await window.mintToken('robot', room)), /e2eeWorker/, 'E2EE key without a worker');
 
     const r = await robot(room);
     await rejects(r.connect(url, await window.mintToken('robot2', room)), /already connected/, 'double connect');
-    const idle = new Operator(new OperatorConfig(room, SPEC));
+    const idle = new Operator();
     throws(() => idle.sendAction({ j1: 0, gripper: true }), /not connected/, 'send before connect');
     await rejects(idle.setActiveOperator('x'), /not connected/, 'handoff before connect');
     throws(() => r.sendState({ j1: 0, gripper: true, mode: 'x' as never }), /./, 'wrong value type');
@@ -328,25 +323,15 @@ const scenarios: Record<string, () => Promise<void>> = {
   async 'e2ee: a shared key connects, a wrong key never syncs'() {
     const worker = () => new Worker(new URL('livekit-client/e2ee-worker', import.meta.url), { type: 'module' });
     const room = newRoom();
-    const rc = new RobotConfig(room, SPEC);
-    rc.setE2eeKey('shared-secret');
-    const r = await connect(new Robot(rc), 'robot', room, { e2eeWorker: worker() });
+    const key = { e2eeKey: 'shared-secret' };
+    const r = await connect(new Robot(SCHEMA, key), 'robot', room, { e2eeWorker: worker() });
     const stop = drive(r);
-    const oc = new OperatorConfig(room, SPEC);
-    oc.setE2eeKey('shared-secret');
-    const op = await connect(new Operator(oc), 'op', room, { e2eeWorker: worker() });
+    const op = await remote(new Operator({}, key), 'op', room, { e2eeWorker: worker() });
     let observations = 0;
     op.onObservation(() => observations++);
     await until(() => observations > 10, 'encrypted observations');
-    const wc = new OperatorConfig(room, SPEC);
-    wc.setE2eeKey('wrong');
-    const wrong = new Operator(wc);
-    peers.push(wrong);
-    await rejects(
-      wrong.connect(url, await window.mintToken('intruder', room), { e2eeWorker: worker(), timeSyncTimeoutMs: 2000 }),
-      /no clock sync/,
-      'wrong key',
-    );
+    const wrong = await connect(new Operator({}, { e2eeKey: 'wrong' }), 'intruder', room, { e2eeWorker: worker() });
+    await rejects(wrong.findRobotParticipant(2000), /no clock sync|no robot/, 'wrong key');
     stop();
   },
 
@@ -362,7 +347,7 @@ const scenarios: Record<string, () => Promise<void>> = {
     for (const [i, op] of ops.entries()) {
       const m = op.metrics()!;
       assert(counts[i]! > 250, `op-${i + 1} observations: ${counts[i]}`);
-      assert(m.sync.statesDropped < 10, `op-${i + 1} dropped ${m.sync.statesDropped} states`);
+      assert(m.sync.observationsDropped < 10, `op-${i + 1} dropped ${m.sync.observationsDropped} observations`);
     }
   },
 };

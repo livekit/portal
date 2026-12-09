@@ -13,20 +13,10 @@
 // limitations under the License.
 
 export {
-  ObserverConfig,
-  OperatorConfig,
-  PortalConfig,
-  RobotConfig,
-  type Contract,
-  type FieldSpec,
-  type PortalSpec,
-  type StallBehavior,
-  type VideoSpec,
-} from './config';
-export {
   Observer,
   Operator,
   Portal,
+  Remote,
   Robot,
   setLogLevel,
   type ConnectOptions,

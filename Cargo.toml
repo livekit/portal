@@ -1,8 +1,11 @@
 [workspace]
-members = ["livekit-portal-wire", "livekit-portal-core", "livekit-portal", "livekit-portal-ffi"]
-# The browser binding is still on v0.3: it waits for schema-tagged data tracks
-# in the LiveKit JS SDK.
-exclude = ["js/wasm"]
+members = [
+    "livekit-portal-wire",
+    "livekit-portal-core",
+    "livekit-portal",
+    "livekit-portal-ffi",
+    "js/wasm",
+]
 resolver = "2"
 
 [workspace.package]

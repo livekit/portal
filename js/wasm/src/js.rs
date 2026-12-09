@@ -12,24 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The plain JS shapes that cross the boundary. Outputs are tagged objects
-//! (`type` for outputs, `kind` for events) that the TS driver switches on.
+//! The plain JS shapes that cross the boundary. Inputs and outputs are tagged
+//! objects (`type`), events too (`kind`); the TS driver switches on them.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use livekit_portal_core::livekit;
 use livekit_portal_core::metrics::PortalMetrics;
 use livekit_portal_core::rpc::RpcError;
-use livekit_portal_core::transport::Delivery;
-use livekit_portal_core::types::{FrameSource, TimeSyncSource, TypedValue};
-use livekit_portal_core::{Event, Output};
+use livekit_portal_core::types::{GroupSample, Source, TimeSyncSource, TypedValue};
+use livekit_portal_core::{Event, OpId, Output, ParticipantInfo, RobotInfo, View};
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
+use serde_json::json;
 use wasm_bindgen::prelude::*;
 
 use crate::frame::WebFrame;
 
-pub fn to_value<T: Serialize>(value: &T) -> Result<JsValue, JsError> {
+pub fn to_value<T: Serialize + ?Sized>(value: &T) -> Result<JsValue, JsError> {
     // Maps become objects and `None` becomes `null`. Not `json_compatible()`,
     // which would turn byte buffers into number arrays instead of `Uint8Array`.
     let serializer = serde_wasm_bindgen::Serializer::new()
@@ -42,7 +42,7 @@ pub fn from_value<T: for<'de> Deserialize<'de>>(value: JsValue) -> Result<T, JsE
     serde_wasm_bindgen::from_value(value).map_err(|e| JsError::new(&e.to_string()))
 }
 
-/// A field value as JS spells it.
+/// A field value as JS spells it: `boolean` for `bool` fields, `number` otherwise.
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Value {
@@ -59,40 +59,38 @@ impl From<TypedValue> for Value {
     }
 }
 
-type Values = HashMap<String, Value>;
-
-fn values(typed: HashMap<String, TypedValue>) -> Values {
-    typed.into_iter().map(|(k, v)| (k, v.into())).collect()
+/// A number goes in as `F64`, which the core casts to any numeric field and
+/// to a `bool` field as 0 or 1.
+impl From<Value> for TypedValue {
+    fn from(v: Value) -> Self {
+        match v {
+            Value::Bool(b) => TypedValue::Bool(b),
+            Value::Num(n) => TypedValue::F64(n),
+        }
+    }
 }
 
-/// JS values as the plain numbers the core casts to each declared dtype. A
-/// boolean goes through as `1` or `0`.
-pub fn raw(input: Values) -> HashMap<String, f64> {
-    input
-        .into_iter()
-        .map(|(name, value)| {
-            let v = match value {
-                Value::Bool(b) => f64::from(u8::from(b)),
-                Value::Num(n) => n,
-            };
-            (name, v)
-        })
-        .collect()
+/// Values as JS passes them in.
+pub type InValues = HashMap<String, Value>;
+
+pub fn typed(values: InValues) -> livekit_portal_core::Values {
+    values.into_iter().map(|(k, v)| (k, v.into())).collect()
 }
 
-#[derive(Serialize)]
-#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
-pub enum JsOutput {
-    Publish { topic: &'static str, payload: ByteBuf, reliable: bool, to: Option<String> },
-    SetAttributes { id: Option<u64>, attributes: HashMap<String, String> },
-    Rpc { id: u64, to: String, method: String, payload: String, timeout_ms: Option<u32> },
-    RpcReply { id: u64, result: RpcResult },
-    Event { event: JsEvent },
-    Wake { at_us: Option<u64> },
+/// Values as the core built them, kept in its order (the schema's).
+pub struct Values(Vec<(String, Value)>);
+
+impl Serialize for Values {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.iter().map(|(k, v)| (k, v)))
+    }
+}
+
+fn values(typed: impl IntoIterator<Item = (String, TypedValue)>) -> Values {
+    Values(typed.into_iter().map(|(k, v)| (k, v.into())).collect())
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct RpcResult {
     pub ok: Option<String>,
     pub error: Option<JsRpcError>,
@@ -127,24 +125,131 @@ impl From<RpcResult> for Result<String, RpcError> {
 }
 
 #[derive(Serialize)]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum JsOutput {
+    DefineSchema {
+        name: String,
+        yaml: Arc<str>,
+    },
+    FetchSchema {
+        id: u64,
+        peer: String,
+        name: String,
+    },
+    OpenTrack {
+        track: String,
+        schema: String,
+    },
+    CloseTrack {
+        track: String,
+    },
+    PushFrame {
+        track: String,
+        timestamp_us: u64,
+        payload: ByteBuf,
+    },
+    Subscribe {
+        peer: String,
+        track: String,
+    },
+    Unsubscribe {
+        peer: String,
+        track: String,
+    },
+    /// A LiveKit data packet on `topic`.
+    SendPacket {
+        topic: &'static str,
+        payload: ByteBuf,
+        reliable: bool,
+        to: Option<String>,
+    },
+    /// The LiveKit attributes for `Output::SetPresence`.
+    SetAttributes {
+        id: Option<u64>,
+        attributes: HashMap<String, String>,
+    },
+    Rpc {
+        id: u64,
+        to: String,
+        method: String,
+        payload: String,
+        timeout_ms: Option<u32>,
+    },
+    RpcReply {
+        id: u64,
+        result: RpcResult,
+    },
+    Event {
+        event: JsEvent,
+    },
+    ScheduleWake {
+        at_us: Option<u64>,
+    },
+}
+
+impl From<Output<WebFrame>> for JsOutput {
+    fn from(output: Output<WebFrame>) -> Self {
+        match output {
+            Output::DefineSchema { name, yaml } => JsOutput::DefineSchema { name, yaml },
+            Output::FetchSchema { id, peer, name } => {
+                JsOutput::FetchSchema { id: id.0, peer, name }
+            }
+            Output::OpenTrack { track, schema } => JsOutput::OpenTrack { track, schema },
+            Output::CloseTrack { track } => JsOutput::CloseTrack { track },
+            Output::PushFrame { track, timestamp_us, payload } => {
+                JsOutput::PushFrame { track, timestamp_us, payload: ByteBuf::from(payload) }
+            }
+            Output::Subscribe { peer, track } => JsOutput::Subscribe { peer, track },
+            Output::Unsubscribe { peer, track } => JsOutput::Unsubscribe { peer, track },
+            Output::SendPacket { kind, payload, reliable, to } => JsOutput::SendPacket {
+                topic: kind.topic(),
+                payload: ByteBuf::from(payload),
+                reliable,
+                to,
+            },
+            Output::SetPresence { id, presence } => JsOutput::SetAttributes {
+                id: id.map(|id| id.0),
+                attributes: presence.active_operator_attributes(),
+            },
+            Output::Rpc { id, to, method, payload, timeout_ms } => {
+                JsOutput::Rpc { id: id.0, to, method, payload, timeout_ms }
+            }
+            Output::RpcReply { id, result } => {
+                JsOutput::RpcReply { id: id.0, result: result.into() }
+            }
+            Output::Emit(event) => JsOutput::Event { event: event.into() },
+            Output::ScheduleWake { at_us } => JsOutput::ScheduleWake { at_us },
+        }
+    }
+}
+
+pub fn outputs(out: Vec<Output<WebFrame>>) -> Result<JsValue, JsError> {
+    let out: Vec<JsOutput> = out.into_iter().map(JsOutput::from).collect();
+    to_value(&out)
+}
+
+/// What a call that the core answers later returns: its id, and the outputs.
+#[derive(Serialize)]
+struct Call {
+    id: u64,
+    outputs: Vec<JsOutput>,
+}
+
+pub fn call(id: OpId, out: Vec<Output<WebFrame>>) -> Result<JsValue, JsError> {
+    to_value(&Call { id: id.0, outputs: out.into_iter().map(JsOutput::from).collect() })
+}
+
+#[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum JsEvent {
-    Action {
-        values: Values,
-        raw_values: HashMap<String, f64>,
-        timestamp_us: u64,
-        in_reply_to_ts_us: Option<u64>,
-        sender: String,
-        active: bool,
-    },
+    Action(JsAction),
     State {
+        group: String,
         values: Values,
-        raw_values: HashMap<String, f64>,
         timestamp_us: u64,
     },
     Telemetry {
         values: Values,
-        raw_values: HashMap<String, f64>,
         timestamp_us: u64,
         sender: String,
     },
@@ -153,13 +258,15 @@ pub enum JsEvent {
         frame: JsFrame,
     },
     Observation {
-        state: Values,
-        raw_state: HashMap<String, f64>,
-        frames: HashMap<String, JsFrame>,
+        view: String,
         timestamp_us: u64,
+        groups: HashMap<String, JsGroupSample>,
+        frames: HashMap<String, JsFrame>,
     },
-    Drops {
-        states: Vec<Values>,
+    ObservationDropped {
+        view: String,
+        timestamp_us: u64,
+        stream: String,
     },
     Keypoint {
         #[serde(rename = "type")]
@@ -178,20 +285,67 @@ pub enum JsEvent {
     ActiveOperatorChanged {
         identity: Option<String>,
     },
+    RobotChanged {
+        robot: Option<JsRobot>,
+    },
+    RobotRejected {
+        identity: String,
+        reason: String,
+    },
+    ParticipantChanged {
+        identity: String,
+        participant: Option<JsParticipant>,
+    },
     RpcResult {
         id: u64,
         result: RpcResult,
     },
-    RpcRequest {
-        id: u64,
-        from: String,
-        method: String,
-        payload: String,
-    },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JsAction {
+    group: String,
+    values: Values,
+    timestamp_us: u64,
+    in_reply_to_ts_us: Option<u64>,
+    sender: String,
+    active: bool,
+}
+
+impl From<livekit_portal_core::Action> for JsAction {
+    fn from(a: livekit_portal_core::Action) -> Self {
+        Self {
+            group: a.group,
+            values: values(a.values),
+            timestamp_us: a.timestamp_us,
+            in_reply_to_ts_us: a.in_reply_to_ts_us,
+            sender: a.sender,
+            active: a.active,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JsGroupSample {
+    values: Values,
+    timestamp_us: u64,
+    source: &'static str,
+}
+
+impl From<GroupSample> for JsGroupSample {
+    fn from(g: GroupSample) -> Self {
+        Self {
+            values: values(g.values),
+            timestamp_us: g.timestamp_us,
+            source: source_name(g.source),
+        }
+    }
 }
 
 /// A frame as JS sees it: a `handle` to a browser `VideoFrame` the driver
-/// holds, or decoded RGB `data`.
+/// holds, or rendered RGB24 `data`.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JsFrame {
@@ -226,33 +380,72 @@ impl From<WebFrame> for JsFrame {
     }
 }
 
-fn source_name(source: FrameSource) -> &'static str {
+fn source_name(source: Source) -> &'static str {
     match source {
-        FrameSource::Live => "live",
-        FrameSource::Stale => "stale",
-        FrameSource::Omitted => "omitted",
+        Source::Live => "live",
+        Source::Held => "held",
+        Source::Omitted => "omitted",
     }
+}
+
+/// `schema` is the parsed schema with its defaults filled in, spelled as in YAML.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JsRobot {
+    identity: String,
+    schema_name: String,
+    yaml: Arc<str>,
+    schema: serde_json::Value,
+}
+
+impl From<&RobotInfo> for JsRobot {
+    fn from(r: &RobotInfo) -> Self {
+        Self {
+            identity: r.identity.clone(),
+            schema_name: r.schema_name.clone(),
+            yaml: r.yaml.clone(),
+            schema: r.schema.to_json(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JsParticipant {
+    identity: String,
+    role: &'static str,
+    schema_name: Option<String>,
+    yaml: Option<Arc<str>>,
+    schema: Option<serde_json::Value>,
+}
+
+impl From<&ParticipantInfo> for JsParticipant {
+    fn from(p: &ParticipantInfo) -> Self {
+        Self {
+            identity: p.identity.clone(),
+            role: p.role.name(),
+            schema_name: p.schema_name.clone(),
+            yaml: p.yaml.clone(),
+            schema: p.schema.as_ref().map(|s| s.to_json()),
+        }
+    }
+}
+
+pub fn view(v: &View) -> serde_json::Value {
+    json!({ "name": v.name, "rate": v.rate, "include": v.include, "tick": v.tick })
 }
 
 impl From<Event<WebFrame>> for JsEvent {
     fn from(event: Event<WebFrame>) -> Self {
         match event {
-            Event::Action(a) => JsEvent::Action {
-                values: values(a.values),
-                raw_values: a.raw_values,
-                timestamp_us: a.timestamp_us,
-                in_reply_to_ts_us: a.in_reply_to_ts_us,
-                sender: a.sender,
-                active: a.active,
-            },
+            Event::Action(a) => JsEvent::Action(a.into()),
             Event::State(s) => JsEvent::State {
+                group: s.group,
                 values: values(s.values),
-                raw_values: s.raw_values,
                 timestamp_us: s.timestamp_us,
             },
             Event::Telemetry(t) => JsEvent::Telemetry {
                 values: values(t.values),
-                raw_values: t.raw_values,
                 timestamp_us: t.timestamp_us,
                 sender: t.sender,
             },
@@ -260,13 +453,13 @@ impl From<Event<WebFrame>> for JsEvent {
                 JsEvent::VideoFrame { track, frame: frame.into() }
             }
             Event::Observation(o) => JsEvent::Observation {
-                state: values(o.state),
-                raw_state: o.raw_state,
-                frames: o.frames.into_iter().map(|(k, f)| (k, f.into())).collect(),
+                view: o.view,
                 timestamp_us: o.timestamp_us,
+                groups: o.groups.into_iter().map(|(k, g)| (k, g.into())).collect(),
+                frames: o.frames.into_iter().map(|(k, f)| (k, f.into())).collect(),
             },
-            Event::Drops(states) => {
-                JsEvent::Drops { states: states.into_iter().map(values).collect() }
+            Event::ObservationDropped { view, timestamp_us, stream } => {
+                JsEvent::ObservationDropped { view, timestamp_us, stream }
             }
             Event::Keypoint(k) => JsEvent::Keypoint {
                 kind: k.kind,
@@ -278,191 +471,74 @@ impl From<Event<WebFrame>> for JsEvent {
             Event::OperatorJoined(identity) => JsEvent::OperatorJoined { identity },
             Event::OperatorLeft(identity) => JsEvent::OperatorLeft { identity },
             Event::ActiveOperatorChanged(identity) => JsEvent::ActiveOperatorChanged { identity },
+            Event::RobotChanged(robot) => {
+                JsEvent::RobotChanged { robot: robot.as_deref().map(JsRobot::from) }
+            }
+            Event::RobotRejected { identity, reason } => {
+                JsEvent::RobotRejected { identity, reason }
+            }
+            Event::ParticipantChanged { identity, info } => JsEvent::ParticipantChanged {
+                identity,
+                participant: info.as_deref().map(JsParticipant::from),
+            },
             Event::RpcResult { id, result } => {
                 JsEvent::RpcResult { id: id.0, result: result.into() }
             }
-            Event::RpcRequest { id, from, method, payload } => {
-                JsEvent::RpcRequest { id: id.0, from, method, payload }
-            }
         }
     }
 }
 
-impl JsOutput {
-    /// Map a core output onto LiveKit, the way the native driver does.
-    /// `None` for a stream LiveKit carries natively (control, presence),
-    /// which the core never publishes under LiveKit's caps.
-    pub fn from_core(output: Output<WebFrame>) -> Option<Self> {
-        Some(match output {
-            Output::Publish { stream, payload, delivery, to } => {
-                let Some(topic) = livekit::topic(stream) else {
-                    log::warn!("[publish-failed] stream '{}' has no LiveKit topic", stream.name());
-                    return None;
-                };
-                JsOutput::Publish {
-                    topic,
-                    payload: ByteBuf::from(payload),
-                    reliable: delivery == Delivery::Reliable,
-                    to,
-                }
-            }
-            Output::SetPresence { id, presence } => JsOutput::SetAttributes {
-                id: id.map(|id| id.0),
-                attributes: livekit::active_operator_attributes(&presence),
-            },
-            Output::Rpc { id, to, method, payload, timeout_ms } => {
-                JsOutput::Rpc { id: id.0, to, method, payload, timeout_ms }
-            }
-            Output::RpcReply { id, result } => {
-                JsOutput::RpcReply { id: id.0, result: result.into() }
-            }
-            Output::Emit(event) => JsOutput::Event { event: event.into() },
-            Output::ScheduleWake { at_us } => JsOutput::Wake { at_us },
-        })
-    }
-}
-
-pub fn outputs(out: Vec<Output<WebFrame>>) -> Result<JsValue, JsError> {
-    let out: Vec<JsOutput> = out.into_iter().filter_map(JsOutput::from_core).collect();
-    to_value(&out)
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Metrics {
-    sync: SyncMetrics,
-    transport: TransportMetrics,
-    buffers: BufferMetrics,
-    rtt: RttMetrics,
-    time_sync: TimeSyncMetrics,
-    policy: PolicyMetrics,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SyncMetrics {
-    observations_emitted: u64,
-    stale_observations_emitted: u64,
-    states_dropped: u64,
-    frames_omitted: HashMap<String, u64>,
-    match_delta_us_p50: Option<u64>,
-    match_delta_us_p95: Option<u64>,
-    last_blocker_track: Option<String>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TransportMetrics {
-    frames_sent: HashMap<String, u64>,
-    frames_received: HashMap<String, u64>,
-    states_sent: u64,
-    states_received: u64,
-    actions_sent: u64,
-    actions_received: u64,
-    actions_dropped_stale: u64,
-    telemetry_sent: u64,
-    telemetry_received: u64,
-    frame_jitter_us: HashMap<String, u64>,
-    state_jitter_us: u64,
-    action_jitter_us: u64,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct BufferMetrics {
-    video_fill: HashMap<String, usize>,
-    state_fill: usize,
-    evictions: HashMap<String, u64>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RttMetrics {
-    rtt_us_last: Option<u64>,
-    rtt_us_mean: Option<u64>,
-    rtt_us_p95: Option<u64>,
-    pings_sent: u64,
-    pongs_received: u64,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TimeSyncMetrics {
-    source: &'static str,
-    synced: bool,
-    offset_us: i64,
-    uncertainty_us: Option<u64>,
-    measured_offset_us: Option<i64>,
-    resyncs: u64,
-    samples_rejected: u64,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct PolicyMetrics {
-    e2e_us_p50: Option<u64>,
-    e2e_us_p95: Option<u64>,
-    correlated_received: u64,
-}
-
-impl From<PortalMetrics> for Metrics {
-    fn from(m: PortalMetrics) -> Self {
-        let PortalMetrics { sync, transport, buffers, rtt, time_sync, policy } = m;
-        Self {
-            sync: SyncMetrics {
-                observations_emitted: sync.observations_emitted,
-                stale_observations_emitted: sync.stale_observations_emitted,
-                states_dropped: sync.states_dropped,
-                frames_omitted: sync.frames_omitted,
-                match_delta_us_p50: sync.match_delta_us_p50,
-                match_delta_us_p95: sync.match_delta_us_p95,
-                last_blocker_track: sync.last_blocker_track,
-            },
-            transport: TransportMetrics {
-                frames_sent: transport.frames_sent,
-                frames_received: transport.frames_received,
-                states_sent: transport.states_sent,
-                states_received: transport.states_received,
-                actions_sent: transport.actions_sent,
-                actions_received: transport.actions_received,
-                actions_dropped_stale: transport.actions_dropped_stale,
-                telemetry_sent: transport.telemetry_sent,
-                telemetry_received: transport.telemetry_received,
-                frame_jitter_us: transport.frame_jitter_us,
-                state_jitter_us: transport.state_jitter_us,
-                action_jitter_us: transport.action_jitter_us,
-            },
-            buffers: BufferMetrics {
-                video_fill: buffers.video_fill,
-                state_fill: buffers.state_fill,
-                evictions: buffers.evictions,
-            },
-            rtt: RttMetrics {
-                rtt_us_last: rtt.rtt_us_last,
-                rtt_us_mean: rtt.rtt_us_mean,
-                rtt_us_p95: rtt.rtt_us_p95,
-                pings_sent: rtt.pings_sent,
-                pongs_received: rtt.pongs_received,
-            },
-            time_sync: TimeSyncMetrics {
-                source: match time_sync.source {
-                    TimeSyncSource::Portal => "portal",
-                    TimeSyncSource::System => "system",
-                },
-                synced: time_sync.synced,
-                offset_us: time_sync.offset_us,
-                uncertainty_us: time_sync.uncertainty_us,
-                measured_offset_us: time_sync.measured_offset_us,
-                resyncs: time_sync.resyncs,
-                samples_rejected: time_sync.samples_rejected,
-            },
-            policy: PolicyMetrics {
-                e2e_us_p50: policy.e2e_us_p50,
-                e2e_us_p95: policy.e2e_us_p95,
-                correlated_received: policy.correlated_received,
-            },
-        }
-    }
+pub fn metrics(m: PortalMetrics) -> serde_json::Value {
+    let PortalMetrics { sync, transport, rtt, time_sync, policy } = m;
+    let source = match time_sync.source {
+        TimeSyncSource::Portal => "portal",
+        TimeSyncSource::System => "system",
+    };
+    json!({
+        "sync": {
+            "observationsEmitted": sync.observations_emitted,
+            "heldObservationsEmitted": sync.held_observations_emitted,
+            "observationsDropped": sync.observations_dropped,
+            "framesOmitted": sync.frames_omitted,
+            "sampleAgeUsP50": sync.sample_age_us_p50,
+            "sampleAgeUsP95": sync.sample_age_us_p95,
+        },
+        "transport": {
+            "framesSent": transport.frames_sent,
+            "framesReceived": transport.frames_received,
+            "statesSent": transport.states_sent,
+            "statesReceived": transport.states_received,
+            "actionsSent": transport.actions_sent,
+            "actionsReceived": transport.actions_received,
+            "actionsDroppedStale": transport.actions_dropped_stale,
+            "telemetrySent": transport.telemetry_sent,
+            "telemetryReceived": transport.telemetry_received,
+            "frameJitterUs": transport.frame_jitter_us,
+            "stateJitterUs": transport.state_jitter_us,
+            "actionJitterUs": transport.action_jitter_us,
+        },
+        "rtt": {
+            "rttUsLast": rtt.rtt_us_last,
+            "rttUsMean": rtt.rtt_us_mean,
+            "rttUsP95": rtt.rtt_us_p95,
+            "pingsSent": rtt.pings_sent,
+            "pongsReceived": rtt.pongs_received,
+        },
+        "timeSync": {
+            "source": source,
+            "synced": time_sync.synced,
+            "offsetUs": time_sync.offset_us,
+            "uncertaintyUs": time_sync.uncertainty_us,
+            "measuredOffsetUs": time_sync.measured_offset_us,
+            "resyncs": time_sync.resyncs,
+            "samplesRejected": time_sync.samples_rejected,
+        },
+        "policy": {
+            "e2eUsP50": policy.e2e_us_p50,
+            "e2eUsP95": policy.e2e_us_p95,
+            "correlatedReceived": policy.correlated_received,
+        },
+    })
 }
 
 #[cfg(test)]
@@ -470,14 +546,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn js_values_become_plain_numbers() {
-        let input = HashMap::from([
-            ("g".to_string(), Value::Bool(true)),
-            ("m".to_string(), Value::Num(3.0)),
-        ]);
-        let raw = raw(input);
-        assert_eq!(raw["g"], 1.0);
-        assert_eq!(raw["m"], 3.0);
+    fn js_values_keep_their_type() {
+        assert_eq!(TypedValue::from(Value::Bool(true)), TypedValue::Bool(true));
+        assert_eq!(TypedValue::from(Value::Num(3.0)), TypedValue::F64(3.0));
+        assert!(matches!(Value::from(TypedValue::U8(7)), Value::Num(n) if n == 7.0));
     }
 
     #[test]

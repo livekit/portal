@@ -36,34 +36,39 @@ its attributes). Mint them on your server, never in the page.
 ## Use
 
 ```ts
-import { Operator, OperatorConfig } from '@livekit/portal';
-import contract from './portal.yaml?raw'; // the same file every role loads
+import { Operator } from '@livekit/portal';
 
-const op = new Operator(OperatorConfig.fromYaml(contract, 'my-room'));
+const op = new Operator(); // or new Operator({ schema, robotSchema }), both YAML text
 
 op.onObservation((obs) => {
-  // obs.frames.cam1.frame is a VideoFrame, obs.state the matched state
+  // obs.groups.arm.values, obs.frames.cam1.frame (a VideoFrame)
   op.sendAction(policy(obs), { inReplyToTsUs: obs.timestampUs });
 });
 
 await op.connect(url, token); // token from your server
-op.videoTrack('cam1')?.attach(videoElement); // show the camera
-await op.setActiveOperator(op.localIdentity!);
+await op.findRobotParticipant(); // the robot, its schema, and clock sync
+await op.setActiveOperator(op.identity!);
 ```
 
-The API mirrors Python's, in camelCase: `Robot`, `Operator` and `Observer`,
-`send*`, `on*` callbacks and `get*` latest values, `setActiveOperator`,
-`sendKeypoint`, `performRpc` / `registerRpcMethod`, `metrics()`. A config can
-also be built from an object with the YAML file's fields:
-`new OperatorConfig('my-room', { fps: 30, videos: [...], state: [...] })`.
+The API mirrors Python's v0.4 API, in camelCase. `new Robot(schemaYaml, options)`
+takes the robot's schema (`role: robot`); `new Operator(schemas, options)` and
+`new Observer(schemas, options)` take an optional own `schema` and an optional
+expected `robotSchema`. Then `send*`, `on*` callbacks and `get*` latest values,
+views (`getViews`, `addView`, `removeView`), `setActiveOperator`,
+`sendKeypoint`, `performRpc` / `registerRpcMethod`, participants, `getTimeUs`
+and `metrics()`.
 
 **Frames.** WebRTC tracks deliver browser `VideoFrame`s. Portal closes each
 one a few frames later; `clone()` it to keep it.
 
-**Limits.** A browser robot can't publish video yet. With an E2EE key, pass
-`connect(url, token, { e2eeWorker })` with `livekit-client/e2ee-worker`.
-Video is read from the decoder with `MediaStreamTrackProcessor` (Chromium),
-or from a hidden `<video>` elsewhere, which adds about 20 ms.
+**Limits.** `livekit-client` cannot yet store or read Portal schemas in the
+room, nor tag a data track with its schema. Until it can, a browser robot (and
+an operator or observer with its own schema) fails to connect, and a browser
+operator or observer rejects the robot it finds. A browser robot can't publish
+video yet. With an E2EE key, pass `connect(url, token, { e2eeWorker })` with
+`livekit-client/e2ee-worker`. Video is read from the decoder with
+`MediaStreamTrackProcessor` (Chromium), or from a hidden `<video>` elsewhere,
+which adds about 20 ms.
 
 ## Develop
 

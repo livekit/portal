@@ -18,7 +18,12 @@
     "types": [
       "node",
       "vite/client"
-    ]
+    ],
+    "paths": {
+      "@livekit/portal": [
+        "./src/index.ts"
+      ]
+    }
   },
   "include": [
     "src",

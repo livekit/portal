@@ -95,7 +95,8 @@ participant can also add its own with `add_view`, after it has found the robot.
 Two more keys shape a view:
 
 - **`tick`** names the group or camera in `include` whose samples time the
-  observations. It defaults to the first state group.
+  observations. It defaults to the first state group, or the first camera
+  in a view without one.
 - **`max_age_ms` and `stall_behavior`**, set on a group or camera, say what a
   view does when that stream goes quiet: `drop` the observation (the default),
   `hold` the old sample, or `omit` it and deliver a placeholder. A sample's
@@ -191,58 +192,32 @@ and nobody reconnects:
 
 ```python
 await human.set_active_operator(human.identity)   # take over
-await human.set_active_operator("policy-v1")               # hand back
+await human.set_active_operator("policy-v1")      # hand back
 ```
 
-Three behaviors to know:
-
-- **Control starts unset.** A fresh robot drops every action until an operator
-  claims control.
-- **Inactive operators get no error.** Their `send_action` calls succeed and
-  the robot drops the samples. Read `get_active_operator()` to know whether you are
-  the one being run.
-- **Control survives a disconnect.** The robot keeps pointing at the same
-  identity, so a reconnect resumes control. To move it, someone sets a new
-  identity.
-
-See [Control handoffs](03-control-handoffs.md) for a human takeover and a
-supervisor, end to end.
+Control starts unset, so a fresh robot drops every action until an operator
+claims it. Inactive operators get no error, and control survives a disconnect.
+The rules, a human takeover and a supervisor are in
+[Control handoffs](03-control-handoffs.md).
 
 ## RPC
 
 Observations and actions flow continuously and may be lost. A command that
-happens once and needs an answer, such as homing or calibration, goes over RPC.
-A peer declares its RPCs in code, as functions, and any participant calls them
-with keyword arguments:
+happens once and needs an answer, such as homing, goes over RPC. Any peer
+declares RPCs in code, and any participant calls them:
 
 ```python
-@robot.rpc                                                    # on the robot, before connect
-async def move_to(x: float, y: float, speed: Annotated[float, "m/s"] = 0.1) -> str:
+@robot.rpc                                        # on the robot, before connect
+async def move_to(x: float, y: float) -> str:
     """Move the end effector to (x, y), in metres."""
     return "done"
 
-reply = await found.call("move_to", x=0.2, y=0.1)             # on the operator: "done"
+reply = await found.call("move_to", x=0.2, y=0.1)  # on the operator: "done"
 ```
 
-The name is the function's, the description its docstring, and the parameters
-its type hints. Portal adds every RPC to the schema it stores, so everyone who
-fetches the schema knows what it can call, and checks each call's arguments
-against the hints. Every RPC is also a tool an LLM agent can call:
-
-```python
-found = await op.find_robot_participant()
-tools = found.get_rpc_tools()            # LiveKit Agents function tools
-specs = found.get_rpc_tool_schemas()     # {name, description, parameters} dicts
-```
-
-RPC does not pass through the active-operator gate: a handler that must
-refuse other callers checks `call.caller_identity` itself, see
-[RPC](reference/api.md#rpc). To keep an
-RPC from an agent, pass the agent a subset of the tools. Operators and
-observers declare RPCs the same way, such as a policy's `run_task`.
-
-See [RPC in the API reference](reference/api.md#rpc) for types, errors and
-timeouts.
+Portal adds every RPC to the schema it stores, so every peer knows what it can
+call, and each RPC is also a tool an LLM agent can call. RPC does not pass
+through the active-operator gate. See [RPC](reference/api.md#rpc).
 
 ## Recording
 

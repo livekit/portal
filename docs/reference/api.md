@@ -40,8 +40,9 @@ Enum arguments take the name in any case or the enum member
 ```text
 await peer.connect(url, token)
 await peer.disconnect()
-peer.identity        # Optional[str], set after connect
-peer.room_name       # Optional[str], set after connect
+peer.on_disconnected(cb)     # cb(reason): the server or the network ended it
+peer.identity                # Optional[str], set after connect
+peer.room_name               # Optional[str], set after connect
 peer.role                    # Role.ROBOT | Role.OPERATOR | Role.OBSERVER
 ```
 
@@ -50,7 +51,10 @@ peer.role                    # Role.ROBOT | Role.OPERATOR | Role.OBSERVER
 - `connect` stores the peer's schema in the room, with the RPCs it declared:
   the robot's yaml, or an operator's or observer's `meta`, always, even when
   empty. That needs participant data blobs enabled on the server.
-- `Observer.disconnect()` also stops a recording.
+- `on_disconnected` gets LiveKit's name for the reason, such as
+  `PARTICIPANT_REMOVED`. The peer is torn down as by `disconnect()`, which
+  does not fire it, and can `connect()` again. An observer's recording is
+  finished either way.
 
 | Error | When |
 |---|---|
@@ -103,9 +107,7 @@ fetched and the clock has synced once.
 |---|---|
 | `NoRobot` | No robot within `timeout` seconds. A robot on another protocol version, or whose schema cannot be used, is logged, ignored and ends here. |
 | `TimeSyncTimeout` | The robot is there, but its clock did not answer within `timeout` seconds. |
-
-An operator takes any robot. One that needs a particular robot checks
-`get_schema()` itself, for example in `on_robot_changed`.
+| `NotConnected` | Called before `connect`, or the connection ended while waiting. |
 
 A robot that comes back with a different schema is picked up again:
 `on_robot_changed` fires and observations restart from its views.
@@ -134,7 +136,7 @@ robot.send_video_frame(track_name, frame, width=None, height=None, timestamp_us=
 | `UnknownField`, `UnknownGroup` | A name the schema does not declare. |
 | `MissingFields` | A group with only some of its fields. |
 | `DtypeMismatch` | A `bool` sent to a numeric field, a number to a `bool` field, or a fraction, `nan` or `inf` to an integer field. `int` is accepted for floats. Received values come back as `bool`, `int` or `float`, in schema order. |
-| `UnknownVideoTrack`, `WrongFrameSize`, `InvalidFrameDimensions` | The camera is not in the schema, the buffer is not `width * height * 3`, or a dimension is odd. |
+| `UnknownVideo`, `WrongFrameSize`, `InvalidFrameDimensions` | The camera is not in the schema, the buffer is not `width * height * 3`, or a dimension is odd. |
 | `ValueError`, `TypeError` | The frame is not a `uint8` `(H, W, 3)` array or bytes with dimensions. |
 
 A value outside its dtype's range is clamped and logged (`saturated`), not
@@ -209,7 +211,8 @@ and logged. Add it again in `on_robot_changed`.
 ```text
 op.send_action(values, *, group=None, timestamp_us=None, in_reply_to_ts_us=None)   # Operator
 robot.on_action(cb)        # every action from the active operator
-robot.get_action()         # {group: Action}, without groups past their max_age_ms
+robot.get_action(group)    # the group's newest Action, None past its max_age_ms
+robot.get_actions()        # {group: Action}, without groups past their max_age_ms
 ```
 
 - `values` and `group` work as in `send_state`, with the same errors.
@@ -220,8 +223,8 @@ robot.get_action()         # {group: Action}, without groups past their max_age_
   to the group's `rate` by their own timestamp.
 - The robot drops actions from anyone but the active operator, with no error
   on the sender's side.
-- An action older than its group's `max_age_ms` on arrival is dropped. A key
-  missing from `robot.get_action()` means stop.
+- An action older than its group's `max_age_ms` on arrival is dropped. `None`
+  from `robot.get_action(group)` means stop.
 
 State and actions are lossy. A command that must arrive goes over [RPC](#rpc).
 
@@ -255,22 +258,18 @@ await peer.set_active_operator(identity)     # None clears it
 peer.on_active_operator_changed(cb)          # cb(identity | None)
 ```
 
-- `set_active_operator` returns once the room has the change. The robot writes
-  its own attribute. An operator or observer asks the robot over the reserved
-  `portal.set_active_operator` RPC.
-- The pointer starts unset, and a robot with no active operator drops every
-  action. It stays on an operator that disconnects, so the same identity
-  resumes on reconnect.
+- `set_active_operator` returns once the room has the change. An operator or
+  observer asks the robot over the reserved `portal.set_active_operator` RPC.
 - It can be seeded in the robot's token with the attribute
   `lk.portal.active_operator`.
+- The rules (starts unset, survives a disconnect) are in
+  [Control handoffs](../03-control-handoffs.md#how-it-works).
 
 | Error | When |
 |---|---|
 | `NoRobot` | Operator or observer: no robot in the room within 1.5 s. A call made right after `connect` waits that long for the robot. |
 | `NotConnected` | Robot: before `connect`. |
-| `Rpc` | Code `2003`: the caller is neither an operator nor an observer. |
-
-The handoff tutorial is [Control handoffs](../03-control-handoffs.md).
+| `RpcError` | Code `2003`: the caller is neither an operator nor an observer. |
 
 ## Operators and observers
 
@@ -287,18 +286,8 @@ async def run_task(prompt: str) -> str:
 await policy.connect(url, token)
 ```
 
-At connect Portal stores, as its schema:
-
-```yaml
-# Written by Portal
-version: 2
-meta: {"description": "Pi0 policy, fine-tuned on tabletop pick and place."}
-rpcs:
-  - {"name": "run_task", "description": "Run the policy on a task until it reports done.", "params": {...}, "timeout": 10}
-```
-
-`rpcs:` is there only when it declared RPCs. `meta` and each RPC are JSON on
-one line.
+At connect Portal stores `meta` and the RPCs as its schema, shown in
+[Schema](schema.md#an-operators-or-observers-schema).
 
 ```text
 peer.get_participants() -> List[Participant]       # every operator and observer
@@ -396,7 +385,7 @@ For commands that need a reply. Every role declares and calls.
 @peer.rpc                                     # or @peer.rpc(name=, description=, timeout=10.0, hidden=False)
 peer.get_rpcs() -> List[Rpc]                  # what this peer declared, hidden ones included
 await participant.call(method, **arguments) -> Any
-await peer.perform_rpc(method, payload="", destination=None, response_timeout_ms=None) -> str
+await peer.perform_rpc(method, payload="", *, destination=None, timeout=None) -> str
 ```
 
 ```python
@@ -455,7 +444,7 @@ so every other peer and agent sees it. See
 |---|---|---|
 | `name` | the function's name | Letters, digits, `_` and `-`, at most 64. Unique per peer. A bad one raises `PortalError.InvalidRpc`. |
 | `description` | the docstring | What an agent reads. |
-| `timeout` | `10.0` | Seconds a caller waits: `call()`, the agent tools, the code environment, and `perform_rpc` without `response_timeout_ms`. |
+| `timeout` | `10.0` | Seconds a caller waits, above 0 and at most 3600: `call()`, the agent tools, the code environment, and `perform_rpc` without `timeout`. |
 | `hidden` | `False` | Left out of the stored schema: no peer, `get_raw_schema()`, agent tool or code environment sees it. It still answers a call by name, `perform_rpc` or `call()`, checked against its hints; a caller waits the default 10 s, as it cannot see `timeout`. Its name is unique among hidden and listed RPCs alike. |
 
 **Who may call.** Every peer and agent in the room may call every RPC. A
@@ -467,7 +456,7 @@ handler that serves only the active operator checks the caller itself, as
 `TypedDict` for a nested object. A default makes a parameter optional.
 `Annotated[T, "text"]` describes one. A parameter typed `RpcInvocationData`
 gets the call itself (`caller_identity`, `payload`, `request_id`,
-`response_timeout_ms`) and is not an argument. Anything else, a missing hint,
+`response_timeout` in seconds) and is not an argument. Anything else, a missing hint,
 `*args` or `**kwargs` raise `TypeError` at the decorator:
 ``move_to: parameter `frame` has a type an RPC cannot take: Frame``.
 
@@ -490,8 +479,9 @@ Any other exception answers with code `1500` and the message
 **Raw calls.** `perform_rpc` sends a string and returns the reply text as
 sent. An operator or observer calls the robot by default, the robot the active
 operator, otherwise the one other Portal peer, else `NoPeer` or
-`AmbiguousPeer`: pass `destination`. Without `response_timeout_ms` it waits
-the timeout the destination declared for the method.
+`AmbiguousPeer`: pass `destination`. Without `timeout`, in seconds, it waits
+the timeout the destination declared for the method. An error the call is
+answered with raises `RpcError`.
 
 **Limits**, from the LiveKit SDK: `RpcError.message` 256 bytes and
 `RpcError.data` 15 KB. Payloads between Portal peers have no 15 KB cap. To a
@@ -565,6 +555,8 @@ on. `call_tool()` returns them as `Output`.
 - One read returns at most 1000 outputs, 32 images and a million characters.
   The rest is dropped, and the read ends with a line saying how many.
 - `context` is text or text files. It goes into `get_system_prompt()`.
+- `action_subscription`, `e2ee_key` and `time_sync_source` are passed to its
+  `Operator`. `find_timeout` is how many seconds `connect` waits for the robot.
 - Not a sandbox. The code runs with the permissions of the user who started
   it and holds an operator's token.
 - When a run is interrupted or the process dies, actions stop and each action
@@ -596,21 +588,11 @@ obs.record_to(RrdSink("data/sessions", jpeg_quality=95))   # 0 stores frames unc
   frames, new frames are dropped and counted. Nothing else is dropped.
 - `record_to` raises what `sink.open` raises. A write that raises is logged
   once per kind and skipped.
+- `record_to` receives every state group and camera while it records;
+  `stop_recording` puts back what this peer asked for before.
 
-A sink implements `livekit.portal.recording.Sink`:
-
-```text
-open(session: SessionInfo)       # session, identity, schema, raw_schema,
-                                 # time_sync_source, started_at_us, get_time_us
-write_state(state) / write_frame(track, frame) / write_action(action)
-write_keypoint(keypoint) / write_metrics(metrics)
-write_telemetry(telemetry)                    # optional
-write_frame_dropped(track, timestamp_us)      # optional
-close()
-```
-
-The archive layout and dataset conversion are in
-[Recording](../04-recording.md).
+A sink implements `livekit.portal.recording.Sink`. Writing one, the archive
+layout and dataset conversion are in [Recording](../04-recording.md).
 
 ## Metrics
 
@@ -639,8 +621,10 @@ Operator and observer, summed over this peer's views.
 |---|---|
 | `observations_emitted` | Observations handed to callbacks. |
 | `held_observations_emitted` | Those holding at least one sample past its `max_age_ms`. The stall detector under `stall_behavior: hold`. |
-| `observations_dropped` | Ticks skipped because a stale stream was set to `drop`. |
+| `observations_dropped` | Ticks skipped: a stale stream set to `drop`, one set to `hold` with nothing to hold yet, or one set to `omit` with no frame or declared size for a placeholder. |
 | `frames_omitted` | Per camera: placeholder frames delivered under `omit`. |
+| `frames_evicted` | Per camera: frames let go while views still waited on them, past the 128 MiB a camera may hold. Logged as `[sync-evicted]`. |
+| `streams_restarted` | Streams that went back in time by over a second and started over. Logged as `[sync-restart]`. |
 | `sample_age_us_p50`, `sample_age_us_p95` | Age of the oldest live sample in an observation, relative to the observation's timestamp. A p95 near a stream's `max_age_ms` means jitter will start dropping. |
 
 ### `transport`
@@ -654,7 +638,7 @@ Every role. Per-camera fields are dicts keyed by camera name.
 | `actions_sent`, `actions_received` | Action group samples. |
 | `actions_dropped_stale` | Robot: actions older than their group's `max_age_ms` on arrival. |
 | `telemetry_sent`, `telemetry_received` | Telemetry samples. |
-| `frame_jitter_us`, `state_jitter_us`, `action_jitter_us` | RFC 3550 inter-arrival jitter, an EWMA with alpha 1/16. |
+| `frame_jitter_us`, `state_jitter_us`, `action_jitter_us` | RFC 3550 inter-arrival jitter, an EWMA with alpha 1/16. Per camera; for state, the largest over groups; for actions, the largest over senders and groups. |
 
 Compare `received` on one side with `sent` on the other. Close means the
 transport is fine and the cause is rates or `max_age_ms`. Far apart means loss
@@ -710,28 +694,28 @@ tags are in [Troubleshooting](../06-troubleshooting.md).
 
 ## Errors
 
-`PortalError` variants:
+`PortalError` variants. Each carries a `message`.
 
 | Variant | Raised when |
 |---|---|
 | `AlreadyConnected` | `connect` on a connected peer. |
-| `NotConnected` | A send, `perform_rpc`, `send_keypoint` or the robot's `set_active_operator` while not connected. |
+| `NotConnected` | A send, `perform_rpc`, `send_keypoint` or the robot's `set_active_operator` while not connected. `find_robot_participant` and `find_participant` before `connect`, or when the connection ends while they wait. |
 | `Room` | Connecting or a transport call failed. Carries the server's message. |
 | `NoRobot` | No robot in the room, or its schema has not arrived. |
 | `Schema` | The schema is not valid. The message says what and where. |
 | `SchemaFile` | Rust `Robot::from_file`: the file cannot be read. Python raises `OSError` from `open`. |
 | `NoParticipant` | `find_participant` timed out. |
 | `RpcAfterConnect` | `@peer.rpc` or `register_rpc` after `connect`. |
-| `InvalidRpc` | An RPC name that is not letters, digits, `_` and `-`, at most 64, or declared twice; a `timeout` not above 0. |
+| `InvalidRpc` | An RPC name that is not letters, digits, `_` and `-`, at most 64, or declared twice; a `timeout` not above 0 or over 3600 s. |
 | `NoTelemetrySchema` | `send_telemetry` with no telemetry fields in the schema. |
 | `UnknownGroup`, `UnknownField` | A group or field name the schema does not declare. |
 | `MissingFields` | A sent group lacks some of its fields. |
 | `DtypeMismatch` | A sent value's type disagrees with the declared dtype. |
 | `UnknownView`, `InvalidView` | `remove_view` of a view this peer did not add, or `add_view` of one that does not fit the schema. |
-| `UnknownVideoTrack`, `WrongFrameSize`, `InvalidFrameDimensions` | A bad `send_video_frame`. |
+| `UnknownVideo`, `WrongFrameSize`, `InvalidFrameDimensions` | A bad `send_video_frame`. |
 | `NoPeer`, `AmbiguousPeer` | `perform_rpc` without `destination` and no single peer to default to. |
-| `Rpc` | The remote handler raised, or the call failed in transport. |
-| `InvalidKeypoint` | A keypoint payload is not a JSON object. |
+| `Rpc` | A call answered with an error, or failed in transport, with `code`, `message` and `data`. Python raises it as `RpcError`. |
+| `InvalidKeypoint` | A keypoint payload is not a JSON object. Python raises `TypeError` first. |
 | `TimeSyncTimeout` | No clock sync with the robot in time. |
 | `WrongRole` | Rust and FFI only. The Python classes do not have the methods a role cannot call. |
 
@@ -743,33 +727,55 @@ livekit-portal = { path = "path/to/portal/livekit-portal" }
 ```
 
 ```rust
-use livekit_portal::{Operator, Options, Robot, Values};
+use std::time::Duration;
+use livekit_portal::{Operator, Options, PerformRpc, Robot, SendAction, Values};
 
 let robot = Robot::from_file("portal.yaml", Options::default())?;
 robot.connect(&url, &robot_token).await?;
 let state: Values = [("j1".to_string(), 0.1f32.into())].into();
-robot.send_state(&state, None, None)?;
+robot.send_state(&state)?;                       // or SendState { values, group, timestamp_us }
 
 let op = Operator::new(Options::default())?;
+op.on_disconnected(|reason| eprintln!("disconnected: {reason}"));
 op.connect(&url, &operator_token).await?;
-let found = op.find_robot_participant(std::time::Duration::from_secs(10)).await?;
+let found = op.find_robot_participant(Duration::from_secs(10)).await?;
 let obs = op.get_observation(Some("policy"));
+let action: Values = [("j1".to_string(), 0.2f32.into())].into();
+op.send_action(SendAction {
+    values: &action,
+    group: None,
+    timestamp_us: None,
+    in_reply_to_ts_us: obs.map(|o| o.timestamp_us),
+})?;
+let reply = op.perform_rpc(PerformRpc { method: "home", ..Default::default() }).await?;
 ```
 
-Method names match Python. The differences:
+Method names match Python. A method with more than one input takes one
+argument struct; a `&Values` converts into `SendState`, `SendAction` and
+`SendTelemetry`. The differences:
 
 | Python | Rust |
 |---|---|
 | `Robot(schema)` | `Robot::new(yaml, options)`, `Robot::from_file(path, options)` |
 | `Operator(meta={...})` | `Operator::new(Options { meta, ..Options::default() })`, `meta` a `Meta` (a JSON map) |
-| `@peer.rpc` | `peer.register_rpc(RpcMethod { name, description, params, timeout, hidden, handler })`. `params` is the JSON Schema; the handler gets the raw JSON payload. |
+| Keyword arguments | `Options { e2ee_key, time_sync_source, action_subscription, .. }` |
+| `send_state`, `send_action`, `send_telemetry` | `SendState`, `SendAction`, `SendTelemetry` |
+| `send_video_frame(name, frame, ...)` | `send_video_frame(SendVideoFrame { video, rgb, width, height, timestamp_us })` |
+| `send_keypoint(type, payload)` | `send_keypoint(SendKeypoint { kind, payload, timestamp_us })` |
+| `perform_rpc(method, payload, destination=, timeout=)` | `perform_rpc(PerformRpc { method, payload, destination, timeout })` |
+| Timeouts in seconds | `Duration` |
+| `get_action(group)`, `get_actions()` | The same, as `Arc<Action>` |
+| `@peer.rpc` | `peer.register_rpc(RpcMethod { name, description, params, timeout, hidden, handler })`. `params` is the JSON Schema; the handler gets `RpcInvocationData` with the raw JSON payload. |
 | `participant.call(method, **arguments)` | `participant.call(method, serde_json::json!({ .. }))`, returning a `serde_json::Value`. |
 | `get_rpc_tool_schemas(prefix="")` | `get_rpc_tool_schemas(prefix)`, a `Vec<serde_json::Value>`. |
-| Keyword arguments | `Options { e2ee_key, time_sync_source, action_subscription, .. }` |
 | `add_view(name, rate, include, tick=...)` | `add_view(View { name, rate, include, tick })` |
-| `on_video_frame(track_name, cb)`, `cb(track_name, frame)` | `on_video_frame(track_name, cb)`, `cb(&frame)` |
+| `on_video_frame(name, cb)`, `cb(name, frame)` | `on_video_frame(name, cb)`, `cb(&frame)` |
 | `bool`, `int`, `float` values | `TypedValue`, in a `Values` map (an `IndexMap`, in schema order). `TypedValue::F64` goes into any numeric field, whole for an integer one. |
+| `RpcError` | `PortalError::Rpc(RpcError { code, message, data })` |
 | `record_to`, `get_rpc_tools`, the code environment | Python only |
+
+`as_of` applies the [sync rules](synchronization.md#recordings) to recorded
+timestamps.
 
 | Crate | Holds |
 |---|---|
@@ -781,42 +787,16 @@ Method names match Python. The differences:
 
 ## JS
 
-The browser package in [`js/`](../../js) has the same methods in camelCase:
-`new Robot(schemaYaml, options)`, `new Operator({ meta, ...options })`,
-`getActiveOperator()`, `getParticipants()`, `findParticipant(identity, timeoutMs)`,
-`onParticipantsChanged(cb)`, `findRobotParticipant(timeoutMs)`. The options
-type is `Options`. See
-its [README](../../js/README.md) for setup and limits.
-
-```ts
-import { Operator, Robot, RpcError } from '@livekit/portal';
-
-const robot = new Robot(schemaYaml);
-await robot.registerRpc({
-  name: 'move_to',
-  description: 'Move the end effector to (x, y), in metres.',
-  params: { type: 'object', properties: { x: { type: 'number' }, y: { type: 'number' } }, required: ['x', 'y'] },
-  timeoutMs: 10_000,
-  handler: async (call) => {
-    if (call.callerIdentity !== robot.getActiveOperator()) throw new RpcError(2003, 'take control first');
-    const { x, y } = JSON.parse(call.payload);
-    return JSON.stringify(await moveTo(x, y));
-  },
-});
-
-const found = await op.findRobotParticipant();
-await found.call('move_to', { x: 0.2, y: 0.1 });       // the reply, parsed from JSON
-found.getRpcToolSchemas('robot_');                      // [{ name, description, parameters }]
-```
+The browser package in [`js/`](../../js) has the same methods in camelCase,
+with options objects and timeouts in milliseconds. Setup, errors and limits are
+in its [README](../../js/README.md). Browser peers cannot connect yet.
 
 | Python | JS |
 |---|---|
-| `@peer.rpc` | `await peer.registerRpc({ name, description, params, timeoutMs, hidden, handler })`, before `connect`; `hidden` is optional. `params` is the JSON Schema, written by hand. The handler gets `RpcInvocationData` with the raw JSON payload and returns the reply text: JSON, for `call()`. It rejects as `register_rpc` raises. |
+| `@peer.rpc` | `await peer.registerRpc({ name, description, params, timeoutMs, hidden, handler })`, before `connect`. `params` is the JSON Schema, written by hand. The handler gets `RpcInvocationData` with the raw JSON payload and returns the reply text: JSON, for `call()`. |
 | `participant.call(method, **arguments)` | `participant.call(method, args)`, resolving to the parsed reply. |
-| `get_rpc_tool_schemas(prefix="")` | `getRpcToolSchemas(prefix = '')` |
-| `get_schema()`, `get_raw_schema()` | The same, `getSchema()` and `getRawSchema()`: on the peer, a `Participant` and a `RobotParticipant`. A schema is its parsed JSON, keys as in the yaml. |
-| `peer.identity`, `peer.room_name`, `peer.role` | `peer.identity`, `peer.roomName`, `peer.role` |
-| `on_video_frame(track_name, cb)`, `cb(track_name, frame)` | `onVideoFrame(trackName, cb)`, `cb(frame)` |
-| `bool`, `int`, `float` values | `TypedValue` |
-| `PortalError` | An `Error` with the core's message; an RPC failure is livekit-client's `RpcError`. |
+| `perform_rpc(method, payload, destination=, timeout=)` | `performRpc(method, payload, { destination, timeoutMs })` |
+| `add_view(name, rate, include, tick=)` | `addView({ name, rate, include, tick })` |
+| `on_video_frame(name, cb)`, `cb(name, frame)` | `onVideoFrame(name, cb)`, `cb(frame)` |
+| `PortalError.NoRobot`, `RpcError` | `PortalError` with `kind` `'NoRobot'`, or `'Rpc'` with `code` and `data` |
 | `record_to`, `send_video_frame` on a robot | Not in the browser. |

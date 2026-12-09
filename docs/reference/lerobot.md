@@ -229,11 +229,9 @@ schema replaces the declaration, and a warning names the keys that differ.
 ## Notes
 
 - **Frames** are `(H, W, 3)` uint8 RGB arrays on both hosts.
-- **One plugin per process.** Each plugin runs its own asyncio loop in a
-  daemon thread between `connect()` and `disconnect()`, and all Portal peers
-  in a process must share one loop. Run the two sides in separate processes.
-  To register Portal callbacks directly, reach into `plugin._portal` from code
-  running on that loop.
+- **Each plugin runs its own asyncio loop** in a daemon thread between
+  `connect()` and `disconnect()`. To register Portal callbacks directly, reach
+  into `plugin._portal` from code running on that loop.
 - **Plugin discovery is import-time.** Import `lerobot_robot_livekit` or
   `lerobot_teleoperator_livekit` before instantiating the config, or have the
   package on the import path for `--robot.type=livekit`.
@@ -245,7 +243,7 @@ More in [Troubleshooting](../06-troubleshooting.md).
 
 | Symptom | Likely cause |
 |---|---|
-| `the schema was not stored` on the robot host | The LiveKit server does not have data blobs enabled. |
+| `the schema was not stored` | The LiveKit server does not have [data blobs enabled](../06-troubleshooting.md#connect-fails-with-the-schema-was-not-stored). |
 | `PortalError.NoRobot` from `LiveKitRobot.connect()` | The robot host is not in the room, or runs another Portal release. Check the room name in both tokens. |
 | Observations always empty | No observation has been built yet. Check that the robot host calls `send_feedback` with every state key and every camera at `fps`. |
 | Robot receives no actions, no errors | `active_operator` is unset or pointing elsewhere. The plugin claims control by default. With `auto_claim_control=False`, have another peer set it. Also check `action_max_age_ms` against the link's delay. |

@@ -44,13 +44,13 @@ LiveKit server.
   action. Streams run at their own rates, and each consumer picks a view of
   them. [Groups and views](docs/02-concepts.md#groups-and-views).
 - **Shared robot time.** Participants synchronize to the robot's clock, giving
-  actions, recordings, and annotations a common timeline across machines.
+  actions, recordings, and keypoints a common timeline across machines.
   [Time sync](docs/reference/api.md#time-sync).
 - **Data recording sinks.** Add an observer to record alongside any operator.
   Write Rerun archives with `RrdSink`, or implement a sink for your own storage
   format. [Data recording](docs/04-recording.md).
 - **Policy evaluation.** Record inactive policies' actions for comparison, mark
-  episodes with annotations, and measure observation-to-action latency.
+  episodes with keypoints, and measure observation-to-action latency.
   [Action subscriptions](docs/reference/api.md#action-subscription)
   and [metrics](docs/reference/api.md#metrics).
 - **A robot that describes itself.** The robot publishes its schema to the
@@ -104,7 +104,7 @@ LiveKit room. The robot accepts actions from the active operator, and a single
 call transfers control. LiveKit distributes the active-operator state through
 participant attributes, so you do not need a separate database for that handoff.
 Participants synchronize to the robot's clock, so
-frames, state, actions, and episode annotations share a timeline. The recorder
+frames, state, actions, and episode keypoints share a timeline. The recorder
 can capture both operators' actions, including what the policy proposed while
 the human was in control, with each action labeled by sender and control status.
 

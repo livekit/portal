@@ -66,18 +66,9 @@ There is no schema data in a payload. A payload is readable only with the
 yaml.
 
 An operator or observer stores and announces its own schema the same way, at
-every connect, even when it is empty:
-
-```yaml
-# Written by Portal
-version: 2
-meta: {"description":"..."}
-rpcs:
-  - {"name":"run_task","description":"...","params":{...},"timeout":10}
-```
-
-`meta` and each RPC are compact JSON on one line, and `rpcs:` is there only
-when it declared RPCs. Other peers list it once this schema has arrived.
+every connect, even when it is empty. Its format is in
+[Schema](schema.md#an-operators-or-observers-schema). Other peers list it once
+this schema has arrived.
 
 ## State, action and telemetry
 
@@ -211,7 +202,7 @@ reconnect with the same identity resumes control.
 
 ## Keypoint
 
-A free-form annotation, broadcast as a **reliable** data packet on
+A keypoint is a free-form mark, broadcast as a **reliable** data packet on
 `portal_keypoint`. The payload is UTF-8 JSON:
 
 ```json

@@ -15,9 +15,9 @@ Looking something up? [API](reference/api.md) ·
 
 ## Prerequisites
 
-- **Python 3.12** on Linux x86\_64 or aarch64 (glibc 2.35 or newer) or macOS
-  Apple Silicon. Anything else needs a [source build](#build-from-source).
-- **A LiveKit server with participant data blobs enabled.** The robot stores
+- **Python 3.10 or newer** on Linux x86\_64 or aarch64 (glibc 2.35 or newer)
+  or macOS Apple Silicon. Anything else needs a [source build](#build-from-source).
+- **A LiveKit server with participant data blobs enabled.** Every peer stores
   its schema in the room as a data blob. LiveKit Cloud has it on. On a
   self-hosted server, turn it on:
 
@@ -58,7 +58,6 @@ import datetime
 import os
 
 from livekit import api
-from livekit.protocol.room import RoomConfiguration
 
 ROOM = "portal-quickstart"
 
@@ -77,7 +76,7 @@ def mint(identity: str) -> str:
         .with_identity(identity)
         .with_grants(grants)
         # A small playout delay keeps video latency low.
-        .with_room_config(RoomConfiguration(name=ROOM, min_playout_delay=0, max_playout_delay=1))
+        .with_room_config(api.RoomConfiguration(name=ROOM, min_playout_delay=0, max_playout_delay=1))
         .with_ttl(datetime.timedelta(hours=6))
         .to_jwt()
     )
@@ -276,9 +275,9 @@ bash scripts/build_ffi_python.sh release
 cd python && uv sync
 ```
 
-On Python 3.10 or 3.11, replace `uv sync` with
-`pip install -e python/packages/livekit-portal`. Rerun the build script
-whenever the Rust code changes.
+`uv sync` sets up the whole workspace, which needs Python 3.12 for the LeRobot
+plugins. On Python 3.10 or 3.11, run `pip install -e packages/livekit-portal`
+in `python/` instead. Rerun the build script whenever the Rust code changes.
 
 ## Next steps
 

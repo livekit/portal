@@ -152,8 +152,8 @@ attribute on the robot. Any operator or observer moves it with
   the same operator resumes after a reconnect. Someone must move it elsewhere.
 - **`None` drops actions from everyone.** It does not stop the hardware.
 - **The deadman is `max_age_ms` on each action group.** The robot drops an
-  action older than that on arrival, and `robot.get_action()` leaves a group out
-  once its newest action is that old. Treat a missing group as stop. See
+  action older than that on arrival, and `robot.get_action(group)` returns
+  `None` once the group's newest action is that old. Treat `None` as stop. See
   [The action deadman](05-tuning.md#the-action-deadman).
 
 An action carries `sender` and `active`. They say who sent it and whether that
@@ -170,7 +170,7 @@ the only peer that calls `set_active_operator`. Operators ask with a keypoint.
 import asyncio
 import os
 
-from livekit.portal import Observer, PortalError, Role
+from livekit.portal import Observer, PortalError, Role, RpcError
 
 from portal_token import mint
 
@@ -207,7 +207,7 @@ async def main() -> None:
                 continue
             try:
                 await obs.set_active_operator(driver)
-            except PortalError as e:   # NoRobot while the robot is away
+            except (PortalError, RpcError) as e:   # NoRobot while the robot is away
                 print(f"[supervisor] {driver}: {e}")
     finally:
         await obs.disconnect()

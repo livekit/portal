@@ -22,8 +22,11 @@ Both peers use the robot's clock to measure one-way latency across machines.
 ## Requirements
 
 - Python 3.12 and [`uv`](https://docs.astral.sh/uv/)
-- A LiveKit server: local `livekit-server --dev` or
-  [LiveKit Cloud](https://cloud.livekit.io). Results include network latency.
+- A LiveKit server with [participant data blobs enabled](../../../docs/01-quickstart.md#prerequisites): a local
+  `livekit-server --dev` or [LiveKit Cloud](https://cloud.livekit.io). Results
+  include network latency.
+- The Portal native library, built once at the repo root:
+  `bash scripts/build_ffi_python.sh`
 
 ## Run
 

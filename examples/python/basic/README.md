@@ -20,8 +20,10 @@ stores it in the room, and the other two fetch it with `find_robot_participant()
 ## Requirements
 
 - Python 3.12 and [`uv`](https://docs.astral.sh/uv/)
-- A LiveKit server: [LiveKit Cloud](https://cloud.livekit.io) or local
-  `livekit-server --dev`.
+- A LiveKit server with [participant data blobs enabled](../../../docs/01-quickstart.md#prerequisites):
+  [LiveKit Cloud](https://cloud.livekit.io) or a local `livekit-server --dev`.
+- The Portal native library, built once at the repo root:
+  `bash scripts/build_ffi_python.sh`
 
 ## Run
 

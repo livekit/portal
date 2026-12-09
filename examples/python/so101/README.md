@@ -22,8 +22,8 @@ stores it in the room, and `teleoperator.py` reads it from there.
 ## 1. Prerequisites
 
 - Python 3.12+ and [`uv`](https://docs.astral.sh/uv/)
-- A LiveKit server. Either [LiveKit Cloud](https://cloud.livekit.io) or a
-  local one (`livekit-server --dev`)
+- A LiveKit server with [participant data blobs enabled](../../../docs/01-quickstart.md#prerequisites). Either
+  [LiveKit Cloud](https://cloud.livekit.io) or a local one (`livekit-server --dev`)
 - SO-101 leader + follower arms (Feetech STS3215 motors), each with their
   own USB-serial controller
 - One OpenCV-compatible camera on the robot side

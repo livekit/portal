@@ -99,8 +99,9 @@ its way, at most two view periods (150 ms at least). See
 
 On an action group, `max_age_ms` is how long an action stays valid on the
 robot, on the robot's clock. An older action is dropped on arrival and counted
-in `transport.actions_dropped_stale`, and `robot.get_action()` leaves the group
-out once its newest action is that old. A missing key means stop.
+in `transport.actions_dropped_stale`, and `robot.get_action(group)` returns
+`None` once the group's newest action is that old (`get_actions()` leaves the
+group out). Treat that as stop.
 
 Set it above the link's one-way delay plus jitter plus one action period. The
 default, two periods, is 66 ms at 30 Hz: enough on a local network, too tight
@@ -132,8 +133,8 @@ action group.
 - **A stream never heard from has `timestamp_us == 0`** when omitted.
 - **Check `source` before trusting a value**: anything but `Source.LIVE` is not
   a measurement of this moment.
-- **Recording and `convert` ignore it.** A recording holds raw samples, and the
-  converter skips a row with a stale stream.
+- **Recording ignores it.** A recording holds raw samples. `convert` applies it
+  when it builds rows.
 
 ## Check what is happening
 
@@ -143,6 +144,7 @@ action group.
 | `sync.observations_dropped` against `observations_emitted` | How often a `drop` stream was stale. |
 | `sync.held_observations_emitted` rising | A `hold` stream has gone quiet. |
 | `sync.frames_omitted[camera]` rising | That camera is silent. |
+| `sync.frames_evicted[camera]` rising | Frames arrive faster than a view can use them, past the 128 MiB a camera may hold. |
 | `sync.sample_age_us_p95` against `max_age_ms` | How close live samples run to the limit. |
 | `transport.states_received` (operator) against `states_sent` (robot) | Whether state is lost in transport. |
 | `transport.actions_dropped_stale` (robot) | Whether the deadman is tighter than the link. |

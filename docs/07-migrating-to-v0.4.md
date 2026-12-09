@@ -1,7 +1,7 @@
 # Migrating to v0.4
 
 v0.4 is a clean break from v0.3: the config classes, the yaml format and the
-wire protocol all changed. Work through the steps in order.
+wire protocol all changed.
 
 ## 1. Upgrade every peer together
 
@@ -9,25 +9,19 @@ v0.3 and v0.4 peers cannot share a room. A peer on another version is logged as
 `[version-mismatch]` and left out of every roster, so an operator that raises
 `PortalError.NoRobot` right after an upgrade is usually facing an old robot.
 
-The browser package in `js/` speaks v0.4 too, with the limits in its
-[README](../js/README.md).
+The browser package in `js/` cannot connect yet: `livekit-client` cannot store
+Portal schemas. See its [README](../js/README.md).
 
 ## 2. Enable data blobs on the server
 
-The robot stores its schema in the room as a participant data blob. LiveKit
-Cloud has it on. On a self-hosted `livekit-server`:
-
-```yaml
-# livekit.yaml
-enable_participant_data_blob: true
-```
-
-Without it, `robot.connect()` raises `PortalError.Room` with
-`the schema was not stored`.
+Every peer stores its schema in the room as a participant data blob. LiveKit
+Cloud has them on. On a self-hosted server, see the
+[quickstart](01-quickstart.md#prerequisites). Without them, `connect()` raises
+`PortalError.Room` with `the schema was not stored`.
 
 ## 3. Rewrite the yaml
 
-Only the robot loads it now. Everyone else fetches it from the room.
+Only the robot loads it now. Operators and observers fetch it from the room.
 
 Before:
 
@@ -92,94 +86,34 @@ views:
 - Split state into groups when parts of the robot move at different rates.
   Field names stay unique across state groups.
 - A view may name its `tick`: the entry of `include` that times its
-  observations. The default is the first state group.
+  observations. The default is the first state group, or the first camera.
 - `stall_behavior` is rejected on an action group.
 
 See [Schema](reference/schema.md) and [Tuning](05-tuning.md).
 
-## 4. Port the robot
+## 4. Port the code
 
 ```python
-# Before
-cfg = RobotConfig("session-1")
-cfg.add_video("cam1")
-cfg.add_state_typed([("j1", DType.F32), ("gripper", DType.BOOL)])
-cfg.add_action_typed([("j1", DType.F32), ("gripper", DType.BOOL)])
-cfg.set_fps(30)
-cfg.set_e2ee_key(key)
-robot = Robot(cfg)
+robot = Robot("portal.yaml", e2ee_key=key)        # was Robot(RobotConfig(...))
 
-# After
-robot = Robot("portal.yaml", e2ee_key=key)
-```
-
-- `connect`, `send_state`, `send_video_frame` and `on_action` keep their shape.
-- `send_state` takes every field of each group it covers. With several groups,
-  pass them in one dict or name one with `group=`.
-- State and video are thinned to their `rate`, so one call per control tick is
-  enough.
-- `robot.get_action()` returns `{group: Action}`. A group whose newest action is
-  older than its `max_age_ms` is left out.
-- `robot.set_active_operator(...)` is awaited, and returns once the room has
-  the change.
-
-## 5. Port the operator
-
-```python
-# Before
-cfg = OperatorConfig("session-1")
-cfg.add_video("cam1")
-cfg.add_state_typed(...)
-cfg.add_action_typed(...)
-op = Operator(cfg)
-op.on_observation(on_observation)
-await op.connect(url, token)
-await op.set_active_operator(op.identity)
-
-# After
-op = Operator()
+op = Operator()                                   # declares nothing about the robot
 op.on_observation(on_observation, view="policy")
 await op.connect(url, token)
-found = await op.find_robot_participant()     # fetches the robot's schema
+found = await op.find_robot_participant()         # fetches the schema, syncs the clock
 await op.set_active_operator(op.identity)
-```
 
-- The operator declares nothing about the robot and takes any robot.
-  `found.get_schema()` has the groups, fields, cameras, views and RPCs. One that
-  needs a particular robot checks it, for example in `on_robot_changed`. The room
-  comes from the token.
-- `obs.state` and `obs.frames` are as before. `obs.groups[name]` adds each
-  group's timestamp and `source`.
-- `add_view` works only after the robot is found. Before that it raises
-  `PortalError.NoRobot`.
-- `Operator(meta={"description": "..."})` describes the operator to the other
-  peers. It has no yaml.
-
-## 6. Port the observer
-
-```python
-# Before
-obs = Observer(ObserverConfig.from_yaml_file("portal.yaml", "session-1"))
+obs = Observer(action_subscription="active")      # the default is now "none"
 await obs.connect(url, token)
-
-# After
-obs = Observer(action_subscription="active")
-await obs.connect(url, token)
-await obs.find_robot_participant()
+await obs.find_robot_participant()                # record_to needs the schema
 obs.record_to(sink)
 ```
 
-`action_subscription` now defaults to `"none"` on `Observer` too, so a recorder
-passes `"active"` or `"all"`. `record_to` needs the robot's schema, so find the
-robot first. See [Recording](04-recording.md).
-
-## 7. Rename what is left
-
 | v0.3 | v0.4 |
 |---|---|
-| `Portal`, `PortalConfig`, `RobotConfig`, `OperatorConfig`, `ObserverConfig` | `Robot`, `Operator`, `Observer`. |
+| `Portal`, `PortalConfig`, `RobotConfig`, `OperatorConfig`, `ObserverConfig` | `Robot("portal.yaml")`, `Operator()`, `Observer()`. |
 | `add_state_typed`, `add_action_typed`, `add_video`, every `set_*` builder | The yaml, or a dict of the same shape. |
 | `set_e2ee_key`, `set_time_sync_source`, `set_action_subscription` | Constructor arguments: `e2ee_key=`, `time_sync_source=`, `action_subscription=`. |
+| `robot.get_action()` | `get_action(group)`, `None` once older than the group's `max_age_ms`, and `get_actions()`, a dict without such groups. |
 | `robot_identity()`, JS `robotIdentity` | `find_robot_participant()`, or `op.get_robot_participant().identity`. |
 | `active_operator()`, `views()`, `metrics()` | `get_active_operator()`, `get_views()`, `get_metrics()`. Every method that returns a value starts with `get_`. |
 | `now_us()`, `time_synced()` | `get_time_us()`, `is_time_synced()`. |
@@ -196,24 +130,17 @@ robot first. See [Recording](04-recording.md).
 | `sync.states_dropped`, `stale_observations_emitted`, `match_delta_us_*`, the `buffers` group | `sync.observations_dropped`, `held_observations_emitted`, `sample_age_us_*`. See [Metrics](reference/api.md#metrics). |
 | `register_rpc_method(name, handler)`, `unregister_rpc_method` | `@peer.rpc` on a type-hinted function, before `connect`. In Rust, `register_rpc(RpcMethod { .. })`. See [RPC](reference/api.md#rpc). |
 | A handler taking `RpcInvocationData` and returning a string | Keyword arguments checked against the type hints; the return value is sent as JSON. A parameter typed `RpcInvocationData` still gets the call. |
-| `perform_rpc(name, json.dumps(args), destination=...)` | `participant.call(name, **args)`, which parses the reply. `perform_rpc` stays for raw text. |
+| `perform_rpc(name, json.dumps(args), destination=..., response_timeout_ms=...)` | `participant.call(name, **args)`, which parses the reply. `perform_rpc(method, payload, destination=, timeout=)` stays for raw text, `timeout` in seconds. |
 | `RpcError.Error(code, message, data)` | `RpcError(code, message, data=None)`. |
 | JS `registerRpcMethod`, `unregisterRpcMethod` | `await peer.registerRpc({ name, description, params, timeoutMs, handler })` before `connect`. |
 | JS `peer.activeOperator`, `peer.metrics()` | `peer.getActiveOperator()`, `peer.getMetrics()`. |
 
-## 8. Re-record before converting
+## 5. Re-record before converting
 
-`livekit-portal convert` now reads an archive as one view, with one row per
-observation of it.
-
-| v0.3 | v0.4 |
-|---|---|
-| One row per action | One row per observation of `--view` (default: the robot's first view). |
-| `--max-stale-ms` defaults to 200 | Defaults to each stream's own `max_age_ms`. |
-| `--fps` defaults to the measured state rate | Defaults to the view's rate. |
-| Any archive converts | An archive recorded before v0.4 is refused: it does not hold the robot's schema. |
-
-See [Recording](04-recording.md#how-rows-are-built).
+`livekit-portal convert` reads an archive as one view, with one row per
+observation of it, at the view's rate. `--max-stale-ms` is gone: each stream's
+`max_age_ms` and `stall_behavior` apply. An archive recorded before v0.4 is
+refused. See [Recording](04-recording.md#how-rows-are-built).
 
 ## Wire format
 

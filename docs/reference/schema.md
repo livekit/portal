@@ -208,7 +208,7 @@ as its schema, always, even when `meta` is empty:
 version: 2
 meta: {"description":"Pi0 policy, fine-tuned on tabletop pick and place."}
 rpcs:
-  - {"name":"run_task","description":"...","params":{...},"timeout":10}
+  - {"name":"run_task","description":"Run the policy on a task until it reports done.","params":{"type":"object","properties":{"prompt":{"type":"string"}},"required":["prompt"]},"timeout":10}
 ```
 
 `rpcs:` is there only when it declared RPCs. `meta` and each RPC are compact

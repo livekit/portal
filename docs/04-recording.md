@@ -137,8 +137,10 @@ Alignment happens at conversion.
 - **`disconnect()` finishes the recording.** `stop_recording()` does the same
   without leaving the room, so one observer can write several archives in a row.
 - **One sink at a time.** `record_to` while already recording raises.
-- **`RrdSink(directory, jpeg_quality=95)`.** `jpeg_quality=0` stores frames
-  uncompressed: about 28 MB/s for a 640x480 camera at 30 fps.
+- **`RrdSink(directory, jpeg_quality=95)`** writes
+  `<directory>/<room>-<start time>.rrd`, the time to the microsecond.
+  `jpeg_quality=0` stores frames uncompressed: about 28 MB/s for a 640x480
+  camera at 30 fps.
 - **Only video is dropped under backpressure.** Past `max_queued_frames` waiting
   frames (default 64), new frames are dropped and counted in
   `get_metrics().observer.frames_dropped`. State, actions and keypoints never are.
@@ -151,23 +153,24 @@ Two timelines, both on the robot's clock:
 |---|---|---|
 | `observation/<field>` | state timestamp | |
 | `observation/<track>` | frame timestamp (JPEG, or raw) | |
-| `action/<sender>/<field>`, `action/<sender>/active` | `in_reply_to_ts_us`, else the action's own timestamp | action timestamp |
+| `action/<sender>/<field>`, `action_active/<sender>` | `in_reply_to_ts_us`, else the action's own timestamp | action timestamp |
 | `keypoints/<type>` | keypoint timestamp (`payload` as JSON, `sender`) | |
 | `telemetry/<sender>/<field>` | telemetry timestamp. A `/` in the field name nests further | |
 | `recorder/frames_dropped/<track>` | timestamp of a frame the recorder dropped | |
 | `metrics/*` | observer's `get_time_us()` | |
-| `portal/schema` | static: field order and dtypes, groups, tracks, time sync source, the robot's yaml | |
+| `portal/schema` | static: layout version, field order and dtypes, groups, videos, time sync source, the robot's yaml | |
 
 - **`robot_time` places an action at the observation it answered.**
 - **`action_time` keeps every action.** Rerun keeps one value per entity per
   timestamp, so two actions answering one observation would overwrite each
   other on `robot_time` alone.
-- **State fields are flat.** Field names are unique across state groups, so
-  `observation/<field>` has no group in its path.
-- **`active` is control status**, 1 when the sender was active at the recorder.
-  It does not confirm the hardware executed the action.
+- **State fields are flat.** Field names are unique across state groups and
+  never a video's name, so `observation/<field>` has no group in its path.
+- **`action_active/<sender>` is control status**, 1 when the sender was active
+  at the recorder. It does not confirm the hardware executed the action.
 - **`portal/schema` holds field order** and the robot's yaml, under
-  `robot_schema`. Rerun entities are independent, so nothing else records it.
+  `robot_schema`, with the layout `version`, now `2`. The converter refuses
+  an older layout.
 
 ## Converting
 
@@ -181,28 +184,23 @@ archives with Rerun's reader or the [Python API](#from-python).
 ### How rows are built
 
 The converter reads an archive as one view, and each observation of that view
-is one row. It is the rule a live view follows, so a row holds what
+is one row. The Rust core builds the rows by the rule a live view follows
+([Synchronization](reference/synchronization.md)), so a row holds what
 `get_observation` would have returned.
 
 - **`--view` picks the rows.** It names a view from the robot's schema, and
-  defaults to the first. The view's `tick` stream times the rows, no closer
-  together than the view's `rate`. To tick by something the schema has no
-  view for, pass a state group or camera name instead: the row then holds
-  every group and camera, one per sample of that stream.
-- **Every other stream is taken as of the row's time**: the newest sample of
-  each state group and camera in the view, at or before it.
+  defaults to the first. To tick by something the schema has no view for,
+  pass a state group or camera name instead: the row then holds every group
+  and camera, one per sample of that stream.
+- **`max_age_ms` and `stall_behavior` apply.** A `drop` stream past its
+  `max_age_ms` skips the row. A `hold` one keeps its old value. An `omit` one
+  reads `0` for a group and a black frame for a camera.
 - **The action is the newest one answering an observation at or before the
-  row**, per action group. An action with no `in_reply_to` counts by its own
-  timestamp. Of several answering the same observation, the last sent wins.
-  A policy slower than the view repeats its action across rows.
-- **A row is skipped if any sample is missing or too old.** Each stream is
-  bounded by its own `max_age_ms`. `--max-stale-ms` sets one bound for all of
-  them; `0` requires exact timestamps. `stall_behavior` is not applied: a
-  stale stream drops the row.
+  row**, per action group, within the group's `max_age_ms`. An action with no
+  `in_reply_to` counts by its own timestamp. Of several answering the same
+  observation, the last sent wins. A row with no such action is skipped.
 - **By default, rows use actions marked active at the recorder.**
   `--sender NAME` selects one sender's actions regardless of control status.
-- **A group's sample is the fields stamped together**, in one `send_state` or
-  `send_action` call.
 - **Field order comes from `portal/schema`**, never from the entity names.
 
 `--fps` defaults to the view's rate, or its tick stream's when that is lower.
@@ -238,7 +236,6 @@ peer can send them.
 | `--episode-discard` | `discard` | Keypoint type that ends an episode and drops it. |
 | `--task` | `""` | Task for an episode whose keypoint has no `task_description`. |
 | `--sender` | the active one | Take this sender's actions instead. |
-| `--max-stale-ms` | each stream's `max_age_ms` | How old any sample may be and still go into a row. |
 | `--dry-run` | | Report what each archive holds and write nothing. |
 
 With `--output lerobotv3`:
@@ -264,18 +261,19 @@ from livekit.portal.convert import EpisodeRule, Selection, read_archive
 
 archive = read_archive("data/sessions/lab-20260101T120000.rrd", view="policy")
 for episode in archive.episodes(EpisodeRule()):
-    for row in archive.rows(episode, Selection(max_stale_us=100_000)):
+    for row in archive.rows(episode, Selection()):   # Selection(sender="human")
         row.state, row.action, row.frames   # frames: (H, W, 3) uint8 RGB per camera
 ```
 
-`Selection()` bounds each stream by its own `max_age_ms`. `row.timestamp_us`
-is the observation's timestamp and `row.action_timestamp_us` the action's send
-time. `archive.keypoints` holds every keypoint, for episode rules of your own.
+`row.timestamp_us` is the observation's timestamp and
+`row.action_timestamp_us` the action's send time. `archive.keypoints` holds
+every keypoint, for episode rules of your own.
 
-To add an output format, write a class with `name`, `help`,
-`add_arguments(group)` and `from_args(args)` returning a writer with
-`open(spec)`, `write_episode(episode, rows)` and `close()`, and register it in
-`OUTPUTS` in `livekit/portal/convert/__init__.py`. See `_lerobot.py`.
+To add an output format, write an `OutputFormat`: a class with `name`, `help`,
+a static `add_arguments(group)`, a constructor taking the parsed `args`, and
+the `Writer` methods `open(spec)`, `write_episode(episode, rows)` and
+`close()`. Register it in `OUTPUTS` in `livekit/portal/convert/__init__.py`.
+See `_lerobot.py`.
 
 ## Writing a sink
 

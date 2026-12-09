@@ -33,8 +33,8 @@ The operator connects and `on_observation` never fires.
    ```
 
    `NoRobot` with a [`version-mismatch`](#version-mismatch) line means the robot
-   runs another Portal release. With a [`schema`](#schema) line, its schema could
-   not be fetched or did not parse.
+   runs another Portal release. With a [`schema`](#schema) line, its schema
+   could not be used.
 2. **Does the view exist?** `[v.name for v in op.get_views()]` lists them. A schema
    with `views: []` has none. With several, pass the name:
    `op.on_observation(cb, view="policy")`.
@@ -92,7 +92,7 @@ names a group or camera the robot lacks, or a `tick` that is not in `include`.
 3. **Does the robot know the sender?** `robot.get_participants()` must list it. If
    not, look for [`version-mismatch`](#version-mismatch). If it does, look for
    [`schema-mismatch`](#schema-mismatch).
-4. **Did the robot register `on_action`,** or does it poll `get_action()`?
+4. **Did the robot register `on_action`,** or does it poll `get_action(group)`?
 
 ### Connect fails with a metadata error
 
@@ -105,7 +105,7 @@ Add `can_update_own_metadata=True` to the token's grants.
 
 ### Connect fails with "the schema was not stored"
 
-The robot stores its schema in the room as a participant data blob, and the
+Every peer stores its schema in the room as a participant data blob, and the
 server refused it. LiveKit Cloud has data blobs on. On a self-hosted
 `livekit-server`:
 
@@ -160,17 +160,6 @@ One peer has no key or a different key. Decryption fails silently, with no
 handshake error. Confirm both sides load identical key bytes. See
 [E2EE](reference/e2ee.md).
 
-### Two peers in one process hang
-
-```
-livekit-portal: peers bound to different asyncio loops in one process; ...
-```
-
-All Portal peers in one Python process must share one asyncio loop. Connect
-them from the same loop, or run them in separate processes. The
-[lerobot plugins](reference/lerobot.md) each start their own loop, so run one
-per process.
-
 ### `ImportError` or `OSError` on import
 
 The native library did not load: no wheel for your platform, or a source
@@ -182,15 +171,16 @@ checkout that has not run `bash scripts/build_ffi_python.sh release`.
 
 ```
 [schema] cannot use the schema of robot 'robot': <reason>
+[schema] cannot read the schema of 'teleop', listing it with an empty one: <error>
 [schema] storing schema 'portal/1f0c…' again failed: <error>
 ```
 
-The first is on an operator or observer: the robot is ignored, and
-`find_robot_participant()` raises `NoRobot`. For a parse error, check the
-robot's yaml with this release's `RobotSchema.parse`. For a fetch failure,
-check that the server has
-[data blobs enabled](#connect-fails-with-the-schema-was-not-stored). The second
-is on the robot, after a reconnect.
+The first: the robot is ignored, and `find_robot_participant()` raises
+`NoRobot`. Check the robot's yaml with this release's `RobotSchema.parse`, and
+that the server has
+[data blobs enabled](#connect-fails-with-the-schema-was-not-stored). The second:
+an operator or observer is listed with no `meta` and no RPCs. The third is
+after a reconnect.
 
 ### schema-mismatch
 
@@ -234,10 +224,13 @@ the value.
 
 ```
 [bad-payload] state 'arm' does not fit the schema
+[bad-payload] action 'arm' from 'teleop' does not fit the schema
+[bad-payload] telemetry from 'teleop' does not fit the schema
 [bad-payload] keypoint from 'teleop' is not valid: <error>
 ```
 
-A payload has the wrong length for its group, or a keypoint is not valid JSON.
+A payload has the wrong length for its group or a `bool` byte other than 0 or
+1, or a keypoint is not a JSON object.
 It is dropped. With Portal on both ends this points at mismatched E2EE keys.
 With a sender of your own, check it against the
 [wire protocol](reference/wire-protocol.md).
@@ -273,17 +266,61 @@ That group is not sent or does not arrive. A few `publish-failed` lines around
 a reconnect are normal. If they persist, check connectivity, the token's TTL
 and its `can_publish`, `can_publish_data` and `can_subscribe` grants.
 
-### publish-full, presence
+### push-failed
 
 ```
-[publish-full] the keypoint queue is full, dropping one
+[push-failed] frame on 'portal.state.arm' was dropped: <error>
+```
+
+At `debug`. A sample was sent faster than its data track ships it, or while
+the track was being published. The sample is lost, as any lossy sample can be.
+
+### presence
+
+```
 [presence] the active operator was not announced: <error>
 ```
 
-The first: keypoints are sent faster than the link ships them. They are for
-sparse events. The second, on the robot: other peers still read the previous
-active operator. Check connectivity and the `can_update_own_metadata` grant,
-then set it again.
+On the robot: other peers still read the previous active operator. Check
+connectivity and the `can_update_own_metadata` grant, then set it again.
+
+### disconnected
+
+```
+[disconnected] the connection to the room ended: PARTICIPANT_REMOVED
+```
+
+The server or the network ended the connection. The peer is torn down as by
+`disconnect()`, `on_disconnected(reason)` fires, and the peer can `connect()`
+again. An observer's recording is finished.
+
+### sync-evicted
+
+```
+[sync-evicted] 'front' holds over 128 MiB of frames: dropping the oldest, so a view waiting on them may drop or hold a tick
+```
+
+Logged once per camera. Frames arrive while a view waits on a slower stream,
+and the camera's buffer is full. `sync.frames_evicted` counts them. Give the
+view a faster tick, or read the camera in a view of its own.
+
+### sync-restart
+
+```
+[sync-restart] 'arm' went back in time by more than 1 s: starting it over on its clock
+```
+
+A stream's timestamps jumped back, as when the robot restarts. Only that
+stream is cleared. `sync.streams_restarted` counts it.
+
+### playout-delay
+
+```
+[playout-delay] zero playout delay not enabled: <error>
+```
+
+At `debug`. Something else in the process connected to LiveKit first, so video
+is received with the default playout delay.
 
 ### callback-panic
 

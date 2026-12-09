@@ -16,6 +16,7 @@
 // and carries out its outputs. It mirrors `livekit-portal/src/peer.rs` and `driver.rs`.
 
 import {
+  DisconnectReason,
   ExternalE2EEKeyProvider,
   type LocalDataTrack,
   type LocalParticipant,
@@ -30,6 +31,7 @@ import {
   RpcError,
 } from 'livekit-client';
 
+import { notConnected, PortalError } from './errors';
 import { FrameStore, VideoReceiver } from './frames';
 import type {
   Action,
@@ -67,7 +69,8 @@ export interface ConnectOptions {
 export interface RpcOptions {
   /** Defaults to the robot for an operator or observer, the active operator for the robot. */
   destination?: string;
-  responseTimeoutMs?: number;
+  /** Defaults to the timeout the destination declared for the method. */
+  timeoutMs?: number;
 }
 
 // The wasm core's shapes (js/wasm/src/core.rs, js.rs).
@@ -110,6 +113,10 @@ type Output =
   | { type: 'rpcReply'; id: number; result: RpcResult }
   | { type: 'event'; event: CoreEvent }
   | { type: 'scheduleWake'; atUs: number | null };
+interface Peer {
+  identity: string;
+  attributes: Record<string, string>;
+}
 type Input =
   | { type: 'presenceChanged'; peer: string; attributes: Record<string, string> }
   | { type: 'peerLeft'; peer: string }
@@ -119,10 +126,10 @@ type Input =
   | { type: 'packet'; topic: string; from: string; payload: Uint8Array }
   | { type: 'schema'; id: number; peer: string; name: string; yaml: string | null; error: string | null }
   | { type: 'videoFrame'; peer: string; track: string; handle: number; width: number; height: number; timestampUs: number }
-  | { type: 'rpcRequest'; id: number; method: string; from: string; payload: string }
+  | { type: 'rpcRequest'; id: number; from: string; payload: string }
   | { type: 'rpcResponse'; id: number; result: RpcResult }
   | { type: 'presenceSet'; id: number; error: string | null }
-  | { type: 'linkRestored' }
+  | { type: 'linkRestored'; peers: Peer[] }
   | { type: 'wake' };
 interface Call {
   id: number;
@@ -162,6 +169,7 @@ class Callbacks {
   participantsChanged?: (participants: Participant[]) => void;
   activeOperatorChanged?: (identity: string | null) => void;
   robotChanged?: (robot: RobotParticipant | null) => void;
+  disconnected?: (reason: string) => void;
 }
 
 class Latest {
@@ -179,12 +187,17 @@ interface RemoteData {
 
 const key = (peer: string, track: string) => `${peer}\u0000${track}`;
 
+/** What a participant calls its RPCs through. */
+interface Caller {
+  performRpc(method: string, payload?: string, opts?: RpcOptions): Promise<string>;
+}
+
 /** A peer whose declared RPCs can be called, or handed to an LLM as tools. */
 abstract class Callee<S> {
   readonly identity: string;
   constructor(
     protected readonly info: PeerInfo<S>,
-    private readonly owner: Portal,
+    private readonly owner: Caller,
   ) {
     this.identity = info.identity;
   }
@@ -219,16 +232,18 @@ export class RobotParticipant extends Callee<SchemaJson> {}
 /** An operator or observer, as any other peer sees it. Its schema is empty if it could not be read. */
 export class Participant extends Callee<ParticipantSchemaJson> {
   readonly role: 'operator' | 'observer';
-  constructor(info: JsParticipant, owner: Portal) {
+  constructor(info: JsParticipant, owner: Caller) {
     super(info, owner);
     this.role = info.role;
   }
 }
 
 /** One LiveKit Portal peer. Use `Robot`, `Operator` or `Observer`. */
-export class Portal {
+export class Portal<S extends SchemaJson | ParticipantSchemaJson = SchemaJson | ParticipantSchemaJson> {
   protected core?: Core;
   private room?: Room;
+  /** Set while `connect` runs, before there is a room. */
+  private connecting = false;
   /** Counts connections: what an earlier one started is dropped when it lands. */
   private session = 0;
   /** Room events reach the core only once it is connected. */
@@ -242,8 +257,8 @@ export class Portal {
   private readonly rpcHandlers = new Map<string, RpcHandler>();
   /** Calls to Portal's own RPC methods, waiting on the core's reply. */
   private readonly rpcWaiters = new Map<number, (r: RpcResult) => void>();
-  /** Calls this peer made, waiting on the `rpcResult` event. */
-  private readonly opWaiters = new Map<number, (r: RpcResult) => void>();
+  /** Calls this peer made, waiting on the `rpcResult` event; `undefined` once disconnected. */
+  private readonly opWaiters = new Map<number, (r?: RpcResult) => void>();
   private readonly changeListeners = new Set<() => void>();
   private nextRpc = 0;
   protected readonly cb = new Callbacks();
@@ -263,65 +278,108 @@ export class Portal {
 
   /** The token needs `canUpdateOwnMetadata`: a peer announces its role as participant attributes. */
   async connect(url: string, token: string, options: ConnectOptions = {}): Promise<void> {
-    if (this.room) throw new Error('already connected');
+    if (this.room || this.connecting) throw new PortalError('AlreadyConnected', 'already connected');
+    this.connecting = true;
+    const session = ++this.session;
+    try {
+      await this.open({ url, token, options, session });
+    } catch (e) {
+      // A `disconnect` meanwhile has torn down already.
+      if (session === this.session) await this.disconnect();
+      throw e;
+    } finally {
+      this.connecting = false;
+    }
+  }
+
+  private async open({ url, token, options, session }: { url: string; token: string; options: ConnectOptions; session: number }): Promise<void> {
+    const current = () => {
+      if (session !== this.session) throw notConnected();
+    };
     await loadWasm();
+    current();
     const core = this.makeCore();
     const own = core.ownSchema() as { schema: { videos?: unknown[] } };
     if (this.role === 'robot' && own.schema.videos?.length) {
-      throw new Error('a browser robot cannot publish video tracks yet');
+      throw new PortalError('Room', 'a browser robot cannot publish video tracks yet');
     }
+    const encryption = await this.encryption(options);
+    current();
     const room = new Room({
       adaptiveStream: false,
       dynacast: false,
       ...options.roomOptions,
       frameMetadata: { worker: options.frameMetadataWorker ?? defaultFrameMetadataWorker() },
-      encryption: await this.encryption(options),
+      encryption,
     });
     this.room = room;
-    const session = ++this.session;
-    try {
-      this.listen(room, session);
-      await room.connect(url, token);
-      if (this.options.e2eeKey) await room.setE2EEEnabled(true);
-      if (this.role === 'robot') room.registerRpcMethod(wire.setActiveOperatorRpc, this.relayRpc);
-      for (const [method, handler] of this.rpcHandlers) room.registerRpcMethod(method, handler);
-      const lp = room.localParticipant;
-      const out = core.connect({
-        localIdentity: lp.identity,
-        localAttributes: lp.attributes,
-        peers: [...room.remoteParticipants.values()].map((p) => ({ identity: p.identity, attributes: p.attributes })),
-        nowUs: this.rawNowUs(),
-      }) as Output[];
-      this.live = true;
-      // The schema must be stored before this peer announces its name, so whoever reads the name can fetch it.
-      for (const o of out) if (o.type === 'defineSchema') throw schemaStoreError(o.name);
-      this.execute(out);
-      await setAttributes(lp, core.connectAttributes()).catch((e: unknown) => {
-        throw new Error(`the role attribute was not set (the token may be missing canUpdateOwnMetadata): ${e}`);
-      });
-      // What was published before the core connected.
-      for (const p of room.remoteParticipants.values()) {
-        p.dataTracks.forEach((track) => this.dataTrackPublished(track));
-        p.videoTrackPublications.forEach((pub) => pub.track && this.subscribed(pub.track, pub, p.identity));
-      }
-    } catch (e) {
-      await this.disconnect();
-      throw e;
+    this.listen(room, session);
+    await room.connect(url, token);
+    current();
+    if (this.options.e2eeKey) {
+      await room.setE2EEEnabled(true);
+      current();
     }
+    if (this.role === 'robot') room.registerRpcMethod(wire.setActiveOperatorRpc, this.relayRpc);
+    for (const [method, handler] of this.rpcHandlers) room.registerRpcMethod(method, handler);
+    const lp = room.localParticipant;
+    const out = core.connect({
+      localIdentity: lp.identity,
+      localAttributes: lp.attributes,
+      peers: peersOf(room),
+      nowUs: this.rawNowUs(),
+    }) as Output[];
+    this.live = true;
+    this.execute(out.filter((o) => o.type !== 'defineSchema'));
+    // What was published before the core connected. Later tracks come as events, each once.
+    for (const p of room.remoteParticipants.values()) {
+      p.dataTracks.forEach((track) => this.dataTrackPublished(track));
+      p.videoTrackPublications.forEach((pub) => pub.track && this.subscribed(pub.track, pub, p.identity));
+    }
+    // The schema must be stored before this peer announces its name, so whoever reads the name can fetch it.
+    for (const o of out) {
+      if (o.type !== 'defineSchema') continue;
+      await this.storeSchema(o);
+      current();
+    }
+    await setAttributes(lp, core.connectAttributes()).catch((e: unknown) => {
+      throw new PortalError('Room', `the role attribute was not set (the token may be missing canUpdateOwnMetadata): ${e}`);
+    });
+    current();
+  }
+
+  // TODO: `define_schema`, as in the Rust SDK, once livekit-client has it.
+  private async storeSchema(o: Extract<Output, { type: 'defineSchema' }>): Promise<void> {
+    throw schemaStoreError(o.name);
   }
 
   async disconnect(): Promise<void> {
+    // Ends a `connect` still on its way.
+    this.session++;
     const room = this.room;
     if (!room) return;
+    this.teardown();
+    await room.disconnect();
+  }
+
+  /**
+   * Fires when the server or the network ends the connection, with LiveKit's
+   * name for the reason, such as `PARTICIPANT_REMOVED`. The peer is then
+   * disconnected, as after `disconnect`, and can connect again.
+   */
+  onDisconnected(cb: (reason: string) => void): void {
+    this.cb.disconnected = cb;
+  }
+
+  private teardown(): void {
     this.room = undefined;
     this.live = false;
-    this.session++;
     // With no room, only the events and replies are carried out.
     this.execute(this.core!.disconnect() as Output[]);
-    const notConnected: RpcResult = { ok: null, error: { code: wire.rpcNotConnected, message: 'not connected', data: null } };
-    this.opWaiters.forEach((resolve) => resolve(notConnected));
+    this.opWaiters.forEach((resolve) => resolve());
     this.opWaiters.clear();
-    this.rpcWaiters.forEach((resolve) => resolve(notConnected));
+    const notConnectedRpc: RpcResult = { ok: null, error: { code: wire.rpcNotConnected, message: 'not connected', data: null } };
+    this.rpcWaiters.forEach((resolve) => resolve(notConnectedRpc));
     this.rpcWaiters.clear();
     this.wakeAtUs = undefined;
     clearTimeout(this.timer);
@@ -333,28 +391,32 @@ export class Portal {
     this.frames.clear();
     this.latest = new Latest();
     this.robot = undefined;
-    await room.disconnect();
+    // Waits end with `NotConnected`.
+    this.changeListeners.forEach((check) => check());
   }
 
   // --- Send -----------------------------------------------------------------
 
   /** Lossy, and never part of an observation. Fields left out carry their last sent value. */
-  sendTelemetry(values: Values, timestampUs?: number): void {
+  sendTelemetry(values: Values, opts: { timestampUs?: number } = {}): void {
     const core = this.connected();
-    this.execute(core.sendTelemetry({ values, timestampUs, nowUs: this.rawNowUs() }) as Output[]);
+    this.execute(core.sendTelemetry({ values, ...opts, nowUs: this.rawNowUs() }) as Output[]);
   }
 
   /**
-   * Send an annotation to everyone, this peer's own `onKeypoint` included.
+   * Send a keypoint to everyone, this peer's own `onKeypoint` included.
    * Returns the observers present: an empty list means nobody recorded it.
    */
-  async sendKeypoint(type: string, payload: Record<string, unknown> = {}, timestampUs?: number): Promise<string[]> {
+  async sendKeypoint(type: string, payload: Record<string, unknown> = {}, opts: { timestampUs?: number } = {}): Promise<string[]> {
     const core = this.connected();
-    const out = core.sendKeypoint({ type, payload, timestampUs, nowUs: this.rawNowUs() }) as Output[];
+    const out = core.sendKeypoint({ type, payload, ...opts, nowUs: this.rawNowUs() }) as Output[];
     for (const o of out) {
       // Awaited here, not queued, so a failure reaches the caller.
-      if (o.type === 'sendPacket') await publish(this.room!.localParticipant, o);
-      else this.execute([o]);
+      if (o.type === 'sendPacket') {
+        await publish(this.room!.localParticipant, o).catch((e: unknown) => {
+          throw new PortalError('Room', String(e));
+        });
+      } else this.execute([o]);
     }
     return core.observers();
   }
@@ -394,8 +456,8 @@ export class Portal {
    * This peer's own schema as the core parsed it, with the RPCs registered so
    * far. `undefined` until the wasm loads (the first `registerRpc` or `connect`).
    */
-  getSchema(): SchemaJson | undefined {
-    return (this.core?.ownSchema() as { schema: SchemaJson } | undefined)?.schema;
+  getSchema(): S | undefined {
+    return (this.core?.ownSchema() as { schema: S } | undefined)?.schema;
   }
   /** This peer's own schema as stored, with the RPCs registered so far. */
   getRawSchema(): string | undefined {
@@ -409,10 +471,14 @@ export class Portal {
   getParticipants(): Participant[] {
     return this.participantsOf((this.core?.participants() as JsParticipant[] | undefined) ?? []);
   }
-  /** Waits for the operator or observer `identity` and its schema. */
+  /**
+   * Waits for the operator or observer `identity` and its schema. Rejects with
+   * `NoParticipant` on timeout, `NotConnected` if this peer is not or stops being connected.
+   */
   findParticipant(identity: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<Participant> {
     const found = () => this.getParticipants().find((p) => p.identity === identity);
-    return this.waitFor(found, timeoutMs, () => new Error(`no operator or observer '${identity}' in the room, or its schema has not arrived`));
+    const timeout = () => new PortalError('NoParticipant', `no operator or observer '${identity}' in the room, or its schema has not arrived`);
+    return this.waitFor(found, timeoutMs, timeout);
   }
   /** Fires with the whole list when a participant joins (once its schema arrived), leaves or changes its schema. */
   onParticipantsChanged(cb: (participants: Participant[]) => void): void {
@@ -444,11 +510,12 @@ export class Portal {
   /**
    * With no destination the call goes to the robot for an operator or
    * observer, the active operator for the robot, else the only other Portal
-   * peer. Without `responseTimeoutMs` it waits the timeout the peer declared for `method`.
+   * peer. Without `timeoutMs` it waits the timeout the peer declared for
+   * `method`. A failed call rejects with a `PortalError` of kind `Rpc`.
    */
-  performRpc(method: string, payload: string, opts: RpcOptions = {}): Promise<string> {
+  performRpc(method: string, payload = '', opts: RpcOptions = {}): Promise<string> {
     return this.call((core, nowUs) =>
-      core.performRpc({ to: opts.destination, method, payload, timeoutMs: opts.responseTimeoutMs, nowUs }),
+      core.performRpc({ to: opts.destination, method, payload, timeoutMs: opts.timeoutMs, nowUs }),
     );
   }
 
@@ -484,7 +551,7 @@ export class Portal {
   }
 
   protected connected(): Core {
-    if (!this.core || !this.room) throw new Error('not connected');
+    if (!this.core || !this.room) throw notConnected();
     return this.core;
   }
 
@@ -493,19 +560,31 @@ export class Portal {
     const core = this.connected();
     const { id, outputs } = f(core, this.rawNowUs()) as Call;
     // The waiter is in place before the result can arrive.
-    const result = new Promise<RpcResult>((resolve) => this.opWaiters.set(id, resolve));
+    const result = new Promise<RpcResult | undefined>((resolve) => this.opWaiters.set(id, resolve));
     this.execute(outputs);
     const r = await result;
-    if (r.error?.kind === 'NoRobot') throw new Error('no robot in the room yet, or its schema has not arrived');
-    return unwrap(r);
+    if (!r) throw notConnected();
+    const { ok, error } = r;
+    if (!error) return ok ?? '';
+    if (error.kind === 'NoRobot') throw new PortalError('NoRobot', 'no robot in the room yet, or its schema has not arrived');
+    throw new PortalError('Rpc', error.message, { code: error.code, data: error.data });
   }
 
-  /** Resolves once `probe` returns a value, re-checked whenever the core reports something. */
+  /**
+   * Resolves once `probe` returns a value, re-checked whenever the core reports
+   * something. Rejects with `NotConnected` if this peer is not or stops being connected.
+   */
   protected waitFor<T>(probe: () => T | undefined, timeoutMs: number, timeout: () => Error): Promise<T> {
+    if (!this.live) return Promise.reject(notConnected());
     const now = probe();
     if (now !== undefined) return Promise.resolve(now);
     return new Promise((resolve, reject) => {
       const check = () => {
+        if (!this.live) {
+          done();
+          reject(notConnected());
+          return;
+        }
         const value = probe();
         if (value === undefined) return;
         done();
@@ -526,7 +605,7 @@ export class Portal {
   private async encryption(options: ConnectOptions): Promise<RoomOptions['encryption']> {
     const key = this.options.e2eeKey;
     if (!key) return undefined;
-    if (!options.e2eeWorker) throw new Error('an E2EE key is set: pass ConnectOptions.e2eeWorker');
+    if (!options.e2eeWorker) throw new PortalError('Room', 'an E2EE key is set: pass ConnectOptions.e2eeWorker');
     const keyProvider = new ExternalE2EEKeyProvider();
     const bytes = typeof key === 'string' ? new TextEncoder().encode(key) : key.slice();
     await keyProvider.setKey(bytes.buffer);
@@ -536,7 +615,7 @@ export class Portal {
   /** Raw local time: wall time advanced monotonically, or the host clock as is. */
   protected rawNowUs(): number {
     const ms = this.options.timeSyncSource === 'system' ? Date.now() : performance.timeOrigin + performance.now();
-    return Math.floor(ms * 1000) + (this.options.clockSkewUs ?? 0);
+    return Math.floor(ms * 1000);
   }
 
   /** One input at the local time, if `session` is still the current one. */
@@ -567,6 +646,9 @@ export class Portal {
           if (room) this.io(o, room, session);
       }
     }
+    // After the events: a callback reads a frame before it can close.
+    const released = this.core?.releasedFrames();
+    if (released?.length) this.frames.release(released);
     if (changed) this.changeListeners.forEach((check) => check());
   }
 
@@ -574,7 +656,7 @@ export class Portal {
     const lp = room.localParticipant;
     switch (o.type) {
       case 'defineSchema':
-        console.warn(`[livekit-portal] [schema] ${schemaStoreError(o.name).message}`);
+        void this.storeSchema(o).catch((e: unknown) => console.warn(`[livekit-portal] [schema] ${(e as Error).message}`));
         break;
       case 'fetchSchema': {
         // TODO: `get_schema`, as in the Rust SDK, once livekit-client has it.
@@ -785,13 +867,22 @@ export class Portal {
         const k = key(p.identity, pub.trackName);
         this.receivers.get(k)?.stop();
         this.receivers.delete(k);
+        this.frames.endTrack(k);
       })
       .on(RoomEvent.Reconnected, () => {
         // What arrived before the outage is stale: getters read nothing until fresh data arrives.
         this.latest = new Latest();
-        input({ type: 'linkRestored' });
-        // The core forgets who is in the room, and the SDK reports only what changed during the outage.
-        room.remoteParticipants.forEach(presence);
+        // The SDK reports only what changed during the outage: the core is handed the room as it is now.
+        input({ type: 'linkRestored', peers: peersOf(room) });
+      })
+      // Torn down as `disconnect` would, so the peer can connect again.
+      .on(RoomEvent.Disconnected, (reason) => {
+        if (!this.live || session !== this.session) return;
+        const name = DisconnectReason[reason ?? DisconnectReason.UNKNOWN_REASON];
+        console.warn(`[livekit-portal] [disconnected] the connection to the room ended: ${name}`);
+        this.session++;
+        this.teardown();
+        this.cb.disconnected?.(name);
       });
   }
 
@@ -802,6 +893,7 @@ export class Portal {
     if (this.role === 'robot' || track.kind !== 'video' || this.receivers.has(k)) return;
     const session = this.session;
     const receiver = new VideoReceiver(track as RemoteVideoTrack, (frame, timestampUs) => {
+      if (!this.live || session !== this.session) return frame.close();
       const handle = this.frames.add(k, frame);
       const { displayWidth: width, displayHeight: height } = frame;
       this.input({ type: 'videoFrame', peer, track: name, handle, width, height, timestampUs }, session);
@@ -814,20 +906,20 @@ export class Portal {
     if (!this.live) return Promise.reject(new RpcError(wire.rpcNotConnected, 'robot not connected'));
     const id = this.nextRpc++;
     const reply = new Promise<RpcResult>((resolve) => this.rpcWaiters.set(id, resolve));
-    const method = wire.setActiveOperatorRpc;
-    this.input({ type: 'rpcRequest', id, method, from: data.callerIdentity, payload: data.payload });
-    return reply.then(unwrap);
+    this.input({ type: 'rpcRequest', id, from: data.callerIdentity, payload: data.payload });
+    return reply.then(({ ok, error }) => {
+      if (error) throw new RpcError(error.code, error.message, error.data ?? undefined);
+      return ok ?? '';
+    });
   };
 }
 
-function unwrap({ ok, error }: RpcResult): string {
-  if (error) throw new RpcError(error.code, error.message, error.data ?? undefined);
-  return ok ?? '';
+function peersOf(room: Room): Peer[] {
+  return [...room.remoteParticipants.values()].map((p) => ({ identity: p.identity, attributes: p.attributes }));
 }
 
-// TODO: `define_schema`, as in the Rust SDK, once livekit-client has it.
 function schemaStoreError(name: string): Error {
-  return new Error(`storing the schema '${name}' in the room is not supported by livekit-client yet`);
+  return new PortalError('Room', `storing the schema '${name}' in the room is not supported by livekit-client yet`);
 }
 
 function publish(lp: LocalParticipant, o: Extract<Output, { type: 'sendPacket' }>): Promise<void> {
@@ -848,7 +940,7 @@ function defaultFrameMetadataWorker(): Worker {
 }
 
 /** The robot: publishes its state, and executes the active operator's actions. */
-export class Robot extends Portal {
+export class Robot extends Portal<SchemaJson> {
   /** `schema` is the robot's schema as YAML: it defines everything on the wire. */
   constructor(schema: string, options: Omit<Options, 'meta'> = {}) {
     super('robot', options, schema);
@@ -860,8 +952,13 @@ export class Robot extends Portal {
     this.execute(core.sendState({ values, ...opts, nowUs: this.rawNowUs() }) as Output[]);
   }
 
+  /** The newest action of `group` from the active operator; `undefined` once older than its `max_age`: stop. */
+  getAction(group: string): Action | undefined {
+    return (this.core?.getAction(group, this.rawNowUs()) as Action | null | undefined) ?? undefined;
+  }
+
   /** The newest action of each group from the active operator. A group older than its `max_age` is left out: stop. */
-  getAction(): Record<string, Action> {
+  getActions(): Record<string, Action> {
     return (this.core?.getActions(this.rawNowUs()) as Record<string, Action> | undefined) ?? {};
   }
 
@@ -872,7 +969,7 @@ export class Robot extends Portal {
 }
 
 /** What an operator and an observer share: the robot and its streams, as seen from the room. */
-export class Remote extends Portal {
+export class Remote extends Portal<ParticipantSchemaJson> {
   /** `undefined` until the robot is in the room and its schema has arrived. */
   getRobotParticipant(): RobotParticipant | undefined {
     return this.robot;
@@ -883,25 +980,28 @@ export class Remote extends Portal {
     this.cb.robotChanged = cb;
   }
 
-  /** Waits for the robot, its schema, and the first sync with its clock. Rejects on timeout. */
+  /**
+   * Waits for the robot, its schema, and the first sync with its clock. Rejects
+   * with `NoRobot` or `TimeSyncTimeout` on timeout, `NotConnected` if this peer
+   * is not or stops being connected.
+   */
   async findRobotParticipant(timeoutMs = DEFAULT_TIMEOUT_MS): Promise<RobotParticipant> {
     const deadline = performance.now() + timeoutMs;
     const robot = await this.waitFor(
       () => this.robot,
       timeoutMs,
-      () => new Error('no robot in the room yet, or its schema has not arrived'),
+      () => new PortalError('NoRobot', 'no robot in the room yet, or its schema has not arrived'),
     );
     await this.waitFor(
       () => this.isTimeSynced() || undefined,
       Math.max(0, deadline - performance.now()),
-      () => new Error(`no clock sync with the robot within ${timeoutMs} ms; is it in the room, with the same E2EE key and Portal version?`),
+      () =>
+        new PortalError(
+          'TimeSyncTimeout',
+          `no clock sync with the robot within ${timeoutMs} ms; is it in the room, with the same E2EE key and Portal version?`,
+        ),
     );
     return robot;
-  }
-
-  /** Its `meta` and the RPCs it registered. `undefined` until the wasm loads. */
-  override getSchema(): ParticipantSchemaJson | undefined {
-    return super.getSchema() as ParticipantSchemaJson | undefined;
   }
 
   /** The robot's views, with this peer's own added or replacing them. */

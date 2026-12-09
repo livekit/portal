@@ -12,21 +12,68 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// RPCs declared in code, through the driver, with no room: the core declares
-// and checks them and writes them into the stored schema.
+// The driver's own logic: its cores stepped by hand, or driven by a fake
+// LiveKit room. The rules the core decides are tested in Rust.
 import { readFileSync } from 'node:fs';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { DisconnectReason } from 'livekit-client';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
+import { PortalError } from './errors';
+import { FrameStore, VideoReceiver } from './frames';
 import { Core, initSync } from './generated/livekit_portal_wasm';
-import { Observer, Operator, type Participant, Portal, Robot, RobotParticipant } from './portal';
-import type { FrameStore } from './frames';
+import { Observer, Operator, type Participant, type Portal, Robot, RobotParticipant } from './portal';
 import type { Observation, RpcMethod } from './types';
+
+/** A LiveKit room in memory: it connects at once, and `setAttributes` waits on `FakeRoom.gate` if set. */
+const fake = vi.hoisted(() => {
+  type Handler = (...args: unknown[]) => void;
+  class FakeRoom {
+    static rooms: FakeRoom[] = [];
+    static gate?: Promise<void>;
+    readonly name = 'room';
+    readonly remoteParticipants = new Map<string, unknown>();
+    private readonly handlers = new Map<string, Handler[]>();
+    announcing = false;
+    readonly localParticipant = {
+      identity: 'me',
+      attributes: {} as Record<string, string>,
+      setAttributes: async (attributes: Record<string, string>) => {
+        this.announcing = true;
+        await FakeRoom.gate;
+        Object.assign(this.localParticipant.attributes, attributes);
+      },
+      publishDataTrack: async ({ name }: { name: string }) => ({ name, tryPush: async () => {}, unpublish: async () => {} }),
+      publishData: async () => {},
+    };
+    constructor() {
+      FakeRoom.rooms.push(this);
+    }
+    on(event: string, handler: Handler): this {
+      this.handlers.set(event, [...(this.handlers.get(event) ?? []), handler]);
+      return this;
+    }
+    emit(event: string, ...args: unknown[]): void {
+      this.handlers.get(event)?.forEach((h) => h(...args));
+    }
+    async connect(): Promise<void> {}
+    async disconnect(): Promise<void> {}
+    registerRpcMethod(): void {}
+  }
+  return { FakeRoom };
+});
+vi.mock('livekit-client', async (original) => ({ ...(await original<object>()), Room: fake.FakeRoom }));
 
 const SCHEMA = 'version: 2\n# the arm\nstate:\n  - { name: j1, dtype: f32 }';
 const PARAMS = { type: 'object', properties: { x: { type: 'number' } }, required: ['x'] };
 
 beforeAll(() => {
   initSync({ module: readFileSync(new URL('./generated/livekit_portal_wasm_bg.wasm', import.meta.url)) });
+});
+
+afterEach(() => {
+  fake.FakeRoom.rooms.length = 0;
+  fake.FakeRoom.gate = undefined;
+  vi.restoreAllMocks();
 });
 
 const rpc = (name: string, more: Partial<RpcMethod> = {}): RpcMethod => ({
@@ -38,49 +85,28 @@ const rpc = (name: string, more: Partial<RpcMethod> = {}): RpcMethod => ({
 });
 
 describe('registerRpc', () => {
-  it('adds the RPC to the stored schema', async () => {
-    const robot = new Robot(SCHEMA);
-    await robot.registerRpc(rpc('move_to'));
-    await robot.registerRpc(rpc('stop', { timeoutMs: 2500 }));
-    const entry = (name: string, timeout: number) =>
-      `{"name":"${name}","description":"Run ${name}.","params":${JSON.stringify(PARAMS)},"timeout":${timeout}}`;
-    expect(robot.getRawSchema()).toBe(
-      `${SCHEMA}\n\n# Added by Portal from the robot's code.\nrpcs:\n  - ${entry('move_to', 10)}\n  - ${entry('stop', 2.5)}\n`,
-    );
-    expect(robot.getRpcs()).toEqual([
-      { name: 'move_to', description: 'Run move_to.', params: PARAMS, timeout: 10 },
-      { name: 'stop', description: 'Run stop.', params: PARAMS, timeout: 2.5 },
-    ]);
-    expect(robot.getSchema()?.rpcs).toEqual(robot.getRpcs());
-  });
-
   it("writes an operator's meta and RPCs into the schema it stores", async () => {
     const op = new Operator({ meta: { task: 'pick' } });
     await op.registerRpc(rpc('run_task'));
     expect(op.getRawSchema()).toMatch(/^# Written by Portal\nversion: 2\nmeta: \{"task":"pick"\}\nrpcs:\n {2}- \{"name":"run_task"/);
     expect(op.getSchema()).toEqual({ version: 2, meta: { task: 'pick' }, rpcs: op.getRpcs() });
-    expect(op.getRpcs()).toMatchObject([{ name: 'run_task', timeout: 10 }]);
   });
 
-  it('passes `hidden` through', async () => {
+  it('reads RPCs back with their timeout in ms, hidden ones only in getRpcs', async () => {
     const robot = new Robot(SCHEMA);
+    await robot.registerRpc(rpc('stop', { timeoutMs: 2500 }));
     await robot.registerRpc(rpc('reset', { hidden: true }));
-    expect(robot.getRpcs()).toMatchObject([{ name: 'reset', hidden: true }]);
+    const stop = { name: 'stop', description: 'Run stop.', params: PARAMS, timeoutMs: 2500 };
+    expect(robot.getRpcs()).toEqual([stop, { name: 'reset', description: 'Run reset.', params: PARAMS, timeoutMs: 10_000, hidden: true }]);
+    expect(robot.getSchema()?.rpcs).toEqual([stop]);
   });
 
-  it('refuses what the core refuses, with its message', async () => {
+  it("rejects with a PortalError of the core's kind", async () => {
     const robot = new Robot(SCHEMA);
-    await expect(robot.registerRpc(rpc('arm.move_to'))).rejects.toThrow('RPC name `arm.move_to`: use letters');
-    await expect(robot.registerRpc(rpc('go', { timeoutMs: 0 }))).rejects.toThrow('`timeout` must be above 0');
-    expect(robot.getRpcs()).toEqual([]);
-  });
-
-  it('is refused once the core has connected', async () => {
-    const robot = new Robot(SCHEMA);
-    await robot.registerRpc(rpc('home'));
-    // What `connect` does to the core, without a room.
-    (robot as unknown as { core: Core }).core.connect({ localIdentity: 'robot', localAttributes: {}, peers: [], nowUs: 1 });
-    await expect(robot.registerRpc(rpc('late'))).rejects.toThrow('RPCs are declared before connect');
+    const e = await robot.registerRpc(rpc('arm.move_to')).catch((e: unknown) => e);
+    expect(e).toBeInstanceOf(PortalError);
+    expect(e).toMatchObject({ kind: 'InvalidRpc', message: expect.stringContaining('RPC name `arm.move_to`') });
+    expect(new Error('plain')).not.toBeInstanceOf(PortalError);
   });
 });
 
@@ -95,11 +121,11 @@ describe('a participant', () => {
   it('calls an RPC with JSON arguments and parses the reply', async () => {
     const sent: unknown[] = [];
     const owner = {
-      performRpc: async (method: string, payload: string, opts: unknown) => {
+      performRpc: async (method: string, payload?: string, opts?: unknown) => {
         sent.push([method, payload, opts]);
         return payload === '{}' ? '' : '{"at":[1,2]}';
       },
-    } as unknown as Portal;
+    };
     const robot = new RobotParticipant(robotInfo, owner);
     expect(await robot.call('home', { x: 1 })).toEqual({ at: [1, 2] });
     expect(await robot.call('stop')).toBeNull();
@@ -110,7 +136,7 @@ describe('a participant', () => {
   });
 
   it('lists its RPCs as tool schemas, named after a prefix', () => {
-    const robot = new RobotParticipant(robotInfo, {} as Portal);
+    const robot = new RobotParticipant(robotInfo, { performRpc: async () => '' });
     expect(robot.getRpcToolSchemas()).toEqual(robotInfo.rpcTools);
     expect(robot.getRpcToolSchemas('robot_')).toEqual([{ name: 'robot_home', description: 'Go home.', parameters: PARAMS }]);
     expect([robot.identity, robot.getRawSchema()]).toEqual(['robot', SCHEMA]);
@@ -119,11 +145,11 @@ describe('a participant', () => {
 
 // A driver's core stepped by hand, the way its room would step it.
 type Out = { type: string; [k: string]: any };
-type Driven = { makeCore(): Core; execute(out: Out[]): void };
+type Driven = { makeCore(): Core; execute(out: Out[]): void; live: boolean; frames: FrameStore };
 const T0 = 1_700_000_000_000_000;
 const driven = (p: Portal) => p as unknown as Driven;
-const step = (p: Portal, input: object) => {
-  const out = driven(p).makeCore().step(input, T0) as Out[];
+const step = (p: Portal, input: object, nowUs = T0) => {
+  const out = driven(p).makeCore().step(input, nowUs) as Out[];
   driven(p).execute(out);
   return out;
 };
@@ -133,6 +159,7 @@ function join(p: Portal, identity: string) {
   const core = driven(p).makeCore();
   const out = core.connect({ localIdentity: identity, localAttributes: {}, peers: [], nowUs: T0 }) as Out[];
   driven(p).execute(out);
+  driven(p).live = true;
   const define = out.find((o) => o.type === 'defineSchema');
   return { identity, attributes: core.connectAttributes() as Record<string, string>, yaml: define?.yaml as string };
 }
@@ -145,30 +172,21 @@ function arrive(p: Portal, peer: { identity: string; attributes: Record<string, 
 }
 
 describe('participants', () => {
-  it("lists every operator and observer with its meta and RPCs, sorted, without the robot", async () => {
+  it('hands each one over with its role, schema and RPCs as tools', async () => {
     const robot = new Robot(SCHEMA);
-    await robot.registerRpc(rpc('home'));
     join(robot, 'robot');
-    const op = new Operator({ meta: { task: 'pick', arm: { dof: 6 } } });
-    await op.registerRpc(rpc('run_task'));
-    const observer = new Observer();
-    const opPeer = join(op, 'op');
-    const obsPeer = join(observer, 'obs');
-
-    expect(robot.getParticipants()).toEqual([]);
-    arrive(robot, opPeer);
-    arrive(robot, obsPeer);
-    const [obs, found] = robot.getParticipants();
-    expect([obs!.identity, obs!.role, found!.identity, found!.role]).toEqual(['obs', 'observer', 'op', 'operator']);
-    expect(found!.getSchema()).toEqual({ version: 2, meta: { task: 'pick', arm: { dof: 6 } }, rpcs: op.getRpcs() });
+    const op = new Operator({ meta: { task: 'pick' } });
+    await op.registerRpc(rpc('run_task', { timeoutMs: 1500 }));
+    const seen: Participant[][] = [];
+    robot.onParticipantsChanged((list) => seen.push(list));
+    arrive(robot, join(op, 'op'));
+    const [found] = robot.getParticipants();
+    expect([found!.identity, found!.role]).toEqual(['op', 'operator']);
+    expect(found!.getSchema()).toEqual({ version: 2, meta: { task: 'pick' }, rpcs: op.getRpcs() });
+    expect(found!.getSchema().rpcs[0]!.timeoutMs).toBe(1500);
     expect(found!.getRawSchema()).toBe(op.getRawSchema());
-    expect(found!.getRawSchema()).toMatch(/^# Written by Portal\nversion: 2\nmeta: \{"task":"pick","arm":\{"dof":6\}\}\nrpcs:\n/);
-    expect(found!.getSchema()).not.toHaveProperty('role');
     expect(found!.getRpcToolSchemas('op_')).toEqual([{ name: 'op_run_task', description: 'Run run_task.', parameters: PARAMS }]);
-
-    // An operator sees the observer, never the robot nor itself.
-    arrive(op, obsPeer);
-    expect(op.getParticipants().map((p) => p.identity)).toEqual(['obs']);
+    expect(seen.map((list) => list.map((p) => p.identity))).toEqual([['op']]);
   });
 
   it('has no schema of its own until its core exists', () => {
@@ -178,43 +196,21 @@ describe('participants', () => {
     expect(plain.getSchema()).toEqual({ version: 2, meta: {}, rpcs: [] });
   });
 
-  it('finds an operator and an observer once their schema arrives, and times out on anyone else', async () => {
+  it('finds one once it arrives, and times out with NoParticipant on anyone else', async () => {
     const robot = new Robot(SCHEMA);
     join(robot, 'robot');
-    const opPeer = join(new Operator({ meta: { who: 'op' } }), 'op');
-    const obsPeer = join(new Observer({ meta: { who: 'obs' } }), 'obs');
-
     const op = robot.findParticipant('op', 1000);
-    const obs = robot.findParticipant('obs', 1000);
-    const fetch = step(robot, { type: 'presenceChanged', peer: 'op', attributes: opPeer.attributes }).find((o) => o.type === 'fetchSchema')!;
-    arrive(robot, obsPeer);
-    expect((await obs).getSchema().meta).toEqual({ who: 'obs' });
-    // `op` is in the room, and found only once its schema arrives.
-    expect(robot.getParticipants().map((p) => p.identity)).toEqual(['obs']);
-    step(robot, { type: 'schema', id: fetch.id, peer: 'op', name: fetch.name, yaml: opPeer.yaml });
-    const found = await op;
-    expect([found.identity, found.role, found.getSchema().meta]).toEqual(['op', 'operator', { who: 'op' }]);
-    expect((await robot.findParticipant('op')).identity).toBe('op');
-
-    await expect(robot.findParticipant('nobody', 50)).rejects.toThrow("no operator or observer 'nobody' in the room, or its schema has not arrived");
-  });
-
-  it('hands each participants list to onParticipantsChanged as participants', () => {
-    const robot = new Robot(SCHEMA);
-    join(robot, 'robot');
-    const seen: string[][] = [];
-    robot.onParticipantsChanged((list: Participant[]) => seen.push(list.map((p) => `${p.identity}:${p.role}:${JSON.stringify(p.getSchema().meta)}`)));
-    arrive(robot, join(new Operator({ meta: { v: 1 } }), 'op'));
-    step(robot, { type: 'peerLeft', peer: 'op' });
-    expect(seen).toEqual([['op:operator:{"v":1}'], []]);
+    arrive(robot, join(new Operator({ meta: { who: 'op' } }), 'op'));
+    expect((await op).getSchema().meta).toEqual({ who: 'op' });
+    await expect(robot.findParticipant('nobody', 10)).rejects.toMatchObject({ kind: 'NoParticipant' });
   });
 
   it("hands a camera frame over as the browser frame its handle names", () => {
     const op = new Operator();
     join(op, 'op');
     arrive(op, join(new Robot(`${SCHEMA}\nvideos:\n  - { name: cam, codec: h264, rate: 30 }\nviews:\n  - { name: cams, rate: 30, include: [cam] }`), 'r1'));
-    const browserFrame = {} as VideoFrame;
-    const handle = (op as unknown as { frames: FrameStore }).frames.add('r1\u0000cam', browserFrame);
+    const browserFrame = { close() {} } as VideoFrame;
+    const handle = driven(op).frames.add('r1\u0000cam', browserFrame);
     const seen: Observation[] = [];
     op.onObservation((o) => seen.push(o));
     step(op, { type: 'videoFrame', peer: 'r1', track: 'cam', handle, width: 4, height: 2, timestampUs: T0 });
@@ -223,7 +219,7 @@ describe('participants', () => {
     expect(seen.map((o) => o.frames.cam)).toStrictEqual([expected]);
   });
 
-  it('hands the robot to onRobotChanged as a participant, and undefined when it leaves', () => {
+  it('hands the robot to onRobotChanged as a participant, and null when it leaves', () => {
     const op = new Operator();
     join(op, 'op');
     const robots: (string | null)[] = [];
@@ -233,5 +229,136 @@ describe('participants', () => {
     step(op, { type: 'peerLeft', peer: 'r1' });
     expect(op.getRobotParticipant()).toBeUndefined();
     expect(robots).toEqual(['r1', null]);
+  });
+});
+
+describe('frames', () => {
+  type Frame = VideoFrame & { closed: boolean };
+  const browserFrame = () => {
+    const frame = { closed: false, close: () => void (frame.closed = true) };
+    return frame as unknown as Frame;
+  };
+
+  it('stay open while the core holds them', () => {
+    const op = new Operator();
+    join(op, 'op');
+    // The view waits for `arm`, so the core buffers every camera frame meanwhile.
+    const schema = `version: 2\nstate:\n  - { group: arm, rate: 30, fields: [{ name: j1, dtype: f32 }] }\nvideos:\n  - { name: cam, codec: h264, rate: 30 }\nviews:\n  - { name: v, rate: 30, include: [arm, cam], tick: arm }`;
+    arrive(op, join(new Robot(schema), 'r1'));
+    const frames = Array.from({ length: 20 }, browserFrame);
+    frames.forEach((frame, i) => {
+      const handle = driven(op).frames.add('r1\u0000cam', frame);
+      step(op, { type: 'videoFrame', peer: 'r1', track: 'cam', handle, width: 4, height: 2, timestampUs: T0 + i * 33_333 }, T0 + i * 33_333);
+    });
+    expect(frames.filter((f) => f.closed)).toEqual([]);
+    void op.disconnect();
+    driven(op).frames.clear();
+    expect(frames.every((f) => f.closed)).toBe(true);
+  });
+
+  it('close once released and past the newest of their track, or all once the track ends', () => {
+    const store = new FrameStore();
+    const frames = Array.from({ length: 10 }, browserFrame);
+    const ids = frames.map((f) => store.add('cam', f));
+    expect(frames.some((f) => f.closed)).toBe(false);
+    store.release(ids);
+    expect(frames.map((f) => f.closed)).toEqual([true, true, false, false, false, false, false, false, false, false]);
+    store.endTrack('cam');
+    expect(frames.every((f) => f.closed)).toBe(true);
+  });
+
+  it('stop ends a read waiting for the next frame', async () => {
+    let cancelled = false;
+    vi.stubGlobal(
+      'MediaStreamTrackProcessor',
+      class {
+        readable = new ReadableStream<VideoFrame>({ cancel: () => void (cancelled = true) });
+      },
+    );
+    const receiver = new VideoReceiver({ mediaStreamTrack: {} } as never, () => {});
+    receiver.stop();
+    await vi.waitFor(() => expect(cancelled).toBe(true));
+    vi.unstubAllGlobals();
+  });
+});
+
+describe('connect', () => {
+  const room = (i = 0) => fake.FakeRoom.rooms[i]!;
+  const options = { frameMetadataWorker: {} as Worker };
+  /** Connects as far as livekit-client allows today: storing the schema is faked. */
+  const portal = <P extends Portal>(p: P) => {
+    (p as unknown as { storeSchema(): Promise<void> }).storeSchema = async () => {};
+    return p;
+  };
+  /** Holds `setAttributes` until the returned function is called. */
+  const holdAnnouncement = () => {
+    let release!: () => void;
+    fake.FakeRoom.gate = new Promise((resolve) => (release = resolve));
+    return release;
+  };
+  const announcing = () => vi.waitFor(() => expect(room()?.announcing).toBe(true));
+
+  it('refuses a second connect while the first is on its way', async () => {
+    const op = portal(new Operator());
+    const first = op.connect('ws://x', 't', options);
+    await expect(op.connect('ws://x', 't', options)).rejects.toMatchObject({ kind: 'AlreadyConnected' });
+    await first;
+    expect(fake.FakeRoom.rooms).toHaveLength(1);
+  });
+
+  it('ends with NotConnected if disconnected while announcing itself', async () => {
+    const op = portal(new Operator());
+    const announce = holdAnnouncement();
+    const connecting = op.connect('ws://x', 't', options);
+    await announcing();
+    await op.disconnect();
+    announce();
+    await expect(connecting).rejects.toMatchObject({ kind: 'NotConnected' });
+    expect(op.livekitRoom).toBeUndefined();
+  });
+
+  it('hands a data track published meanwhile to the core once', async () => {
+    const spy = vi.spyOn(Core.prototype, 'step');
+    const op = portal(new Operator());
+    const announce = holdAnnouncement();
+    const connecting = op.connect('ws://x', 't', options);
+    await announcing();
+    const track = { publisherIdentity: 'robot', info: { name: 'portal.state.arm', sid: 'DT1' } };
+    room().remoteParticipants.set('robot', {
+      identity: 'robot',
+      attributes: {},
+      dataTracks: new Map([['DT1', track]]),
+      videoTrackPublications: new Map(),
+    });
+    room().emit('dataTrackPublished', track);
+    announce();
+    await connecting;
+    const published = spy.mock.calls.filter(([input]) => (input as { type: string }).type === 'trackPublished');
+    expect(published).toHaveLength(1);
+  });
+
+  it('tears down when the server ends the connection, ending waits, and can connect again', async () => {
+    const op = portal(new Observer());
+    const reasons: string[] = [];
+    op.onDisconnected((reason) => reasons.push(reason));
+    await expect(op.findRobotParticipant()).rejects.toMatchObject({ kind: 'NotConnected' });
+    await op.connect('ws://x', 't', options);
+    const waiting = op.findRobotParticipant();
+    room().emit('disconnected', DisconnectReason.PARTICIPANT_REMOVED);
+    expect(reasons).toEqual(['PARTICIPANT_REMOVED']);
+    await expect(waiting).rejects.toMatchObject({ kind: 'NotConnected' });
+    expect(op.livekitRoom).toBeUndefined();
+    await op.connect('ws://x', 't', options);
+    expect(op.livekitRoom).toBe(room(1));
+  });
+
+  it('hands the core everyone in the room when the link comes back', async () => {
+    const spy = vi.spyOn(Core.prototype, 'step');
+    const op = portal(new Operator());
+    await op.connect('ws://x', 't', options);
+    room().remoteParticipants.set('robot', { identity: 'robot', attributes: { a: '1' }, dataTracks: new Map(), videoTrackPublications: new Map() });
+    room().emit('reconnected');
+    const restored = spy.mock.calls.map(([input]) => input as { type: string }).filter((i) => i.type === 'linkRestored');
+    expect(restored).toEqual([{ type: 'linkRestored', peers: [{ identity: 'robot', attributes: { a: '1' } }] }]);
   });
 });

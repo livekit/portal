@@ -16,13 +16,15 @@ export {
   Observer,
   Operator,
   Participant,
-  Portal,
-  Remote,
   Robot,
   RobotParticipant,
   setLogLevel,
   type ConnectOptions,
+  type Portal,
+  type Remote,
   type RpcOptions,
 } from './portal';
+export { PortalError, type PortalErrorKind } from './errors';
 export type * from './types';
+/** Thrown by an RPC handler to answer with a code. */
 export { RpcError } from 'livekit-client';

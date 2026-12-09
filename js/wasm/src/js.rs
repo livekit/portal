@@ -23,7 +23,7 @@ use livekit_portal_core::metrics::PortalMetrics;
 use livekit_portal_core::rpc::RpcError;
 use livekit_portal_core::types::{GroupSample, Source, TimeSyncSource, TypedValue};
 use livekit_portal_core::{
-    Action, Event, Keypoint, OpId, Output, ParticipantInfo, RobotInfo, Values, View,
+    Action, Event, Keypoint, OpId, Output, ParticipantInfo, RobotInfo, Rpc, Values, View,
 };
 use serde::{Deserialize, Serialize, Serializer};
 use serde_bytes::ByteBuf;
@@ -360,11 +360,11 @@ impl<'a> From<&'a WebFrame> for JsFrame<'a> {
                 source: source_name(f.source),
             },
             WebFrame::Handle(h) => Self {
-                handle: Some(h.id),
+                handle: Some(h.frame.id),
                 data: None,
-                width: h.width,
-                height: h.height,
-                timestamp_us: h.timestamp_us,
+                width: h.frame.width,
+                height: h.frame.height,
+                timestamp_us: h.frame.timestamp_us,
                 source: source_name(h.source),
             },
         }
@@ -409,7 +409,7 @@ impl From<&RobotInfo> for JsPeer {
             identity: r.identity.clone(),
             role: None,
             yaml: r.yaml.clone(),
-            schema: r.schema.to_json(),
+            schema: schema(r.schema.to_json(), &r.schema.rpcs),
             rpc_tools: r.schema.rpc_tools(),
         }
     }
@@ -421,7 +421,7 @@ impl From<&ParticipantInfo> for JsPeer {
             identity: p.identity.clone(),
             role: Some(p.role.name()),
             yaml: p.yaml.clone(),
-            schema: p.schema.to_json(),
+            schema: schema(p.schema.to_json(), &p.schema.rpcs),
             rpc_tools: p.schema.rpc_tools(),
         }
     }
@@ -429,6 +429,25 @@ impl From<&ParticipantInfo> for JsPeer {
 
 pub fn participants(list: &[Arc<ParticipantInfo>]) -> Vec<JsPeer> {
     list.iter().map(|p| JsPeer::from(p.as_ref())).collect()
+}
+
+/// An RPC as JS reads it: `timeoutMs` in place of the schema's `timeout` in seconds.
+pub fn rpc(rpc: &Rpc) -> serde_json::Value {
+    let mut json = rpc.to_json();
+    if let Some(fields) = json.as_object_mut() {
+        fields.remove("timeout");
+        let ms = u64::try_from(rpc.timeout.as_millis()).unwrap_or(u64::MAX);
+        fields.insert("timeoutMs".into(), ms.into());
+    }
+    json
+}
+
+/// A schema as JS reads it: its RPCs as `rpc` writes them.
+pub fn schema(mut json: serde_json::Value, rpcs: &[Rpc]) -> serde_json::Value {
+    if let Some(fields) = json.as_object_mut() {
+        fields.insert("rpcs".into(), rpcs.iter().map(rpc).collect());
+    }
+    json
 }
 
 pub fn view(v: &View) -> serde_json::Value {

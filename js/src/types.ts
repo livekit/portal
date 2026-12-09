@@ -36,8 +36,6 @@ export interface Options {
    * schema with the RPCs it registered. A robot's `meta` is in its schema.
    */
   meta?: Record<string, unknown>;
-  /** Test hook: shifts this peer's raw clock. */
-  clockSkewUs?: number;
 }
 
 /**
@@ -113,7 +111,7 @@ export interface View {
   tick?: string | null;
 }
 
-/** An annotation. Portal doesn't interpret `type` or `payload`. */
+/** A marker in the session, such as the start of an episode. Portal doesn't interpret `type` or `payload`. */
 export interface Keypoint {
   type: string;
   payload: Record<string, unknown>;
@@ -152,13 +150,12 @@ export interface RpcMethod {
   handler: RpcHandler;
 }
 
-/** A declared RPC, as a stored schema lists it under `rpcs`. */
+/** A declared RPC, as a stored schema lists it under `rpcs` (where its timeout is in seconds). */
 export interface Rpc {
   name: string;
   description: string;
   params: Record<string, unknown>;
-  /** Seconds. */
-  timeout: number;
+  timeoutMs: number;
   /** Only in this peer's own `getRpcs()`: a stored schema never lists a hidden one. */
   hidden?: true;
 }
@@ -176,6 +173,10 @@ export interface PortalMetrics {
     heldObservationsEmitted: number;
     observationsDropped: number;
     framesOmitted: Record<string, number>;
+    /** Per video: frames dropped to keep its buffer under the core's byte budget. */
+    framesEvicted: Record<string, number>;
+    /** Streams restarted after a clock step. */
+    streamsRestarted: number;
     sampleAgeUsP50: number | null;
     sampleAgeUsP95: number | null;
   };

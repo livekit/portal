@@ -84,26 +84,6 @@ describe('wasm core', () => {
     expect(observer.connectAttributes()).toMatchObject({ 'lk.portal.schema': define!.name });
   });
 
-  it('lists an operator or observer, with its schema, once the schema arrives', () => {
-    const { robot } = pair();
-    const op2 = new Core({ role: 'operator', options: { meta: { task: 'pick' } } });
-    const [define] = ofType(op2.connect({ localIdentity: 'op2', localAttributes: {}, peers: [], nowUs: T0 }) as Out[], 'defineSchema');
-    let out = robot.step({ type: 'presenceChanged', peer: 'op2', attributes: op2.connectAttributes() }, T0) as Out[];
-    expect(events(out).filter((e) => e.kind === 'participantsChanged')).toEqual([]);
-    const [fetch] = ofType(out, 'fetchSchema');
-    expect(fetch).toMatchObject({ peer: 'op2', name: define!.name });
-    out = robot.step({ type: 'schema', id: fetch!.id, peer: 'op2', name: fetch!.name, yaml: define!.yaml }, T0) as Out[];
-    const op2Info = {
-      identity: 'op2',
-      role: 'operator',
-      yaml: define!.yaml,
-      schema: { version: 2, meta: { task: 'pick' }, rpcs: [] },
-      rpcTools: [],
-    };
-    expect(events(out)).toContainEqual({ kind: 'participantsChanged', data: [op2Info] });
-    expect(robot.participants()).toEqual([op2Info]);
-  });
-
   it('stores the schema and opens a data track per state group', () => {
     const { robotOut, define, fetch } = pair();
     expect(define.name).toMatch(/^portal\//);
@@ -136,25 +116,13 @@ describe('wasm core', () => {
     });
   });
 
-  it('carries clock packets and keypoints by LiveKit topic', () => {
+  it('carries keypoints by LiveKit topic', () => {
     const { robot, op } = pair();
-    const deliver = (out: Out[], from: string, to: Core, nowUs: number) =>
-      ofType(out, 'sendPacket').flatMap((o) => to.step({ type: 'packet', topic: o.topic, from, payload: o.payload }, nowUs) as Out[]);
-    let out = op.step({ type: 'wake' }, T0) as Out[];
-    const seen: Out[] = [];
-    for (let now = T0; !op.isTimeSynced() && now < T0 + 10_000_000; ) {
-      const wake = ofType(out, 'scheduleWake')[0]?.atUs ?? now + 100_000;
-      const pongs = deliver(out, 'op', robot, now + 1000);
-      seen.push(...deliver(pongs, 'robot', op, now + 2000));
-      now = Math.max(wake, now + 2000);
-      out = op.step({ type: 'wake' }, now) as Out[];
-      seen.push(...out);
-    }
-    expect(events(seen)).toContainEqual({ kind: 'timeSynced' });
-
     const mark = robot.sendKeypoint({ type: 'recording', payload: { task: 'pick' }, timestampUs: T0, nowUs: T0 }) as Out[];
-    expect(ofType(mark, 'sendPacket')[0]).toMatchObject({ topic: 'portal_keypoint', reliable: true, to: null });
-    expect(events(deliver(mark, 'robot', op, T0))).toContainEqual({
+    const [packet] = ofType(mark, 'sendPacket');
+    expect(packet).toMatchObject({ topic: 'portal_keypoint', reliable: true, to: null });
+    const delivered = op.step({ type: 'packet', topic: packet!.topic, from: 'robot', payload: packet!.payload }, T0) as Out[];
+    expect(events(delivered)).toContainEqual({
       kind: 'keypoint',
       data: { type: 'recording', payload: { task: 'pick' }, timestampUs: T0, sender: 'robot' },
     });
@@ -189,7 +157,7 @@ describe('wasm core', () => {
     const got = op.step({ type: 'schema', id: fetch!.id, peer: 'robot', name: fetch!.name, yaml: define!.yaml }, T0) as Out[];
     const found = events(got).find((e) => e.kind === 'robotChanged')?.data;
     expect(found.rpcTools).toEqual([{ name: 'home', description: 'Go home.', parameters: { type: 'object' } }]);
-    expect(found.schema.rpcs).toEqual([{ name: 'home', description: 'Go home.', params: { type: 'object' }, timeout: 1.5 }]);
+    expect(found.schema.rpcs).toEqual([{ name: 'home', description: 'Go home.', params: { type: 'object' }, timeoutMs: 1500 }]);
     // A call without a timeout waits the one the robot declared.
     const { outputs } = op.performRpc({ method: 'home', payload: '{}', nowUs: T0 }) as { outputs: Out[] };
     expect(ofType(outputs, 'rpc')[0]).toMatchObject({ to: 'robot', method: 'home', timeoutMs: 1500 });
@@ -197,6 +165,10 @@ describe('wasm core', () => {
 
   it('reports metrics as plain numbers', () => {
     const { robot } = pair();
-    expect(robot.metrics()).toMatchObject({ transport: { statesSent: 0 }, timeSync: { source: 'portal' } });
+    expect(robot.metrics()).toMatchObject({
+      sync: { framesEvicted: {}, streamsRestarted: 0 },
+      transport: { statesSent: 0 },
+      timeSync: { source: 'portal' },
+    });
   });
 });

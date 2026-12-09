@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 use wasm_bindgen::prelude::*;
 
-use crate::frame::{FrameHandle, WebFrame};
+use crate::frame::{BrowserFrame, FrameHandle, Released, WebFrame};
 use crate::js::{self, InValues, JsAction, RpcResult, outputs};
 
 type Attributes = HashMap<String, String>;
@@ -37,6 +38,7 @@ type Attributes = HashMap<String, String>;
 #[wasm_bindgen]
 pub struct Core {
     inner: PortalCore<WebFrame>,
+    released: Released,
 }
 
 #[derive(Deserialize)]
@@ -261,7 +263,7 @@ impl Core {
                 RemoteCore::new(RemoteInit { role, options }).map_err(js::portal_error)?,
             ),
         };
-        Ok(Core { inner })
+        Ok(Core { inner, released: Released::default() })
     }
 
     pub fn connect(&mut self, input: JsValue) -> Result<JsValue, JsValue> {
@@ -337,13 +339,15 @@ impl Core {
             JsInput::VideoFrame { peer, track, handle, width, height, timestamp_us } => {
                 let timestamp_us = us(timestamp_us);
                 self.inner.metrics_registry().track(&track).record_received(timestamp_us, now_us);
-                let frame = WebFrame::Handle(FrameHandle {
+                let frame = BrowserFrame {
                     id: handle,
                     width,
                     height,
                     timestamp_us,
-                    source: Source::Live,
-                });
+                    released: self.released.clone(),
+                };
+                let frame =
+                    WebFrame::Handle(FrameHandle { frame: Rc::new(frame), source: Source::Live });
                 self.inner.handle(step(Input::VideoFrame { peer: &peer, track: &track, frame }))
             }
             JsInput::RpcRequest { id, from, payload } => {
@@ -513,10 +517,13 @@ impl Core {
     #[wasm_bindgen(js_name = ownSchema)]
     pub fn own_schema(&self) -> Result<JsValue, JsValue> {
         let (yaml, schema) = match &self.inner {
-            PortalCore::Robot(robot) => (robot.yaml().clone(), robot.schema().to_json()),
+            PortalCore::Robot(robot) => {
+                let schema = robot.schema();
+                (robot.yaml().clone(), js::schema(schema.to_json(), &schema.rpcs))
+            }
             PortalCore::Remote(remote) => {
                 let (yaml, schema) = remote.own_schema();
-                (yaml, schema.to_json())
+                (yaml, js::schema(schema.to_json(), &schema.rpcs))
             }
         };
         js::to_value(&OwnSchema { yaml, schema })
@@ -538,10 +545,10 @@ impl Core {
             .map_err(js::portal_error)
     }
 
-    /// The RPCs this peer declared, hidden ones included.
+    /// The RPCs this peer declared, hidden ones included, each with its `timeoutMs`.
     #[wasm_bindgen(js_name = declaredRpcs)]
     pub fn declared_rpcs(&self) -> Result<JsValue, JsValue> {
-        js::to_value(&self.inner.declared_rpcs().iter().map(Rpc::to_json).collect::<Vec<_>>())
+        js::to_value(&self.inner.declared_rpcs().iter().map(js::rpc).collect::<Vec<_>>())
     }
 
     pub fn participants(&self) -> Result<JsValue, JsValue> {
@@ -573,6 +580,12 @@ impl Core {
 
     pub fn metrics(&self) -> Result<JsValue, JsValue> {
         js::to_value(&js::metrics(self.inner.metrics()))
+    }
+
+    /// The frame handles the core let go of since the last call: the driver may close them.
+    #[wasm_bindgen(js_name = releasedFrames)]
+    pub fn released_frames(&self) -> Vec<u32> {
+        self.released.take()
     }
 }
 

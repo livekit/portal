@@ -26,8 +26,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::Mutex;
-
 use livekit_portal as core;
 
 uniffi::setup_scaffolding!();
@@ -291,6 +289,14 @@ impl From<core::View> for View {
     fn from(v: core::View) -> Self {
         Self { name: v.name, rate: v.rate, include: v.include, tick: v.tick }
     }
+}
+
+/// A peer's own schema.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct OwnSchema {
+    /// The yaml exactly as written.
+    pub yaml: String,
+    pub schema_json: String,
 }
 
 /// The robot an operator or observer found, with the schema it stored.
@@ -597,38 +603,9 @@ pub fn schema_name(yaml: String) -> String {
     core::wire::schema_name(&yaml)
 }
 
-#[derive(Default)]
-struct Dtypes {
-    state: HashMap<String, core::DType>,
-    action: HashMap<String, core::DType>,
-    telemetry: HashMap<String, core::DType>,
-}
-
-impl Dtypes {
-    fn of(schema: &core::RobotSchema) -> Self {
-        let by_name = |fields: &mut dyn Iterator<Item = &core::Field>| {
-            fields.map(|f| (f.name.clone(), f.dtype)).collect()
-        };
-        Self {
-            state: by_name(&mut schema.state.iter().flat_map(|g| &g.fields)),
-            action: by_name(&mut schema.action.iter().flat_map(|g| &g.fields)),
-            telemetry: by_name(&mut schema.telemetry.iter()),
-        }
-    }
-}
-
-/// Fields the schema does not have go through as `F64`, for the core to
-/// refuse by name.
-fn typed(values: &HashMap<String, f64>, dtypes: &HashMap<String, core::DType>) -> core::Values {
-    let value = |(name, v): (&String, &f64)| {
-        // Only bools are typed here: the core clamps a number to its field and says so.
-        let value = match dtypes.get(name) {
-            Some(core::DType::Bool) => core::TypedValue::Bool(*v != 0.0),
-            _ => core::TypedValue::F64(*v),
-        };
-        (name.clone(), value)
-    };
-    values.iter().map(value).collect()
+/// Bools come as 0 or 1; the core types them against the schema.
+fn untyped(values: HashMap<String, f64>) -> core::Values {
+    values.into_iter().map(|(name, v)| (name, core::TypedValue::F64(v))).collect()
 }
 
 enum Inner {
@@ -667,13 +644,6 @@ impl Inner {
 pub struct Portal {
     inner: Inner,
     callbacks: Arc<dyn PortalCallbacks>,
-    dtypes: Arc<Mutex<Arc<Dtypes>>>,
-}
-
-impl Portal {
-    fn dtypes(&self) -> Arc<Dtypes> {
-        self.dtypes.lock().clone()
-    }
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -692,14 +662,11 @@ impl Portal {
         callbacks: Arc<dyn PortalCallbacks>,
     ) -> PortalResult<Arc<Self>> {
         let options: core::Options = options.into();
-        let dtypes = Arc::new(Mutex::new(Arc::new(Dtypes::default())));
         let inner = match role {
             Role::Robot => {
                 let yaml = schema_yaml
                     .ok_or_else(|| PortalError::Schema("a robot needs a schema".to_string()))?;
-                let robot = core::Robot::new(yaml, options)?;
-                *dtypes.lock() = Arc::new(Dtypes::of(robot.schema()));
-                Inner::Robot(robot)
+                Inner::Robot(core::Robot::new(yaml, options)?)
             }
             Role::Operator => Inner::Operator(core::Operator::with_schemas(
                 core::Schemas { schema: schema_yaml, robot_schema: robot_schema_yaml },
@@ -747,15 +714,11 @@ impl Portal {
                 });
                 let cb = callbacks.clone();
                 remote.on_state(move |state| cb.on_state(state.into()));
-                let (cb, live) = (callbacks.clone(), dtypes.clone());
-                remote.on_robot_changed(move |robot| {
-                    let dtypes = robot.map(|r| Dtypes::of(r.get_schema())).unwrap_or_default();
-                    *live.lock() = Arc::new(dtypes);
-                    cb.on_robot_changed(robot.map(Into::into));
-                });
+                let cb = callbacks.clone();
+                remote.on_robot_changed(move |robot| cb.on_robot_changed(robot.map(Into::into)));
             }
         }
-        Ok(Arc::new(Self { inner, callbacks, dtypes }))
+        Ok(Arc::new(Self { inner, callbacks }))
     }
 
     pub async fn connect(&self, url: String, token: String) -> PortalResult<()> {
@@ -776,7 +739,7 @@ impl Portal {
         group: Option<String>,
         timestamp_us: Option<u64>,
     ) -> PortalResult<()> {
-        let values = typed(&values, &self.dtypes().state);
+        let values = untyped(values);
         Ok(self.inner.robot()?.send_state(&values, group.as_deref(), timestamp_us)?)
     }
 
@@ -810,7 +773,7 @@ impl Portal {
         timestamp_us: Option<u64>,
         in_reply_to_ts_us: Option<u64>,
     ) -> PortalResult<()> {
-        let values = typed(&values, &self.dtypes().action);
+        let values = untyped(values);
         let Inner::Operator(operator) = &self.inner else {
             return Err(wrong_role(self.inner.peer().role()));
         };
@@ -872,12 +835,31 @@ impl Portal {
         Ok(self.inner.remote()?.get_video_frame(&track_name).as_ref().map(Into::into))
     }
 
+    /// This peer's own schema, as read at construction. `None` for an operator or observer
+    /// built without one.
+    pub fn get_own_schema(&self) -> Option<OwnSchema> {
+        match &self.inner {
+            Inner::Robot(robot) => Some(OwnSchema {
+                yaml: robot.raw_schema().to_string(),
+                schema_json: robot.schema().to_json().to_string(),
+            }),
+            Inner::Operator(_) | Inner::Observer(_) => {
+                let remote = self.inner.remote().ok()?;
+                let (yaml, schema) = (remote.get_raw_schema()?, remote.get_schema()?);
+                Some(OwnSchema {
+                    yaml: yaml.to_string(),
+                    schema_json: schema.to_json().to_string(),
+                })
+            }
+        }
+    }
+
     pub fn send_telemetry(
         &self,
         values: HashMap<String, f64>,
         timestamp_us: Option<u64>,
     ) -> PortalResult<()> {
-        let values = typed(&values, &self.dtypes().telemetry);
+        let values = untyped(values);
         Ok(self.inner.peer().send_telemetry(&values, timestamp_us)?)
     }
 
@@ -1026,19 +1008,5 @@ mod tests {
         <Vec<u8> as Lower<UniFfiTag>>::write(vec![1, 2, 3, 4], &mut buf);
         buf.pop();
         assert!(<FrameBytes as Lift<UniFfiTag>>::try_read(&mut buf.as_slice()).is_err());
-    }
-
-    #[test]
-    fn only_bools_are_typed_by_the_schema() {
-        let schema = core::RobotSchema::parse(
-            "version: 2\nrole: robot\nstate:\n  - { name: on, dtype: bool }\n  - { name: n, dtype: u8 }\n",
-        )
-        .unwrap();
-        let dtypes = Dtypes::of(&schema);
-        let values = HashMap::from([("on".into(), 1.0), ("n".into(), 7.0), ("x".into(), 2.5)]);
-        let typed = typed(&values, &dtypes.state);
-        assert_eq!(typed["on"], core::TypedValue::Bool(true));
-        assert_eq!(typed["n"], core::TypedValue::F64(7.0));
-        assert_eq!(typed["x"], core::TypedValue::F64(2.5));
     }
 }

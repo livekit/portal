@@ -318,7 +318,7 @@ class _Peer:
         action_subscription: Union["ActionSubscription", str] = "none",
         _clock_skew_us: int = 0,
     ) -> None:
-        self._raw_schema = None if schema is None else schema_text(schema)
+        own = None if schema is None else schema_text(schema)
         expected = None if robot_schema is None else schema_text(robot_schema)
         self._time_sync_source = _to_enum(TimeSyncSource, time_sync_source)
         options = _ffi.Options(
@@ -329,8 +329,9 @@ class _Peer:
         )
         self._dispatcher = _Dispatcher(Casts())
         self._inner = _ffi.Portal(
-            self._role, self._raw_schema, expected, options, self._dispatcher
+            self._role, own, expected, options, self._dispatcher
         )
+        self._own_schema = self._inner.get_own_schema()
 
     async def connect(self, url: str, token: str) -> None:
         """Join the room. The token needs `canUpdateOwnMetadata`: a peer
@@ -490,7 +491,7 @@ class Robot(_Peer):
             time_sync_source=time_sync_source,
             _clock_skew_us=_clock_skew_us,
         )
-        self._schema = RobotSchema.parse(self._raw_schema)
+        self._schema = RobotSchema._from_json(self._own_schema.schema_json)
         self._dispatcher.casts = Casts(self._schema)
 
     def get_schema(self) -> RobotSchema:
@@ -498,7 +499,7 @@ class Robot(_Peer):
 
     def get_raw_schema(self) -> str:
         """The schema as written, comments included."""
-        return self._raw_schema  # type: ignore[return-value]
+        return self._own_schema.yaml
 
     def send_state(
         self,
@@ -698,9 +699,8 @@ class _Remote(_Peer):
             action_subscription=action_subscription,
             _clock_skew_us=_clock_skew_us,
         )
-        self._schema = (
-            None if self._raw_schema is None else ParticipantSchema.parse(self._raw_schema)
-        )
+        own = self._own_schema
+        self._schema = None if own is None else ParticipantSchema._from_json(own.schema_json)
         self._robot: Optional[RobotParticipant] = None
         # Weak: Rust holds the dispatcher, so a strong reference back to this
         # peer would keep it, and its connection, alive after it is dropped.
@@ -713,7 +713,7 @@ class _Remote(_Peer):
 
     def get_raw_schema(self) -> Optional[str]:
         """This peer's own schema as written, comments included."""
-        return self._raw_schema
+        return None if self._own_schema is None else self._own_schema.yaml
 
     def _set_robot(self, info: Optional[_ffi.RobotInfo]) -> Optional[RobotParticipant]:
         robot = None if info is None else RobotParticipant(info, self)

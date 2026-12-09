@@ -111,8 +111,10 @@ impl GroupSender {
             }
             let field = &self.slots[s].fields[f];
             // An f64 goes into any numeric field: that is where a value too large for the
-            // field is clamped and reported, which a caller's own cast would hide.
-            let untyped = value.dtype() == DType::F64 && field.dtype != DType::Bool;
+            // field is clamped and reported, which a caller's own cast would hide. Into a bool
+            // field only 0 or 1 goes, so a binding that passes numbers can still send a bool.
+            let untyped = value.dtype() == DType::F64
+                && (field.dtype != DType::Bool || [0.0, 1.0].contains(&value.as_f64()));
             if value.dtype() != field.dtype && !untyped {
                 return Err(PortalError::DtypeMismatch {
                     field: name.clone(),
@@ -279,6 +281,24 @@ mod tests {
         let (mut sender, _) = sender();
         let untyped = values(&[("vx", 300.0f64.into())]);
         assert_eq!(pack(&mut sender, &untyped, 1).unwrap()[0].payload, [255]);
+    }
+
+    #[test]
+    fn an_f64_goes_into_a_bool_field_only_as_0_or_1() {
+        let fields =
+            RobotSchema::parse("version: 2\nrole: robot\nstate:\n  - { name: on, dtype: bool }\n")
+                .unwrap()
+                .state[0]
+                .fields
+                .clone();
+        let mut sender = GroupSender::unthinned("state", &fields);
+        let on = values(&[("on", 1.0f64.into())]);
+        assert_eq!(
+            decode_group(&fields, &pack(&mut sender, &on, 1).unwrap()[0].payload).unwrap(),
+            [1.0]
+        );
+        let half = values(&[("on", 0.5f64.into())]);
+        assert!(matches!(pack(&mut sender, &half, 2), Err(PortalError::DtypeMismatch { .. })));
     }
 
     #[test]

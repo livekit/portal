@@ -106,8 +106,9 @@ pub enum Input<'a, F> {
         from: &'a str,
         payload: &'a [u8],
     },
-    /// Answers `Output::FetchSchema`: the yaml, or why not.
+    /// Answers `Output::FetchSchema` with the same `id`: the yaml, or why not.
     Schema {
+        id: OpId,
         peer: &'a str,
         name: &'a str,
         result: Result<&'a str, String>,
@@ -147,8 +148,10 @@ pub enum Output<F> {
         name: String,
         yaml: Arc<str>,
     },
-    /// Answered by `Input::Schema`.
+    /// Answered by `Input::Schema`. A fetch that is no longer wanted is answered anyway,
+    /// and ignored by its `id`.
     FetchSchema {
+        id: OpId,
         peer: PeerId,
         name: String,
     },

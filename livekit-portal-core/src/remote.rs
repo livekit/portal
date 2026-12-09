@@ -84,6 +84,8 @@ pub struct RemoteCore<F> {
     announced: Option<(PeerId, String)>,
     /// A fetch in flight, or the announcement `rejected` refused.
     fetching: Option<(PeerId, String)>,
+    /// That fetch's id: the answer to an earlier one is ignored.
+    fetch_id: Option<OpId>,
     rejected: bool,
     /// One named like a robot view replaces it.
     local_views: Vec<View>,
@@ -107,6 +109,7 @@ impl<F: FramePayload> RemoteCore<F> {
             live: None,
             announced: None,
             fetching: None,
+            fetch_id: None,
             rejected: false,
             local_views: Vec::new(),
             raw_state: false,
@@ -185,9 +188,9 @@ impl<F: FramePayload> RemoteCore<F> {
                 self.on_frame(peer, track, timestamp_us, payload)
             }
             Input::Packet { kind, from, payload } => self.base.on_packet(kind, from, payload),
-            Input::Schema { peer, name, result } => {
-                if !self.base.on_participant_schema(peer, name, result.clone()) {
-                    self.on_schema(peer, name, result);
+            Input::Schema { id, peer, name, result } => {
+                if !self.base.on_participant_schema(id, peer, name, result.clone()) {
+                    self.on_schema(id, peer, name, result);
                 }
             }
             Input::VideoFrame { peer, track, frame } => self.on_video_frame(peer, track, frame),
@@ -322,8 +325,11 @@ impl<F: FramePayload> RemoteCore<F> {
             if self.fetching != self.announced {
                 self.fetching = self.announced.clone();
                 self.rejected = false;
+                self.fetch_id = None;
                 if let Some((peer, name)) = self.announced.clone() {
-                    self.base.out.push(Output::FetchSchema { peer, name });
+                    let id = self.base.next_op();
+                    self.fetch_id = Some(id);
+                    self.base.out.push(Output::FetchSchema { id, peer, name });
                 }
             }
         }
@@ -378,8 +384,9 @@ impl<F: FramePayload> RemoteCore<F> {
         self.base.emit(Event::RobotChanged(None));
     }
 
-    fn on_schema(&mut self, peer: &str, name: &str, result: Result<&str, String>) {
-        let wanted = self.fetching.as_ref().is_some_and(|(p, n)| p == peer && n == name);
+    fn on_schema(&mut self, id: OpId, peer: &str, name: &str, result: Result<&str, String>) {
+        let wanted = self.fetching.as_ref().is_some_and(|(p, n)| p == peer && n == name)
+            && self.fetch_id == Some(id);
         if !wanted || self.rejected {
             return;
         }

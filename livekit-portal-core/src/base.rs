@@ -89,6 +89,9 @@ pub(crate) struct Base<F> {
     pub own_schema: Option<OwnSchema>,
     /// Per operator or observer: its role and the schema name it announces.
     announced: HashMap<PeerId, (Role, Option<String>)>,
+    /// Per operator or observer: the fetch of its schema in flight. An answer to an
+    /// earlier one, such as a failure from before it rejoined, is ignored.
+    fetches: HashMap<PeerId, OpId>,
     /// Those ready to be read: the schema has arrived, or none was announced.
     participants: HashMap<PeerId, Arc<ParticipantInfo>>,
     /// Per peer: data track name to its schema name.
@@ -122,6 +125,7 @@ impl<F> Base<F> {
             local_peer: None,
             own_schema: None,
             announced: HashMap::new(),
+            fetches: HashMap::new(),
             participants: HashMap::new(),
             published: HashMap::new(),
             subscribed: HashSet::new(),
@@ -158,6 +162,7 @@ impl<F> Base<F> {
         self.roster.active_operator = None;
         self.roster.clear_for_reconnect();
         self.announced.clear();
+        self.fetches.clear();
         self.participants.clear();
         self.published.clear();
         self.subscribed.clear();
@@ -216,7 +221,10 @@ impl<F> Base<F> {
         self.announced.insert(peer.to_string(), announced);
         match &presence.schema {
             Some(name) => {
-                self.out.push(Output::FetchSchema { peer: peer.to_string(), name: name.clone() })
+                let id = self.next_op();
+                self.fetches.insert(peer.to_string(), id);
+                let (peer, name) = (peer.to_string(), name.clone());
+                self.out.push(Output::FetchSchema { id, peer, name })
             }
             None => self.set_participant(ParticipantInfo::bare(peer, role)),
         }
@@ -225,12 +233,17 @@ impl<F> Base<F> {
     /// `false` when the answer is not for an operator or observer.
     pub fn on_participant_schema(
         &mut self,
+        id: OpId,
         peer: &str,
         name: &str,
         result: Result<&str, String>,
     ) -> bool {
-        let Some((role, wanted)) = self.announced.get(peer).cloned() else {
+        if self.fetches.get(peer) != Some(&id) {
             return false;
+        }
+        self.fetches.remove(peer);
+        let Some((role, wanted)) = self.announced.get(peer).cloned() else {
+            return true;
         };
         if wanted.as_deref() != Some(name) {
             return true;
@@ -270,6 +283,7 @@ impl<F> Base<F> {
 
     fn forget_participant(&mut self, peer: &str) {
         self.announced.remove(peer);
+        self.fetches.remove(peer);
         if self.participants.remove(peer).is_some() {
             self.emit(Event::ParticipantChanged { identity: peer.to_string(), info: None });
         }
@@ -316,6 +330,7 @@ impl<F> Base<F> {
         self.roster.clear_for_reconnect();
         // Presences arrive again, and each schema is fetched again.
         self.announced.clear();
+        self.fetches.clear();
         // A subscription may not have survived: ask again, which a live one ignores.
         self.subscribed.clear();
     }

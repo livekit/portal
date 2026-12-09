@@ -214,7 +214,7 @@ impl Shared {
                         }
                     });
                 }
-                (Output::FetchSchema { peer, name }, Some(_)) => {
+                (Output::FetchSchema { id, peer, name }, Some(_)) => {
                     let (lp, this) = (lp().expect("connected"), this.clone());
                     tokio::spawn(async move {
                         let mut result = Err(String::new());
@@ -230,7 +230,7 @@ impl Shared {
                         }
                         if let Some(shared) = this.upgrade() {
                             let result = result.as_deref().map_err(Clone::clone);
-                            shared.step(Input::Schema { peer: &peer, name: &name, result });
+                            shared.step(Input::Schema { id, peer: &peer, name: &name, result });
                         }
                     });
                 }

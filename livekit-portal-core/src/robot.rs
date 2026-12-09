@@ -191,8 +191,8 @@ impl<F> RobotCore<F> {
                 self.announce_schema();
             }
             Input::Wake => self.base.on_wake(),
-            Input::Schema { peer, name, result } => {
-                self.base.on_participant_schema(peer, name, result);
+            Input::Schema { id, peer, name, result } => {
+                self.base.on_participant_schema(id, peer, name, result);
             }
             // The robot receives no video.
             Input::VideoFrame { .. } => {}

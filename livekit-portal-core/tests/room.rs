@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use livekit_portal_core::wire::{GroupKind, TELEMETRY_TRACK, schema_name, track_name};
 use livekit_portal_core::{
@@ -90,7 +90,7 @@ enum Delivery {
     TrackUnpublished { peer: String, track: String },
     Frame { peer: String, track: String, timestamp_us: u64, payload: Vec<u8> },
     Packet { kind: livekit_portal_core::Packet, from: String, payload: Vec<u8> },
-    Schema { peer: String, name: String, result: Result<String, String> },
+    Schema { id: OpId, peer: String, name: String, result: Result<String, String> },
     Video { peer: String, track: String, frame: Frame },
     RpcRequest { id: RpcId, method: String, from: String, payload: String },
     RpcResponse { id: OpId, result: Result<String, livekit_portal_core::RpcError> },
@@ -111,13 +111,45 @@ struct Peer {
 #[derive(Default)]
 struct Room {
     now_us: u64,
-    peers: HashMap<String, Peer>,
+    peers: BTreeMap<String, Peer>,
     queue: Vec<(u64, u64, String, Delivery)>,
     seq: u64,
     blobs: HashMap<(String, String), String>,
-    /// Inbound RPCs awaiting a reply: who called, and their id for it.
-    rpcs: HashMap<RpcId, (String, OpId)>,
+    /// RPCs awaiting a reply: who called, their id for it, and who was called.
+    rpcs: HashMap<RpcId, (String, OpId, String)>,
     next_rpc: u64,
+    /// Random latency and loss, for `randomized_rooms_settle`.
+    chaos: Option<Chaos>,
+}
+
+/// xorshift64*: deterministic, so a failing seed replays.
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+
+    fn chance(&mut self, percent: u64) -> bool {
+        self.below(100) < percent
+    }
+}
+
+struct Chaos {
+    rng: Rng,
+    /// Ordered channels deliver in order: the last arrival per receiver and channel.
+    last_at: HashMap<(String, &'static str), u64>,
 }
 
 impl Room {
@@ -171,6 +203,16 @@ impl Room {
         self.peers.remove(id);
         self.blobs.retain(|(peer, _), _| peer != id);
         self.queue.retain(|(_, _, to, _)| to != id);
+        let pending: Vec<RpcId> = self.rpcs.keys().copied().collect();
+        for rpc in pending {
+            let (caller, op, callee) = self.rpcs[&rpc].clone();
+            if caller == id {
+                self.rpcs.remove(&rpc);
+            } else if callee == id {
+                self.rpcs.remove(&rpc);
+                self.send(&caller, Delivery::RpcResponse { id: op, result: Err(recipient_gone()) });
+            }
+        }
         for other in self.peers.keys().cloned().collect::<Vec<_>>() {
             self.peers.get_mut(&other).unwrap().subscriptions.retain(|(peer, _)| peer != id);
             self.send(&other, Delivery::PeerLeft(id.into()));
@@ -182,8 +224,29 @@ impl Room {
             Delivery::Video { .. } => VIDEO_LATENCY_US,
             _ => LATENCY_US,
         };
+        let mut at = self.now_us + latency;
+        if let Some(chaos) = &mut self.chaos {
+            // Media and lossy data may drop and reorder; signalling, packets and RPC arrive in
+            // order on their own channel.
+            let channel = match delivery {
+                Delivery::Frame { .. } | Delivery::Video { .. } => None,
+                Delivery::Packet { .. } => Some("packet"),
+                Delivery::RpcRequest { .. } | Delivery::RpcResponse { .. } => Some("rpc"),
+                Delivery::Schema { .. } => Some("schema"),
+                _ => Some("signal"),
+            };
+            if channel.is_none() && chaos.rng.chance(5) {
+                return;
+            }
+            at += chaos.rng.below(30 * MS);
+            if let Some(channel) = channel {
+                let last = chaos.last_at.entry((to.to_string(), channel)).or_default();
+                at = at.max(*last);
+                *last = at;
+            }
+        }
         self.seq += 1;
-        self.queue.push((self.now_us + latency, self.seq, to.into(), delivery));
+        self.queue.push((at, self.seq, to.into(), delivery));
     }
 
     fn core(&mut self, id: &str) -> &mut Core {
@@ -201,10 +264,10 @@ impl Room {
                 Output::DefineSchema { name, yaml } => {
                     self.blobs.insert((from.into(), name), yaml.to_string());
                 }
-                Output::FetchSchema { peer, name } => {
+                Output::FetchSchema { id, peer, name } => {
                     let found = self.blobs.get(&(peer.clone(), name.clone())).cloned();
                     let result = found.ok_or_else(|| "no such blob".to_string());
-                    self.send(from, Delivery::Schema { peer, name, result });
+                    self.send(from, Delivery::Schema { id, peer, name, result });
                 }
                 Output::OpenTrack { track, schema } => {
                     let peer = self.peers.get_mut(from).unwrap();
@@ -270,15 +333,20 @@ impl Room {
                     }
                 }
                 Output::Rpc { id, to, method, payload, .. } => {
+                    if !self.peers.contains_key(&to) {
+                        let gone = Delivery::RpcResponse { id, result: Err(recipient_gone()) };
+                        self.send(from, gone);
+                        continue;
+                    }
                     let rpc = RpcId(self.next_rpc);
                     self.next_rpc += 1;
-                    self.rpcs.insert(rpc, (from.into(), id));
+                    self.rpcs.insert(rpc, (from.into(), id, to.clone()));
                     let request =
                         Delivery::RpcRequest { id: rpc, method, from: from.into(), payload };
                     self.send(&to, request);
                 }
                 Output::RpcReply { id, result } => {
-                    if let Some((caller, op)) = self.rpcs.remove(&id) {
+                    if let Some((caller, op, _)) = self.rpcs.remove(&id) {
                         self.send(&caller, Delivery::RpcResponse { id: op, result });
                     }
                 }
@@ -290,7 +358,14 @@ impl Room {
 
     fn run_for(&mut self, duration_us: u64) {
         let end_us = self.now_us + duration_us;
+        let (mut steps_at, mut last_us) = (0u32, self.now_us);
         loop {
+            if self.now_us == last_us {
+                steps_at += 1;
+                assert!(steps_at < 100_000, "the room is stuck at {}", self.now_us);
+            } else {
+                (steps_at, last_us) = (0, self.now_us);
+            }
             let next_delivery = self.queue.iter().map(|(at, seq, ..)| (*at, *seq)).min();
             let next_wake =
                 self.peers.iter().filter_map(|(id, p)| p.wake_us.map(|at| (at, id.clone()))).min();
@@ -358,9 +433,9 @@ impl Room {
             Delivery::Packet { kind, from, payload } => {
                 self.step(to, Input::Packet { kind, from: &from, payload: &payload })
             }
-            Delivery::Schema { peer, name, result } => {
+            Delivery::Schema { id, peer, name, result } => {
                 let result = result.as_deref().map_err(|e| e.clone());
-                self.step(to, Input::Schema { peer: &peer, name: &name, result })
+                self.step(to, Input::Schema { id, peer: &peer, name: &name, result })
             }
             Delivery::Video { peer, track, frame } => {
                 self.step(to, Input::VideoFrame { peer: &peer, track: &track, frame })
@@ -431,6 +506,10 @@ impl Room {
             self.run_for(10 * MS);
         }
     }
+}
+
+fn recipient_gone() -> livekit_portal_core::RpcError {
+    livekit_portal_core::RpcError::new(1503, "recipient disconnected", None)
 }
 
 fn values(pairs: &[(&str, f32)]) -> Values {
@@ -764,7 +843,7 @@ fn an_observer_hands_control_over_and_sees_every_action() {
 fn a_non_portal_peer_cannot_steer() {
     let mut room = pair(Options::default());
     let rpc = RpcId(999);
-    room.rpcs.insert(rpc, ("op".into(), OpId(7)));
+    room.rpcs.insert(rpc, ("op".into(), OpId(7), "robot".into()));
     let request =
         RpcRequest { id: rpc, method: SET_ACTIVE_OPERATOR_RPC, from: "stranger", payload: "op" };
     room.step("robot", Input::RpcRequest(request));
@@ -869,6 +948,76 @@ fn operators_and_observers_describe_themselves_to_every_peer() {
         e,
         Event::ParticipantChanged { identity, info: None } if identity == "policy"
     )));
+}
+
+/// A fetch the driver retried until the peer left can fail after the peer rejoined and was
+/// fetched again; the stale failure must not stand for the new fetch.
+#[test]
+fn a_failure_from_before_a_rejoin_does_not_reject_it() {
+    let observer_yaml = POLICY_YAML.replace("role: operator", "role: observer");
+    let remote = |own_yaml: Option<String>| {
+        let options = Options::default();
+        RemoteCore::<Frame>::new(RemoteInit {
+            role: Role::Observer,
+            expected_yaml: None,
+            own_yaml,
+            options,
+        })
+        .unwrap()
+    };
+    let robot_presence =
+        RobotCore::<Frame>::new(RobotInit { yaml: YAML.into(), options: Options::default() })
+            .unwrap()
+            .local_presence();
+    let policy_presence = remote(Some(observer_yaml.clone())).local_presence();
+    let policy_name = policy_presence.schema.clone().unwrap();
+
+    let mut obs = Core::Remote(remote(None));
+    let now_us = EPOCH_US;
+    let connect =
+        Connect { local_peer: "obs".into(), active_operator: None, peers: vec![], now_us };
+    obs.connect(connect).unwrap();
+    let mut events = Vec::new();
+    let mut step = |obs: &mut Core, input: Input<'_, Frame>| -> HashMap<String, OpId> {
+        let mut fetches = HashMap::new();
+        for output in obs.handle(Step { input, now_us }) {
+            match output {
+                Output::FetchSchema { id, peer, .. } => {
+                    fetches.insert(peer, id);
+                }
+                Output::Emit(event) => events.push(event),
+                _ => {}
+            }
+        }
+        fetches
+    };
+    let joins = [("robot", robot_presence.clone()), ("policy", policy_presence.clone())];
+    let mut before = HashMap::new();
+    for (peer, presence) in joins.clone() {
+        before.extend(step(&mut obs, Input::PresenceChanged { peer, presence }));
+    }
+    step(&mut obs, Input::PeerLeft { peer: "robot" });
+    step(&mut obs, Input::PeerLeft { peer: "policy" });
+    let mut after = HashMap::new();
+    for (peer, presence) in joins {
+        after.extend(step(&mut obs, Input::PresenceChanged { peer, presence }));
+    }
+    let robot_name = schema_name(YAML);
+    let gone = || Err("no such blob".to_string());
+    let answers = [
+        (before["robot"], "robot", &robot_name, gone()),
+        (before["policy"], "policy", &policy_name, gone()),
+        (after["robot"], "robot", &robot_name, Ok(YAML.to_string())),
+        (after["policy"], "policy", &policy_name, Ok(observer_yaml)),
+    ];
+    for (id, peer, name, result) in &answers {
+        let result = result.as_deref().map_err(Clone::clone);
+        step(&mut obs, Input::Schema { id: *id, peer, name, result });
+    }
+    assert!(!events.iter().any(|e| matches!(e, Event::RobotRejected { .. })), "{events:?}");
+    assert!(events.iter().any(|e| matches!(e, Event::RobotChanged(Some(_)))));
+    let listed = obs.get_participants(Role::Observer);
+    assert!(listed[0].schema.is_some(), "listed without its schema");
 }
 
 #[test]
@@ -1092,4 +1241,194 @@ fn clocks_sync_to_the_robot() {
     room.run_for(3_000 * MS);
     assert!(room.core("op").is_time_synced());
     assert!(room.core("op").get_metrics().rtt.pongs_received > 0);
+}
+
+/// Random joins, leaves, sends, pointer changes, RPCs and views, over random latency and
+/// loss. Once the room goes quiet, every peer agrees on who is there and every call is
+/// answered once. `PORTAL_RANDOM_SEEDS` runs more seeds.
+#[test]
+fn randomized_rooms_settle() {
+    let seeds: u64 =
+        std::env::var("PORTAL_RANDOM_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(200);
+    for seed in 0..seeds {
+        eprintln!("seed {seed}");
+        random_room(seed);
+    }
+}
+
+fn random_room(seed: u64) {
+    const REMOTES: [(&str, Role); 3] =
+        [("op1", Role::Operator), ("op2", Role::Operator), ("obs", Role::Observer)];
+    let mut rng = Rng::new(seed);
+    let mut room = Room::new();
+    room.chaos = Some(Chaos { rng: Rng::new(seed ^ 0xABCD), last_at: HashMap::new() });
+    // The calls each peer made, by the core it made them on.
+    let mut calls: HashMap<String, Vec<OpId>> = HashMap::new();
+    let mut observed: HashMap<(String, String), u64> = HashMap::new();
+
+    for _ in 0..150 {
+        let present: Vec<String> = room.peers.keys().cloned().collect();
+        let pick =
+            |rng: &mut Rng, from: &[String]| from[rng.below(from.len() as u64) as usize].clone();
+        let now_us = room.now_us;
+        match rng.below(10) {
+            0 => {
+                if room.peers.contains_key("robot") {
+                    room.leave("robot");
+                } else {
+                    room.robot("robot", YAML);
+                }
+                calls.remove("robot");
+            }
+            1 => {
+                let (id, role) = REMOTES[rng.below(3) as usize];
+                if room.peers.contains_key(id) {
+                    room.leave(id);
+                } else {
+                    let all = ActionSubscription::All;
+                    let subscription = if rng.chance(50) { all } else { ActionSubscription::None };
+                    room.remote(
+                        id,
+                        role,
+                        Options { action_subscription: subscription, ..Options::default() },
+                    );
+                }
+                calls.remove(id);
+            }
+            2 if room.peers.contains_key("robot") => {
+                let t = (now_us - EPOCH_US) as f32 / 1e6;
+                room.send_state("robot", &state(t));
+                if rng.chance(50) {
+                    room.send_video("robot", "front");
+                }
+            }
+            3 => {
+                for op in ["op1", "op2"] {
+                    if room.peers.contains_key(op) {
+                        let _ = room.send_action(op, &action(rng.below(100) as f32));
+                    }
+                }
+            }
+            4 if !present.is_empty() => {
+                let from = pick(&mut rng, &present);
+                let identity = ["op1", "op2", ""][rng.below(3) as usize];
+                let identity = (!identity.is_empty()).then(|| identity.to_string());
+                let made = match room.core(&from) {
+                    Core::Robot(robot) => robot.set_active_operator(identity, now_us),
+                    Core::Remote(remote) => remote.set_active_operator(identity, now_us),
+                };
+                if let Ok((id, out)) = made {
+                    calls.entry(from.clone()).or_default().push(id);
+                    room.execute(&from, out);
+                }
+            }
+            5 if !present.is_empty() => {
+                let from = pick(&mut rng, &present);
+                let to = if rng.chance(50) { None } else { Some(pick(&mut rng, &present)) };
+                let method = ["estop", "portal.set_active_operator", "ping"][rng.below(3) as usize];
+                let rpc = PerformRpc {
+                    to,
+                    method: method.into(),
+                    payload: String::new(),
+                    timeout_ms: None,
+                    now_us,
+                };
+                if let Ok((id, out)) = room.core(&from).perform_rpc(rpc) {
+                    calls.entry(from.clone()).or_default().push(id);
+                    room.execute(&from, out);
+                }
+            }
+            6 if !present.is_empty() => {
+                let from = pick(&mut rng, &present);
+                let Ok(remote) = room.core(&from).remote() else { continue };
+                let name = if rng.chance(50) { "probe" } else { "policy" };
+                let made = if rng.chance(50) {
+                    let include = vec![["arm", "base", "front"][rng.below(3) as usize].to_string()];
+                    let view = View {
+                        name: name.into(),
+                        rate: [5.0, 30.0, 0.5][rng.below(3) as usize],
+                        include,
+                        tick: None,
+                    };
+                    remote.add_view(view)
+                } else {
+                    remote.remove_view(name)
+                };
+                if let Ok(out) = made {
+                    // A replaced view is a new one: its first observation may be older.
+                    observed.remove(&(from.clone(), name.to_string()));
+                    room.execute(&from, out);
+                }
+            }
+            _ => room.run_for(rng.below(60 * MS)),
+        }
+        for (id, peer) in &mut room.peers {
+            for event in &peer.events {
+                if let Event::Observation(o) = event {
+                    let last = observed.entry((id.clone(), o.view.clone())).or_default();
+                    assert!(
+                        o.timestamp_us > *last,
+                        "seed {seed}: {id}'s view {} went back",
+                        o.view
+                    );
+                    *last = o.timestamp_us;
+                }
+            }
+            peer.events.retain(|e| {
+                matches!(
+                    e,
+                    Event::RpcResult { .. }
+                        | Event::RobotChanged(_)
+                        | Event::RobotRejected { .. }
+                        | Event::ActiveOperatorChanged(_)
+                )
+            });
+        }
+        observed.retain(|(id, _), _| room.peers.contains_key(id));
+    }
+
+    room.run_for(5_000 * MS);
+
+    let robot = room.peers.contains_key("robot");
+    let pointer = robot.then(|| room.peers["robot"].core.get_active_operator()).flatten();
+    // The pointer may name an operator who left: it resumes on reconnect.
+    for (id, peer) in &room.peers {
+        let answered: Vec<OpId> = peer
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                Event::RpcResult { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        for call in calls.get(id).into_iter().flatten() {
+            let times = answered.iter().filter(|a| *a == call).count();
+            assert_eq!(times, 1, "seed {seed}: {id}'s call {call:?} was answered {times} times");
+        }
+        if id == "robot" {
+            continue;
+        }
+        let expected = robot.then(|| "robot".to_string());
+        assert_eq!(peer.core.robot_identity(), expected, "seed {seed}: {id} sees the wrong robot");
+        let last_robot = peer.events.iter().rev().find_map(|e| match e {
+            Event::RobotChanged(info) => Some(info.as_ref().map(|i| i.identity.clone())),
+            _ => None,
+        });
+        assert_eq!(
+            last_robot.flatten(),
+            expected,
+            "seed {seed}: {id} was last told of the wrong robot: {:?}",
+            peer.events
+                .iter()
+                .filter(|e| matches!(e, Event::RobotChanged(_) | Event::RobotRejected { .. }))
+                .collect::<Vec<_>>()
+        );
+        if robot {
+            assert_eq!(
+                peer.core.get_active_operator(),
+                pointer,
+                "seed {seed}: {id} disagrees on the pointer"
+            );
+        }
+    }
 }

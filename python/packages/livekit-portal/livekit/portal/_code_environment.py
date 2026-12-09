@@ -103,8 +103,8 @@ Notes from the user
 
 _RELEASE_S = 2.0
 _STILL_RUNNING = (
-    "\nStill running. Its later outputs come back when it ends; until then you can talk to "
-    "the user, read them with get_outputs, or stop it with interrupt."
+    "Its later outputs come back when it ends; until then you can talk to the user, read "
+    "them with get_outputs, or stop it with interrupt."
 )
 
 TOOL_SCHEMAS: List[Dict[str, Any]] = [
@@ -453,9 +453,9 @@ class CodeEnvironment:
         raise ValueError(f"no tool '{name}'; the tools are: {[s['name'] for s in TOOL_SCHEMAS]}")
 
     def get_tools(self) -> List[Any]:
-        """The four tools as LiveKit Agents function tools. Each returns its
-        result as JSON text. Images go into the agent's chat as a user message
-        the model can see, since a tool's result can only be text. Needs
+        """The four tools as LiveKit Agents function tools. Each puts its
+        outputs into the agent's chat as one user message, in order, images
+        included, and returns how many and whether the run goes on. Needs
         `livekit-agents`."""
         try:
             from livekit.agents import RunContext, function_tool
@@ -471,11 +471,11 @@ class CodeEnvironment:
                 if context is None:
                     return json.dumps(result.to_json())
                 if name != "run_code" or not result.running:
-                    return await _show_images(result, context)
+                    return await _to_chat(result, context)
                 # Free the agent; the rest of the run comes back as this tool's result.
-                await context.update(await _show_images(result, context) + _STILL_RUNNING)
+                await context.update(f"{await _to_chat(result, context)} {_STILL_RUNNING}")
                 await self._done.wait()
-                return await _show_images(await self.get_outputs(0), context)
+                return await _to_chat(await self.get_outputs(0), context)
 
             # Resolved types, so LiveKit Agents finds the context: this module's are strings.
             run.__annotations__ = {"raw_arguments": Dict[str, Any], "context": RunContext, "return": str}
@@ -484,26 +484,32 @@ class CodeEnvironment:
         return [function_tool(tool(spec["name"]), raw_schema=spec) for spec in TOOL_SCHEMAS]
 
 
-async def _show_images(result: RunResult, context: Any) -> str:
-    """The result as JSON text, each image replaced by a note pointing to a
-    user message added to the agent's chat that holds the images."""
+async def _to_chat(result: RunResult, context: Any) -> str:
+    """Puts the outputs into the agent's chat as one user message, in order,
+    images included: a tool's result can only be text. Returns the result."""
     from livekit.agents.llm import ImageContent
 
-    items, content = [], []
+    content: List[Any] = []
+    images = 0
     for output in result.outputs:
-        if output.type != "image":
-            items.append(output.to_json())
-            continue
-        label = f"image {len(content) // 2 + 1}: {output.name or 'frame'} ts={output.ts}"
-        encoded = base64.b64encode(output.data or b"").decode("ascii")
-        content += [label, ImageContent(image=f"data:{output.mime};base64,{encoded}")]
-        items.append({"type": "image", "name": output.name, "ts": output.ts, "shown": label})
-    if content:
-        agent = context.session.current_agent
-        chat = agent.chat_ctx.copy()
-        chat.add_message(role="user", content=["Images from the code environment:", *content])
-        await agent.update_chat_ctx(chat)
-    return json.dumps({"outputs": items, "running": result.running})
+        if output.type == "image":
+            images += 1
+            encoded = base64.b64encode(output.data or b"").decode("ascii")
+            content.append(f"image {images}: {output.name or 'frame'} ts={output.ts}")
+            content.append(ImageContent(image=f"data:{output.mime};base64,{encoded}"))
+        elif output.type == "json":
+            content.append(json.dumps(output.value))
+        else:
+            content.append(f"error: {output.value}" if output.type == "error" else str(output.value))
+    state = "Still running." if result.running else "Done."
+    if not content:
+        return f"No outputs. {state}"
+    agent = context.session.current_agent
+    chat = agent.chat_ctx.copy()
+    chat.add_message(role="user", content=["Outputs from the code environment:", *content])
+    await agent.update_chat_ctx(chat)
+    count = len(result.outputs)
+    return f"{count} output{'s' * (count != 1)}, in the message after this one. {state}"
 
 
 def _mcp_content(result: RunResult) -> List[Dict[str, Any]]:

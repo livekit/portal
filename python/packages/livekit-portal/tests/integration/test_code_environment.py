@@ -299,11 +299,11 @@ def _context(agent, updates: list):
     return context
 
 
-async def _call(tool, arguments: dict, context) -> dict:
+async def _call(tool, arguments: dict, context) -> str:
     from livekit.agents.llm.utils import _prepare_function_arguments
 
     args, kwargs = _prepare_function_arguments(fnc=tool, args_dict=arguments, call_ctx=context)
-    return json.loads(await tool(*args, **kwargs))
+    return await tool(*args, **kwargs)
 
 
 def _agent_tools(env):
@@ -326,36 +326,39 @@ async def test_the_tools_are_livekit_agents_tools(env):
     schema = json.loads(await tools["get_robot_schema"](raw_arguments={}))
     assert "rpcs" in schema["outputs"][0]["value"]
 
-    # Called by an agent session: an image goes into the chat, the result names it.
+    # Called by an agent session: every output goes into the chat, in order.
     tools, agent, updates, context = _agent_tools(env)
-    code = 'import numpy as np\nsend_output(np.full((4, 6, 3), 200, dtype=np.uint8), name="front")\nprint("ok")'
-    shown = await _call(tools["run_code"], {"code": code}, context)
+    code = (
+        'import numpy as np\nprint("before")\n'
+        'send_output(np.full((4, 6, 3), 200, dtype=np.uint8), name="front")\nsend_output({"j": 1})'
+    )
+    assert await _call(tools["run_code"], {"code": code}, context) == (
+        "3 outputs, in the message after this one. Done."
+    )
     assert updates == [], "a quick run keeps the agent waiting for it"
-    assert shown["outputs"] == [
-        {"type": "image", "name": "front", "ts": None, "shown": "image 1: front ts=None"},
-        {"type": "text", "value": "ok"},
-    ]
     (message,) = [item for item in agent.chat_ctx.items if item.type == "message"]
-    (image,) = [c for c in message.content if isinstance(c, ImageContent)]
-    assert message.role == "user" and image.image.startswith("data:image/")
-    assert "image 1: front" in message.text_content
+    assert message.role == "user"
+    kinds = [type(c).__name__ if isinstance(c, ImageContent) else c for c in message.content]
+    assert kinds == ["Outputs from the code environment:", "before", "image 1: front ts=None", "ImageContent", '{"j": 1}']
+    assert message.content[3].image.startswith("data:image/")
+    assert await _call(tools["run_code"], {"code": "x = 1"}, context) == "No outputs. Done."
 
 
 async def test_a_long_run_frees_the_agent_and_its_outputs_come_back(env):
     pytest.importorskip("livekit.agents")
-    tools, _, updates, context = _agent_tools(env)
+    tools, agent, updates, context = _agent_tools(env)
     code = 'import asyncio\nprint("start")\nawait asyncio.sleep(4)\nprint("end")'
     call = asyncio.ensure_future(_call(tools["run_code"], {"code": code}, context))
     assert await wait_for(lambda: updates or call.done(), timeout_s=10)
     # Freed while the run goes on: the run sleeps 4 s, the release comes at 2 s.
     assert updates and not call.done(), "the agent was released before the run ended"
-    released = json.loads(updates[0].split("\nStill running")[0])
-    assert released == {"outputs": [{"type": "text", "value": "start"}], "running": True}
+    assert updates[0].startswith("1 output, in the message after this one. Still running.")
 
     peek = await asyncio.wait_for(_call(tools["get_outputs"], {"wait_s": 0}, context), 5)
-    assert peek == {"outputs": [], "running": True}, "a read while it runs does not wait for the end"
-    ended = await asyncio.wait_for(call, 15)
-    assert ended == {"outputs": [{"type": "text", "value": "end"}], "running": False}
+    assert peek == "No outputs. Still running.", "a read while it runs does not wait for the end"
+    assert await asyncio.wait_for(call, 15) == "1 output, in the message after this one. Done."
+    said = [item.content[1:] for item in agent.chat_ctx.items if item.type == "message"]
+    assert said == [["start"], ["end"]]
 
 
 async def test_an_interrupt_ends_a_released_run(env):
@@ -365,7 +368,7 @@ async def test_an_interrupt_ends_a_released_run(env):
     call = asyncio.ensure_future(_call(tools["run_code"], {"code": code}, context))
     assert await wait_for(lambda: updates, timeout_s=10)
     await _call(tools["interrupt"], {}, context)
-    assert (await asyncio.wait_for(call, 10))["running"] is False
+    assert (await asyncio.wait_for(call, 10)).endswith("Done.")
 
 
 async def test_the_tools_are_served_over_mcp(env):

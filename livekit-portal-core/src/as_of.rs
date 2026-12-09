@@ -231,34 +231,25 @@ views: []
     }
 
     #[test]
-    fn a_stale_stream_falls_to_its_stall_behavior() {
-        // (stream, rows expected once it stops after its first sample at 1000)
+    fn stall_outcomes_map_into_rows() {
+        // Sync decides when a stream is stale; here each outcome lands in the rows by index.
+        let stale = |s| vec![("arm", vec![1240 * MS]), (s, vec![900 * MS, 1000 * MS])];
         let cases = [
-            ("base", vec![(1000, Live(0)), (1080, Live(0)), (1160, Live(0)), (1240, Held(0))]),
-            ("gripper", vec![(1000, Live(0)), (1080, Live(0)), (1160, Live(0)), (1240, Omitted)]),
+            (view(&["arm", "base"], None), stale("base"), vec![(1240, vec![Live(0), Held(1)])]),
+            (
+                view(&["arm", "gripper"], None),
+                stale("gripper"),
+                vec![(1240, vec![Live(0), Omitted])],
+            ),
+            (
+                view(&["arm", "base"], Some("base")),
+                vec![("arm", vec![1000 * MS]), ("base", every(100, 1000, 1400))],
+                vec![(1000, vec![Live(0), Live(0)])],
+            ),
         ];
-        for (stream, expected) in cases {
-            let v = view(&["arm", stream], None);
-            let got = rows(&v, &[("arm", every(10, 1000, 1310)), (stream, vec![1000 * MS])]);
-            let got: Vec<_> = got.into_iter().map(|(t, s)| (t, s[1])).collect();
-            assert_eq!(got, expected, "{stream}");
+        for (v, streams, expected) in cases {
+            assert_eq!(rows(&v, &streams), expected, "{:?}", v.include);
         }
-        // `drop`, arm's default: no row for a tick whose arm sample is stale. Ticked by base.
-        let v = view(&["arm", "base"], Some("base"));
-        let got = rows(&v, &[("arm", vec![1000 * MS]), ("base", every(100, 1000, 1400))]);
-        assert_eq!(got.iter().map(|(t, _)| *t).collect::<Vec<_>>(), [1000]);
-    }
-
-    #[test]
-    fn a_stream_that_never_sent_is_omitted_held_or_dropped() {
-        let v = view(&["arm", "gripper", "front"], None);
-        let got = rows(&v, &[("arm", every(10, 1000, 1110))]);
-        assert_eq!(
-            got,
-            [(1000, vec![Live(0), Omitted, Omitted]), (1080, vec![Live(8), Omitted, Omitted])]
-        );
-        let v = view(&["arm", "base"], None);
-        assert!(rows(&v, &[("arm", every(10, 1000, 1110))]).is_empty(), "nothing to hold");
     }
 
     #[test]

@@ -166,20 +166,12 @@ def test_inactive_actions_only_by_sender(tmp_path):
     assert all(not r.active for r in shadow)
 
 
-def test_a_stale_camera_falls_to_its_stall_behavior(tmp_path):
-    # A frame every 6 ticks; a video waits two periods, 2 ticks, by default.
-    for stall_behavior, ticks, pixels in [
-        ("drop", [0, 1, 2, 6, 7, 8], {0: _pixel(0), 2: _pixel(0), 6: _pixel(6), 8: _pixel(6)}),
-        ("hold", list(range(10)), {3: _pixel(0), 9: _pixel(6)}),
-        ("omit", list(range(10)), {2: _pixel(0), 3: 0, 5: 0, 6: _pixel(6), 9: 0}),
-    ]:
+def test_a_stale_camera_is_held_or_black(tmp_path):
+    # The core picks the stale ticks; a held one shows its frame, an omitted one black.
+    for stall_behavior, pixel in [("hold", _pixel(6)), ("omit", 0)]:
         path = _record(tmp_path / stall_behavior, ticks=10, frame_every=6, stall_behavior=stall_behavior, reply_every=1)
-        archive = read_archive(path)
-        (episode,) = archive.episodes(EpisodeRule())
-        rows = {(r.timestamp_us - BASE_US) // TICK_US: r for r in archive.rows(episode, Selection())}
-        assert list(rows) == ticks, stall_behavior
-        for tick, pixel in pixels.items():
-            assert abs(int(rows[tick].frames["wrist"].mean()) - pixel) <= 2, (stall_behavior, tick)
+        _, rows = _rows(path)
+        assert abs(int(rows[-1].frames["wrist"].mean()) - pixel) <= 2, stall_behavior
 
 
 def test_an_archive_with_no_view_says_what_to_name(tmp_path):

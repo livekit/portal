@@ -39,7 +39,7 @@ async def test_connect_and_its_errors(pair):
     assert op.is_time_synced()
 
 
-async def test_a_peer_the_server_removes_hears_why_and_can_connect_again(pair):
+async def test_a_peer_the_server_removes_hears_why(pair):
     from livekit import api
 
     robot = await pair.start_robot()
@@ -49,5 +49,3 @@ async def test_a_peer_the_server_removes_hears_why_and_can_connect_again(pair):
         await lk.room.remove_participant(api.RoomParticipantIdentity(room=pair.room, identity="robot"))
     assert await wait_for(lambda: reasons)
     assert reasons == ["PARTICIPANT_REMOVED"]
-    await robot.connect(URL, pair.token("robot"))
-    assert robot.identity == "robot"

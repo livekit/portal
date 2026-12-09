@@ -27,7 +27,7 @@ use crate::io::{
     Connect, Event, Input, OpId, Output, PEER_WAIT_US, RPC_NOT_AUTHORIZED, RPC_NOT_CONNECTED,
     RPC_PRESENCE_FAILED, RpcId, RpcRequest, SET_ACTIVE_OPERATOR_RPC, Step,
 };
-use crate::metrics::DataStream;
+use crate::metrics::{DataStream, Received};
 use crate::rpc::RpcError;
 use crate::session::{PeerId, Presence, RosterEvent};
 use crate::sync::{min_gap_us, too_soon};
@@ -190,7 +190,10 @@ impl<F> RobotCore<F> {
             Input::PresenceChanged { peer, presence } => {
                 self.base.presence_changed(peer, &presence)
             }
-            Input::PeerLeft { peer } => self.base.peer_left(peer),
+            Input::PeerLeft { peer } => {
+                self.base.peer_left(peer);
+                self.schema_warned.remove(peer);
+            }
             Input::TrackPublished { peer, track, schema } => {
                 self.warn_other_schema(peer, track, schema);
                 self.base.track_published(peer, track, schema);
@@ -204,8 +207,9 @@ impl<F> RobotCore<F> {
             Input::RpcRequest(request) => self.on_rpc_request(request),
             Input::RpcResponse { id, result } => self.base.rpc_response(id, result),
             Input::PresenceSet { id, result } => self.on_presence_set(id, result),
-            Input::LinkRestored => {
-                self.base.link_restored();
+            Input::LinkRestored { peers } => {
+                self.base.link_restored(&peers);
+                self.schema_warned.retain(|peer| self.base.roster.is_known_peer(peer));
                 // A blob does not outlive its participant, so store it again.
                 self.announce_schema();
             }
@@ -301,7 +305,7 @@ impl<F> RobotCore<F> {
                 self.waiting_rpcs.push(waiting);
             }
         }
-        if self.base.roster_events.iter().any(|e| matches!(e, RosterEvent::OperatorLeft(_))) {
+        if self.base.roster_events.contains(&RosterEvent::OperatorLeft) {
             let roster = &self.base.roster;
             self.latest_actions
                 .retain(|_, latest| roster.operators.contains(&latest.action.sender));
@@ -358,7 +362,13 @@ impl<F> RobotCore<F> {
             self.base.metrics.record_stale_action();
             return;
         }
-        self.base.metrics.record_received(DataStream::Action, timestamp_us, self.base.now_us);
+        self.base.metrics.record_received(Received {
+            stream: DataStream::Action,
+            sender: peer,
+            group: &group.name,
+            timestamp_us,
+            now_us: self.base.now_us,
+        });
         self.base.metrics.record_e2e(in_reply_to_ts_us, received_at_us);
         let action = Action {
             group: group.name.clone(),
@@ -438,5 +448,24 @@ impl<F> RobotCore<F> {
             Some(caller) => self.base.out.push(Output::RpcReply { id: caller, result }),
             None => self.base.emit(Event::RpcResult { id, result }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::VideoFrameData;
+
+    #[test]
+    fn a_peer_that_left_is_warned_about_again() {
+        let yaml = "version: 2\naction:\n  - { group: arm, fields: [{ name: j1, dtype: f32 }] }\n";
+        let init = RobotInit { yaml: yaml.into(), options: Options::default() };
+        let mut robot = RobotCore::<VideoFrameData>::new(init).unwrap();
+        let track = "portal.action.arm";
+        let input = Input::TrackPublished { peer: "op", track, schema: Some("portal/other") };
+        robot.handle(Step { input, now_us: 0 });
+        assert!(robot.schema_warned.contains("op"));
+        robot.handle(Step { input: Input::PeerLeft { peer: "op" }, now_us: 0 });
+        assert!(robot.schema_warned.is_empty());
     }
 }

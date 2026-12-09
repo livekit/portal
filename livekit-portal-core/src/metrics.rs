@@ -35,9 +35,14 @@ pub struct SyncMetrics {
     pub observations_emitted: u64,
     /// Subset of `observations_emitted` with a sample older than its `max_age` (`hold`).
     pub held_observations_emitted: u64,
-    /// Ticks skipped because a stale group or camera was set to `drop`.
+    /// Ticks skipped: a stale group or video set to `drop`, one set to `hold` with nothing to
+    /// hold yet, or one set to `omit` with no frame or declared size to shape a placeholder on.
     pub observations_dropped: u64,
     pub frames_omitted: HashMap<String, u64>,
+    /// Per video: frames let go while views still waited on them, over `MAX_VIDEO_BYTES`.
+    pub frames_evicted: HashMap<String, u64>,
+    /// Streams that went back in time by over a second, and started over.
+    pub streams_restarted: u64,
     /// Age of the oldest live sample in each observation, over the last 256.
     pub sample_age_us_p50: Option<u64>,
     pub sample_age_us_p95: Option<u64>,
@@ -55,9 +60,11 @@ pub struct TransportMetrics {
     pub actions_dropped_stale: u64,
     pub telemetry_sent: u64,
     pub telemetry_received: u64,
-    /// RFC 3550 inter-arrival jitter (EWMA, α=1/16).
+    /// RFC 3550 inter-arrival jitter (EWMA, α=1/16), per video.
     pub frame_jitter_us: HashMap<String, u64>,
+    /// The same, measured per state group; the largest.
     pub state_jitter_us: u64,
+    /// The same, measured per sender and action group; the largest.
     pub action_jitter_us: u64,
 }
 
@@ -114,14 +121,16 @@ pub struct MetricsRegistry {
     actions_dropped_stale: AtomicU64,
     telemetry_sent: AtomicU64,
     telemetry_received: AtomicU64,
-    state_jitter: Mutex<JitterState>,
-    action_jitter: Mutex<JitterState>,
+    /// Per sender, per group.
+    state_jitter: Mutex<HashMap<String, HashMap<String, JitterState>>>,
+    action_jitter: Mutex<HashMap<String, HashMap<String, JitterState>>>,
     e2e_samples: Mutex<SampleRing>,
     correlated_received: AtomicU64,
 
     observations_emitted: AtomicU64,
     held_observations_emitted: AtomicU64,
     observations_dropped: AtomicU64,
+    streams_restarted: AtomicU64,
     sample_ages: Mutex<SampleRing>,
 
     rtt_samples: Mutex<SampleRing>,
@@ -146,20 +155,42 @@ impl MetricsRegistry {
         self.actions_dropped_stale.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(crate) fn record_received(&self, stream: DataStream, send_ts_us: u64, recv_ts_us: u64) {
-        match stream {
+    pub(crate) fn record_received(&self, received: Received<'_>) {
+        let Received { stream, sender, group, timestamp_us, now_us } = received;
+        let jitter = match stream {
             DataStream::State => {
                 self.states_received.fetch_add(1, Ordering::Relaxed);
-                self.state_jitter.lock().sample(send_ts_us, recv_ts_us);
+                &self.state_jitter
             }
             DataStream::Action => {
                 self.actions_received.fetch_add(1, Ordering::Relaxed);
-                self.action_jitter.lock().sample(send_ts_us, recv_ts_us);
+                &self.action_jitter
             }
             DataStream::Telemetry => {
                 self.telemetry_received.fetch_add(1, Ordering::Relaxed);
+                return;
             }
+        };
+        let mut jitter = jitter.lock();
+        // Keys are allocated only the first time they are seen.
+        if !jitter.contains_key(sender) {
+            jitter.insert(sender.to_string(), HashMap::new());
         }
+        let Some(groups) = jitter.get_mut(sender) else {
+            return;
+        };
+        if !groups.contains_key(group) {
+            groups.insert(group.to_string(), JitterState::default());
+        }
+        if let Some(state) = groups.get_mut(group) {
+            state.sample(timestamp_us, now_us);
+        }
+    }
+
+    /// Its streams no longer count toward the jitter reported.
+    pub(crate) fn forget_sender(&self, sender: &str) {
+        self.state_jitter.lock().remove(sender);
+        self.action_jitter.lock().remove(sender);
     }
 
     /// Skips a receive time not after `reply_ts` (clock skew) rather than record a wrapped u64.
@@ -185,6 +216,10 @@ impl MetricsRegistry {
         self.observations_dropped.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub(crate) fn record_stream_restarted(&self) {
+        self.streams_restarted.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(crate) fn record_ping_sent(&self) {
         self.pings_sent.fetch_add(1, Ordering::Relaxed);
     }
@@ -199,7 +234,9 @@ impl MetricsRegistry {
         let mut frames_received = HashMap::new();
         let mut frame_jitter_us = HashMap::new();
         let mut frames_omitted = HashMap::new();
+        let mut frames_evicted = HashMap::new();
         for (name, t) in self.per_track.lock().iter() {
+            frames_evicted.insert(name.clone(), t.frames_evicted.load(Ordering::Relaxed));
             frames_sent.insert(name.clone(), t.frames_sent.load(Ordering::Relaxed));
             frames_received.insert(name.clone(), t.frames_received.load(Ordering::Relaxed));
             frame_jitter_us.insert(name.clone(), t.jitter.lock().jitter_us);
@@ -226,6 +263,8 @@ impl MetricsRegistry {
                 held_observations_emitted: self.held_observations_emitted.load(Ordering::Relaxed),
                 observations_dropped: self.observations_dropped.load(Ordering::Relaxed),
                 frames_omitted,
+                frames_evicted,
+                streams_restarted: self.streams_restarted.load(Ordering::Relaxed),
                 sample_age_us_p50: age_p50,
                 sample_age_us_p95: age_p95,
             },
@@ -240,8 +279,8 @@ impl MetricsRegistry {
                 telemetry_sent: self.telemetry_sent.load(Ordering::Relaxed),
                 telemetry_received: self.telemetry_received.load(Ordering::Relaxed),
                 frame_jitter_us,
-                state_jitter_us: self.state_jitter.lock().jitter_us,
-                action_jitter_us: self.action_jitter.lock().jitter_us,
+                state_jitter_us: largest_jitter(&self.state_jitter.lock()),
+                action_jitter_us: largest_jitter(&self.action_jitter.lock()),
             },
             rtt: RttMetrics {
                 rtt_us_last,
@@ -267,6 +306,7 @@ pub struct TrackMetrics {
     frames_sent: AtomicU64,
     frames_received: AtomicU64,
     frames_omitted: AtomicU64,
+    frames_evicted: AtomicU64,
     jitter: Mutex<JitterState>,
 }
 
@@ -283,6 +323,24 @@ impl TrackMetrics {
     pub(crate) fn record_frame_omitted(&self) {
         self.frames_omitted.fetch_add(1, Ordering::Relaxed);
     }
+
+    pub(crate) fn record_frame_evicted(&self) {
+        self.frames_evicted.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn largest_jitter(senders: &HashMap<String, HashMap<String, JitterState>>) -> u64 {
+    senders.values().flat_map(HashMap::values).map(|j| j.jitter_us).max().unwrap_or(0)
+}
+
+/// A data sample, as it arrived.
+pub(crate) struct Received<'a> {
+    pub stream: DataStream,
+    pub sender: &'a str,
+    pub group: &'a str,
+    pub timestamp_us: u64,
+    /// Local time of arrival.
+    pub now_us: u64,
 }
 
 #[derive(Default)]
@@ -394,6 +452,31 @@ mod tests {
             j.sample(send, recv);
         }
         assert!(j.jitter_us > 0 && j.jitter_us < 1_500);
+    }
+
+    #[test]
+    fn jitter_is_per_sender_and_group_and_the_largest_is_reported() {
+        let reg = MetricsRegistry::default();
+        let received = |sender, group, timestamp_us, now_us| Received {
+            stream: DataStream::Action,
+            sender,
+            group,
+            timestamp_us,
+            now_us,
+        };
+        // Two senders, each perfectly regular on its own, interleaved with an offset.
+        for i in 0..50u64 {
+            reg.record_received(received("op1", "arm", i * 10_000, i * 10_000));
+            reg.record_received(received("op2", "arm", i * 10_000, i * 10_000 + 3_000));
+        }
+        assert_eq!(reg.snapshot().transport.action_jitter_us, 0);
+        for i in 50..100u64 {
+            let late = if i % 2 == 0 { 0 } else { 4_000 };
+            reg.record_received(received("op2", "arm", i * 10_000, i * 10_000 + late));
+        }
+        assert!(reg.snapshot().transport.action_jitter_us > 0);
+        reg.forget_sender("op2");
+        assert_eq!(reg.snapshot().transport.action_jitter_us, 0);
     }
 
     #[test]

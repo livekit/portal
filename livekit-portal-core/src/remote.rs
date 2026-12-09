@@ -27,9 +27,9 @@ use crate::io::{
     Connect, Event, Input, OpId, Output, PEER_WAIT_US, RPC_NO_ROBOT, RPC_RECIPIENT_DISCONNECTED,
     RobotInfo, RpcRequest, SET_ACTIVE_OPERATOR_RPC, Step,
 };
-use crate::metrics::DataStream;
+use crate::metrics::{DataStream, Received};
 use crate::rpc::RpcError;
-use crate::session::{PeerId, Presence, RosterEvent};
+use crate::session::{PeerId, Presence};
 use crate::sync::{
     PushFrame, PushValues, StreamKind, StreamSpec, Sync, SyncEvent, ViewObservation, ViewSpec,
 };
@@ -227,8 +227,15 @@ impl<F: FramePayload> RemoteCore<F> {
             }
             Input::RpcResponse { id, result } => self.base.rpc_response(id, result),
             Input::PresenceSet { .. } => {}
-            Input::LinkRestored => {
-                self.base.link_restored();
+            Input::LinkRestored { peers } => {
+                self.base.link_restored(&peers);
+                // A fetch in flight may have been lost with the link: ask again.
+                if self.fetch_id.take().is_some() {
+                    self.fetching = None;
+                }
+                for (peer, presence) in &peers {
+                    self.note_robot(peer, presence);
+                }
                 self.announce_own_schema();
                 if let Some(live) = &mut self.live {
                     live.sync.clear();
@@ -328,7 +335,9 @@ impl<F: FramePayload> RemoteCore<F> {
     }
 
     fn finish(&mut self) -> Vec<Output<F>> {
-        if self.base.roster_events.contains(&RosterEvent::RobotLeft) {
+        // Whatever this step saw, the announcement is the robot's in the roster.
+        let robot = self.base.roster.robot.as_deref();
+        if self.announced.as_ref().is_some_and(|(peer, _)| robot != Some(peer.as_str())) {
             self.announced = None;
         }
         let current = self.live.as_ref().map(|l| (&l.info.identity, &l.info.schema_name));
@@ -435,14 +444,14 @@ impl<F: FramePayload> RemoteCore<F> {
         check_schema_name(name, yaml).map_err(PortalError::SchemaFetch)?;
         let schema = RobotSchema::parse(yaml)?;
         let groups = schema.state.iter().map(|g| StreamSpec {
-            name: g.name.clone(),
+            name: g.name.as_str().into(),
             kind: StreamKind::Group { fields: g.fields.len() },
             period_us: g.period_us(),
             max_age_us: g.max_age_us(),
             stall_behavior: g.stall_behavior,
         });
         let cameras = schema.videos.iter().map(|v| StreamSpec {
-            name: v.name.clone(),
+            name: v.name.as_str().into(),
             kind: StreamKind::Camera { size: v.resolution },
             period_us: v.period_us(),
             max_age_us: v.max_age_us(),
@@ -491,11 +500,13 @@ impl<F: FramePayload> RemoteCore<F> {
                     log::warn!("[bad-payload] state '{}' does not fit the schema", group.name);
                     return;
                 };
-                self.base.metrics.record_received(
-                    DataStream::State,
+                self.base.metrics.record_received(Received {
+                    stream: DataStream::State,
+                    sender: peer,
+                    group: &group.name,
                     timestamp_us,
-                    self.base.now_us,
-                );
+                    now_us: self.base.now_us,
+                });
                 self.base.out.push(Output::Emit(Event::State(State {
                     group: group.name.clone(),
                     values: to_values(&group.fields, &values),
@@ -521,11 +532,13 @@ impl<F: FramePayload> RemoteCore<F> {
                 let Ok((in_reply_to_ts_us, values)) = decode_action(&group.fields, payload) else {
                     return;
                 };
-                self.base.metrics.record_received(
-                    DataStream::Action,
+                self.base.metrics.record_received(Received {
+                    stream: DataStream::Action,
+                    sender: peer,
+                    group: &group.name,
                     timestamp_us,
-                    self.base.now_us,
-                );
+                    now_us: self.base.now_us,
+                });
                 self.base.emit(Event::Action(Action {
                     group: group.name.clone(),
                     values: to_values(&group.fields, &values),
@@ -559,9 +572,20 @@ impl<F: FramePayload> RemoteCore<F> {
             return;
         };
         for event in events {
-            let SyncEvent::Observation(observation) = event else {
-                self.base.metrics.record_observation_dropped();
-                continue;
+            let observation = match event {
+                SyncEvent::Observation(observation) => observation,
+                SyncEvent::Dropped => {
+                    self.base.metrics.record_observation_dropped();
+                    continue;
+                }
+                SyncEvent::FrameEvicted { video } => {
+                    self.base.metrics.track(&video).record_frame_evicted();
+                    continue;
+                }
+                SyncEvent::Restarted => {
+                    self.base.metrics.record_stream_restarted();
+                    continue;
+                }
             };
             let ViewObservation { view, timestamp_us, groups, frames } = observation;
             let mut oldest_age_us = 0;
@@ -606,7 +630,7 @@ impl<F: FramePayload> RemoteCore<F> {
 /// `view` has passed `RobotSchema::validate_view`, which refuses whatever `Sync::add_view` would.
 fn add_view<F: FramePayload>(sync: &mut Sync<F>, view: &View) {
     let _ = sync.add_view(ViewSpec {
-        name: view.name.clone(),
+        name: view.name.as_str().into(),
         period_us: view.period_us(),
         include: view.include.clone(),
         tick: view.tick.clone(),

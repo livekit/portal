@@ -15,6 +15,7 @@
 use livekit_portal_wire::{DType, SchemaError};
 use thiserror::Error;
 
+use crate::io::RPC_NO_ROBOT;
 use crate::rpc::RpcError;
 use crate::types::Role;
 
@@ -106,4 +107,15 @@ pub enum PortalError {
          and Portal version?"
     )]
     TimeSyncTimeout(u32),
+}
+
+/// A failed call: `NoRobot` when an operator's or observer's `set_active_operator` found no robot
+/// to ask, `Rpc` otherwise.
+impl From<RpcError> for PortalError {
+    fn from(e: RpcError) -> Self {
+        match e.code {
+            RPC_NO_ROBOT => PortalError::NoRobot,
+            _ => PortalError::Rpc(e),
+        }
+    }
 }

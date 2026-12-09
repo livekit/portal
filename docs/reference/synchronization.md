@@ -14,7 +14,11 @@ view, the newest sample stamped at or before T.**
   how long each stream took to arrive.
 - A sample is never consumed. Any number of views read the same streams, each
   at its own rate.
-- Each stream keeps its newest 128 samples.
+- Each stream keeps at least its newest 128 samples, and as many as arrive
+  while a tick of its slowest view waits, up to 16384. A video also keeps at
+  most 128 MiB of frames (21 raw 1080p frames), and always its newest. Frames
+  let go over that budget are counted in `sync.frames_evicted`, and a view
+  that still needed them may drop or hold its tick.
 
 Streams cannot be paired by arrival: each travels on its own track, video
 arrives later than state stamped at the same instant, rates differ, and any
@@ -70,6 +74,7 @@ So a camera that dies delays one tick by the wait budget, not every tick.
 **The rate must be honest.** The second test relies on the sender keeping its
 gap. A stream that delivers two samples closer than 0.8 of its period is
 logged, and views then wait for a newer sample before using one of its samples.
+After 30 samples in a row at an honest gap, the stream is trusted again.
 Portal's own senders never do this.
 
 ## Staleness
@@ -82,7 +87,7 @@ A stream with no fresh sample falls to its `stall_behavior`:
 
 | `stall_behavior` | Result | `source` |
 |---|---|---|
-| `drop` | No observation for this tick. `sync.observations_dropped` counts it. | |
+| `drop` | No observation for this tick. | |
 | `hold` | The old sample, with its own timestamp. | `Source.HELD` |
 | `omit` | Zeros for a group. For a camera, a magenta striped placeholder naming the camera, at the size of its last frame. | `Source.OMITTED` |
 
@@ -90,6 +95,8 @@ A stream with no fresh sample falls to its `stall_behavior`:
 - `hold` with no sample at all drops the tick. So does `omit` on a camera that
   never delivered a frame and declares no `width` and `height`. With a declared
   size, the placeholder is built from it and has `timestamp_us == 0`.
+- `sync.observations_dropped` counts every dropped tick, for any of these
+  reasons.
 - An omitted group that was never heard from has `timestamp_us == 0`.
 - The driver is always fresh: T is its own sample.
 
@@ -139,6 +146,11 @@ view settings never change what is recorded.
 
 When the link to the robot is restored after a drop, every stream's samples
 are cleared and views start again from the next samples.
+
+A stream whose timestamps go back by more than a second, as when the robot
+restarts its clock, starts over alone: its samples are cleared, and so is the
+last tick of each view it drives. Other streams keep theirs.
+`sync.streams_restarted` counts it, and it is logged as `[sync-restart]`.
 
 ## Where the code lives
 

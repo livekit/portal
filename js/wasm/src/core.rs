@@ -169,7 +169,12 @@ enum JsInput {
         id: u64,
         error: Option<String>,
     },
-    LinkRestored,
+    /// `peers`: everyone in the room now. Without it, everyone counts as having left, and
+    /// rejoins with the presences that follow.
+    LinkRestored {
+        #[serde(default)]
+        peers: Vec<Peer>,
+    },
     Wake,
 }
 
@@ -349,7 +354,13 @@ impl Core {
                 let result = error.map_or(Ok(()), Err);
                 self.inner.handle(step(Input::PresenceSet { id: OpId(id), result }))
             }
-            JsInput::LinkRestored => self.inner.handle(step(Input::LinkRestored)),
+            JsInput::LinkRestored { peers } => {
+                let peers = peers
+                    .into_iter()
+                    .map(|p| (p.identity, Presence::from_attributes(&p.attributes)))
+                    .collect();
+                self.inner.handle(step(Input::LinkRestored { peers }))
+            }
             JsInput::Wake => self.inner.handle(step(Input::Wake)),
         };
         outputs(out)

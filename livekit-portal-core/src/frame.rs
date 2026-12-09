@@ -22,6 +22,9 @@ pub trait FramePayload: Clone {
 
     fn set_source(&mut self, source: Source);
 
+    /// What it holds in memory, for the sync's byte budget.
+    fn size_bytes(&self) -> usize;
+
     /// Shaped like `self` with its timestamp, tagged `Source::Omitted`. `cached` is the track's
     /// previous placeholder, reused when it still fits.
     fn placeholder(&self, track_name: &str, cached: Option<&Self>) -> Self;
@@ -41,6 +44,10 @@ impl FramePayload for VideoFrameData {
 
     fn set_source(&mut self, source: Source) {
         self.source = source;
+    }
+
+    fn size_bytes(&self) -> usize {
+        self.data.len()
     }
 
     fn placeholder(&self, track_name: &str, cached: Option<&Self>) -> Self {

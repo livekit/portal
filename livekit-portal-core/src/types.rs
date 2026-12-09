@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use livekit_portal_wire::{DType, Field, Meta};
@@ -151,11 +152,12 @@ pub struct GroupSample {
 
 #[derive(Debug, Clone)]
 pub struct Observation<F = VideoFrameData> {
-    pub view: String,
-    /// Pass this as `in_reply_to` when answering with an action.
+    pub view: Arc<str>,
+    /// Pass this as `in_reply_to_ts_us` when answering with an action.
     pub timestamp_us: u64,
-    pub groups: HashMap<String, GroupSample>,
-    pub frames: HashMap<String, F>,
+    pub groups: HashMap<Arc<str>, GroupSample>,
+    /// By video name.
+    pub frames: HashMap<Arc<str>, F>,
 }
 
 /// `data` is packed RGB24 (`W*H*3` bytes).

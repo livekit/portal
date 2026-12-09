@@ -264,19 +264,19 @@ pub struct Observation {
 
 impl From<&core::Observation> for Observation {
     fn from(o: &core::Observation) -> Self {
-        let group = |(name, g): (&String, &core::GroupSample)| {
+        let group = |(name, g): (&std::sync::Arc<str>, &core::GroupSample)| {
             let sample = GroupSample {
                 values: field_values(&g.values),
                 timestamp_us: g.timestamp_us,
                 source: g.source.into(),
             };
-            (name.clone(), sample)
+            (name.to_string(), sample)
         };
         Self {
-            view: o.view.clone(),
+            view: o.view.to_string(),
             timestamp_us: o.timestamp_us,
             groups: o.groups.iter().map(group).collect(),
-            frames: o.frames.iter().map(|(name, f)| (name.clone(), f.into())).collect(),
+            frames: o.frames.iter().map(|(name, f)| (name.to_string(), f.into())).collect(),
         }
     }
 }
@@ -440,6 +440,10 @@ mirror_record!(SyncMetrics <= core::SyncMetrics {
     held_observations_emitted: u64,
     observations_dropped: u64,
     frames_omitted: HashMap<String, u64>,
+    /// Per video: frames let go over the sync's byte budget.
+    frames_evicted: HashMap<String, u64>,
+    /// Streams that went back in time by over a second, and started over.
+    streams_restarted: u64,
     /// Age of the oldest sample in an observation, relative to it.
     sample_age_us_p50: Option<u64>,
     sample_age_us_p95: Option<u64>,

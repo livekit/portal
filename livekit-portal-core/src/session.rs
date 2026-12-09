@@ -92,10 +92,12 @@ pub fn parse_role(name: &str) -> Option<Role> {
     [Role::Robot, Role::Operator, Role::Observer].into_iter().find(|role| role.name() == name)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RosterEvent {
-    OperatorLeft(PeerId),
-    ActiveOperatorChanged(Option<PeerId>),
+    /// Left, or stopped being an operator.
+    OperatorLeft,
+    ActiveOperatorChanged,
+    /// Left, or stopped being the robot.
     RobotLeft,
 }
 
@@ -108,7 +110,7 @@ pub(crate) struct Roster {
     /// Excluding self. Apart from `operators`, which holds only peers that can drive.
     pub observers: HashSet<PeerId>,
     pub robot: Option<PeerId>,
-    /// So each mismatch is logged once.
+    /// So each mismatch is logged once per stay.
     version_mismatch_warned: HashSet<PeerId>,
 }
 
@@ -125,40 +127,35 @@ impl Roster {
             || self.observers.contains(id)
     }
 
-    /// Keeps `active_operator`. On the robot it is the source of truth and nothing reports its own
-    /// presence back, so clearing would halt control across an outage. Elsewhere the robot's next
-    /// presence reseeds it, and keeping it avoids a spurious change event.
-    pub fn clear_for_reconnect(&mut self) {
-        self.operators.clear();
-        self.observers.clear();
-        self.robot = None;
+    pub fn known_peers(&self) -> impl Iterator<Item = &PeerId> {
+        self.robot.iter().chain(&self.operators).chain(&self.observers)
     }
 
     /// Idempotent: the same presence twice reports nothing new.
-    pub fn update(&mut self, update: PresenceUpdate<'_>) -> Option<RosterEvent> {
+    pub fn update(&mut self, update: PresenceUpdate<'_>) -> Vec<RosterEvent> {
         let PresenceUpdate { self_role, peer, presence } = update;
-        match presence.compatible_role() {
+        let role = presence.compatible_role();
+        // A peer whose role changed, or is no longer visible, leaves its old set.
+        let mut events = self.remove_except(peer, role);
+        match role {
             Some(Role::Robot) => {
                 if self.robot.as_deref() != Some(peer) {
                     self.robot = Some(peer.to_string());
                 }
                 // Operators and observers mirror the robot's pointer.
-                if self_role == Role::Robot || self.active_operator == presence.active_operator {
-                    return None;
+                if self_role != Role::Robot && self.active_operator != presence.active_operator {
+                    self.active_operator = presence.active_operator.clone();
+                    events.push(RosterEvent::ActiveOperatorChanged);
                 }
-                self.active_operator = presence.active_operator.clone();
-                Some(RosterEvent::ActiveOperatorChanged(presence.active_operator.clone()))
             }
             Some(Role::Operator) => {
                 self.operators.insert(peer.to_string());
-                None
             }
             Some(Role::Observer) => {
                 self.observers.insert(peer.to_string());
-                None
             }
+            // Role not visible yet, or another protocol version: stays out of the rosters.
             None => {
-                // Role not visible yet, or another protocol version: stays out of the rosters.
                 if presence.role.is_some()
                     && !presence.is_compatible()
                     && self.version_mismatch_warned.insert(peer.to_string())
@@ -169,19 +166,26 @@ impl Roster {
                         presence.protocol_version.as_deref().unwrap_or("<none>"),
                     );
                 }
-                None
             }
         }
+        events
     }
 
     /// The pointer stays: the same identity rejoining resumes control.
     pub fn remove(&mut self, peer: &str) -> Vec<RosterEvent> {
+        self.version_mismatch_warned.remove(peer);
+        self.remove_except(peer, None)
+    }
+
+    fn remove_except(&mut self, peer: &str, kept: Option<Role>) -> Vec<RosterEvent> {
         let mut events = Vec::new();
-        if self.operators.remove(peer) {
-            events.push(RosterEvent::OperatorLeft(peer.to_string()));
+        if kept != Some(Role::Operator) && self.operators.remove(peer) {
+            events.push(RosterEvent::OperatorLeft);
         }
-        self.observers.remove(peer);
-        if self.robot.as_deref() == Some(peer) {
+        if kept != Some(Role::Observer) {
+            self.observers.remove(peer);
+        }
+        if kept != Some(Role::Robot) && self.robot.as_deref() == Some(peer) {
             self.robot = None;
             events.push(RosterEvent::RobotLeft);
         }
@@ -210,53 +214,46 @@ mod tests {
     }
 
     #[test]
-    fn local_presence_classifies_as_its_role() {
-        for role in [Role::Robot, Role::Operator, Role::Observer] {
-            assert_eq!(Presence::local(role).compatible_role(), Some(role));
+    fn a_peer_is_in_the_set_of_its_current_role_only() {
+        use RosterEvent::{OperatorLeft, RobotLeft};
+        let other_version = presence(Role::Operator, Some("2"));
+        // A peer's presences in turn, and what each reports, as the robot or an observer sees it.
+        type Case = (Role, &'static [(Option<Role>, &'static [RosterEvent])]);
+        let cases: [Case; 4] = [
+            (Role::Robot, &[(Some(Role::Operator), &[]), (Some(Role::Observer), &[OperatorLeft])]),
+            (Role::Robot, &[(Some(Role::Operator), &[]), (None, &[OperatorLeft])]),
+            (Role::Observer, &[(Some(Role::Robot), &[]), (Some(Role::Operator), &[RobotLeft])]),
+            (Role::Robot, &[(Some(Role::Observer), &[]), (Some(Role::Operator), &[])]),
+        ];
+        for (self_role, steps) in cases {
+            let mut roster = Roster::default();
+            for (role, want) in steps {
+                let seen = match role {
+                    Some(role) => Presence::local(*role),
+                    None => other_version.clone(),
+                };
+                let events = roster.update(update(self_role, "peer", &seen));
+                assert_eq!(events, *want, "{steps:?}");
+                let sets = [
+                    roster.robot.as_deref() == Some("peer"),
+                    roster.operators.contains("peer"),
+                    roster.observers.contains("peer"),
+                ];
+                let expected = [Some(Role::Robot), Some(Role::Operator), Some(Role::Observer)]
+                    .map(|r| r == *role);
+                assert_eq!(sets, expected, "{steps:?} at {role:?}");
+            }
         }
     }
 
     #[test]
-    fn mismatched_peer_stays_out_of_rosters() {
+    fn a_version_mismatch_is_warned_about_once_per_stay() {
         let mut roster = Roster::default();
-        roster.update(update(Role::Robot, "old-operator", &presence(Role::Operator, None)));
-        roster.update(update(Role::Robot, "old-operator", &presence(Role::Operator, Some("2"))));
-        assert!(roster.operators.is_empty());
+        let old = presence(Role::Operator, Some("2"));
+        roster.update(update(Role::Robot, "old-operator", &old));
         assert!(roster.version_mismatch_warned.contains("old-operator"));
-
-        roster.update(update(Role::Operator, "old-robot", &presence(Role::Robot, Some("2"))));
-        assert!(roster.robot.is_none());
-    }
-
-    #[test]
-    fn observers_have_their_own_roster() {
-        let mut roster = Roster::default();
-        roster.update(update(Role::Robot, "recorder", &Presence::local(Role::Observer)));
-        roster.update(update(Role::Robot, "teleop", &Presence::local(Role::Operator)));
-
-        assert!(roster.observers.contains("recorder"));
-        assert!(!roster.operators.contains("recorder"));
-        assert!(roster.operators.contains("teleop"));
-    }
-
-    #[test]
-    fn observers_mirror_the_active_operator() {
-        let mut roster = Roster::default();
-        let robot =
-            Presence { active_operator: Some("teleop".into()), ..Presence::local(Role::Robot) };
-        let event = roster.update(update(Role::Observer, "robot", &robot));
-        assert_eq!(roster.active_operator.as_deref(), Some("teleop"));
-        assert_eq!(event, Some(RosterEvent::ActiveOperatorChanged(Some("teleop".into()))));
-        assert_eq!(roster.update(update(Role::Observer, "robot", &robot)), None);
-    }
-
-    #[test]
-    fn a_leaving_operator_is_reported_once() {
-        let mut roster = Roster::default();
-        let op = Presence::local(Role::Operator);
-        assert!(roster.update(update(Role::Robot, "teleop", &op)).is_none());
-        assert_eq!(roster.remove("teleop"), vec![RosterEvent::OperatorLeft("teleop".into())]);
-        assert!(roster.remove("teleop").is_empty());
+        roster.remove("old-operator");
+        assert!(roster.version_mismatch_warned.is_empty());
     }
 
     #[test]

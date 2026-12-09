@@ -56,6 +56,14 @@ impl FramePayload for WebFrame {
         }
     }
 
+    /// A handle counts as the RGB24 frame it decodes to.
+    fn size_bytes(&self) -> usize {
+        match self {
+            WebFrame::Pixels(f) => f.size_bytes(),
+            WebFrame::Handle(h) => h.width as usize * h.height as usize * 3,
+        }
+    }
+
     /// A handle's stand-in is rendered pixels: there is no browser frame to point at.
     fn placeholder(&self, track_name: &str, cached: Option<&Self>) -> Self {
         let cached = match cached {

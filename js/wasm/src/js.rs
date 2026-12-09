@@ -208,12 +208,12 @@ pub enum JsEvent {
         frame: WebFrame,
     },
     Observation {
-        view: String,
+        view: Arc<str>,
         timestamp_us: u64,
         #[serde(serialize_with = "ser_groups")]
-        groups: HashMap<String, GroupSample>,
+        groups: HashMap<Arc<str>, GroupSample>,
         #[serde(serialize_with = "ser_frames")]
-        frames: HashMap<String, WebFrame>,
+        frames: HashMap<Arc<str>, WebFrame>,
     },
     Keypoint {
         #[serde(rename = "type")]
@@ -261,7 +261,7 @@ struct JsGroupSample<'a> {
 }
 
 fn ser_groups<S: Serializer>(
-    groups: &HashMap<String, GroupSample>,
+    groups: &HashMap<Arc<str>, GroupSample>,
     s: S,
 ) -> Result<S::Ok, S::Error> {
     s.collect_map(groups.iter().map(|(name, g)| {
@@ -315,7 +315,10 @@ fn ser_frame<S: Serializer>(frame: &WebFrame, s: S) -> Result<S::Ok, S::Error> {
     JsFrame::from(frame).serialize(s)
 }
 
-fn ser_frames<S: Serializer>(frames: &HashMap<String, WebFrame>, s: S) -> Result<S::Ok, S::Error> {
+fn ser_frames<S: Serializer>(
+    frames: &HashMap<Arc<str>, WebFrame>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
     s.collect_map(frames.iter().map(|(name, f)| (name, JsFrame::from(f))))
 }
 

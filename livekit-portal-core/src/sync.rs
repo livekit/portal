@@ -29,6 +29,9 @@ use crate::types::Source;
 /// slowest view waits. The ceiling bounds memory whatever the schema declares.
 const MIN_SAMPLES: usize = 128;
 const MAX_SAMPLES: usize = 16_384;
+/// A video keeps at most this many bytes of frames, and at least its newest: 21 raw 1080p frames.
+/// Beyond it the oldest go, and a view whose next tick could still read them may drop or hold it.
+pub const MAX_VIDEO_BYTES: usize = 128 << 20;
 const MIN_WAIT_BUDGET_US: u64 = 150_000;
 /// A stream that broke its declared spacing is trusted again after this many samples that kept it.
 const REGULAR_RUN: u32 = 30;
@@ -60,7 +63,7 @@ pub enum StreamKind {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct StreamSpec {
-    pub name: String,
+    pub name: Arc<str>,
     pub kind: StreamKind,
     pub period_us: u64,
     pub max_age_us: u64,
@@ -69,7 +72,7 @@ pub struct StreamSpec {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ViewSpec {
-    pub name: String,
+    pub name: Arc<str>,
     pub period_us: u64,
     /// Stream names.
     pub include: Vec<String>,
@@ -88,12 +91,12 @@ pub struct SyncedGroup {
 
 #[derive(Debug, Clone)]
 pub struct ViewObservation<F> {
-    pub view: String,
+    pub view: Arc<str>,
     /// `T`: the tick this observation describes.
     pub timestamp_us: u64,
     /// In the view's `include` order.
-    pub groups: Vec<(String, SyncedGroup)>,
-    pub frames: Vec<(String, F)>,
+    pub groups: Vec<(Arc<str>, SyncedGroup)>,
+    pub frames: Vec<(Arc<str>, F)>,
 }
 
 #[derive(Debug, Clone)]
@@ -101,6 +104,12 @@ pub enum SyncEvent<F> {
     Observation(ViewObservation<F>),
     /// A stream was stale and set to `drop`, or had nothing to hold yet.
     Dropped,
+    /// A video's frames went over `MAX_VIDEO_BYTES`, and its oldest was let go.
+    FrameEvicted {
+        video: Arc<str>,
+    },
+    /// A stream went back in time by over `TIMELINE_GAP_US`, and started over.
+    Restarted,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +132,8 @@ struct Stream<F> {
     spec: StreamSpec,
     /// Ascending by timestamp.
     samples: VecDeque<Sample<F>>,
+    /// Of the frames in `samples`.
+    bytes: usize,
     /// Two samples came closer than `min_gap_us`, so "not due yet" can no longer be trusted.
     irregular: bool,
     /// Samples in a row at the declared spacing since then. Enough of them earn the trust back.
@@ -132,11 +143,42 @@ struct Stream<F> {
     placeholder: Option<F>,
     /// The most samples kept, from the views that read this stream.
     capacity: usize,
+    /// Over `MAX_VIDEO_BYTES` once, which is logged once.
+    evicting: bool,
 }
 
-impl<F> Stream<F> {
+impl<F: FramePayload> Stream<F> {
     fn newest_us(&self) -> Option<u64> {
         self.samples.back().map(|s| s.timestamp_us)
+    }
+
+    fn push(&mut self, sample: Sample<F>) {
+        self.bytes += sample.size_bytes();
+        self.samples.push_back(sample);
+    }
+
+    fn pop_front(&mut self) {
+        if let Some(sample) = self.samples.pop_front() {
+            self.bytes -= sample.size_bytes();
+        }
+    }
+
+    fn reset(&mut self) {
+        self.samples.clear();
+        self.bytes = 0;
+        self.irregular = false;
+        self.regular_run = 0;
+        self.stalled = false;
+        self.placeholder = None;
+    }
+}
+
+impl<F: FramePayload> Sample<F> {
+    fn size_bytes(&self) -> usize {
+        match &self.payload {
+            Payload::Values(_) => 0,
+            Payload::Frame(frame) => frame.size_bytes(),
+        }
     }
 }
 
@@ -162,17 +204,19 @@ pub struct Sync<F> {
 
 impl<F: FramePayload> Sync<F> {
     pub fn new(streams: Vec<StreamSpec>) -> Self {
-        let index = streams.iter().enumerate().map(|(i, s)| (s.name.clone(), i)).collect();
+        let index = streams.iter().enumerate().map(|(i, s)| (s.name.to_string(), i)).collect();
         let streams = streams
             .into_iter()
             .map(|spec| Stream {
                 spec,
                 samples: VecDeque::new(),
+                bytes: 0,
                 irregular: false,
                 regular_run: 0,
                 stalled: false,
                 placeholder: None,
                 capacity: MIN_SAMPLES,
+                evicting: false,
             })
             .collect();
         Self { streams, index, views: Vec::new() }
@@ -185,13 +229,13 @@ impl<F: FramePayload> Sync<F> {
             .iter()
             .map(|name| {
                 self.index.get(name).copied().ok_or_else(|| SyncError::UnknownStream {
-                    view: spec.name.clone(),
+                    view: spec.name.to_string(),
                     stream: name.clone(),
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
         let is_group = |i: &&usize| matches!(self.streams[**i].spec.kind, StreamKind::Group { .. });
-        let is_tick = |i: &&usize| Some(&self.streams[**i].spec.name) == spec.tick.as_ref();
+        let is_tick = |i: &&usize| spec.tick.as_deref() == Some(&*self.streams[**i].spec.name);
         let chosen = match &spec.tick {
             Some(_) => streams.iter().find(is_tick),
             None => streams.iter().find(is_group).or(streams.first()),
@@ -199,9 +243,9 @@ impl<F: FramePayload> Sync<F> {
         let Some(ticker) = chosen.copied() else {
             return Err(match spec.tick {
                 Some(stream) if !streams.is_empty() => {
-                    SyncError::UnknownStream { view: spec.name, stream }
+                    SyncError::UnknownStream { view: spec.name.to_string(), stream }
                 }
-                _ => SyncError::EmptyView { view: spec.name },
+                _ => SyncError::EmptyView { view: spec.name.to_string() },
             });
         };
         self.remove_view(&spec.name);
@@ -218,7 +262,7 @@ impl<F: FramePayload> Sync<F> {
 
     pub fn remove_view(&mut self, name: &str) -> bool {
         let before = self.views.len();
-        self.views.retain(|v| v.spec.name != name);
+        self.views.retain(|v| &*v.spec.name != name);
         self.size_streams();
         self.views.len() != before
     }
@@ -268,13 +312,15 @@ impl<F: FramePayload> Sync<F> {
     }
 
     pub fn clear(&mut self) {
-        for stream in &mut self.streams {
-            stream.samples.clear();
-            stream.irregular = false;
-            stream.stalled = false;
-            stream.placeholder = None;
+        for index in 0..self.streams.len() {
+            self.restart(index);
         }
-        for view in &mut self.views {
+    }
+
+    /// Forgets the stream, and when the views it ticks last ticked.
+    fn restart(&mut self, index: usize) {
+        self.streams[index].reset();
+        for view in self.views.iter_mut().filter(|v| v.ticker == index) {
             view.pending.clear();
             view.last_tick_us = None;
         }
@@ -284,14 +330,19 @@ impl<F: FramePayload> Sync<F> {
         let Some(&index) = self.index.get(name) else {
             return Vec::new();
         };
+        let mut events = Vec::new();
         let timestamp_us = sample.timestamp_us;
         let stream = &mut self.streams[index];
         if stream
             .newest_us()
             .is_some_and(|newest| newest.saturating_sub(timestamp_us) > TIMELINE_GAP_US)
         {
-            log::warn!("'{name}' went back in time by more than 1 s: starting over on its clock");
-            self.clear();
+            log::warn!(
+                "[sync-restart] '{name}' went back in time by more than 1 s: starting it over on \
+                 its clock"
+            );
+            self.restart(index);
+            events.push(SyncEvent::Restarted);
         }
         let stream = &mut self.streams[index];
         if let Some(newest_us) = stream.newest_us() {
@@ -313,9 +364,21 @@ impl<F: FramePayload> Sync<F> {
             }
         }
         stream.stalled = false;
-        stream.samples.push_back(sample);
+        stream.push(sample);
         if stream.samples.len() > stream.capacity {
-            stream.samples.pop_front();
+            stream.pop_front();
+        }
+        while stream.bytes > MAX_VIDEO_BYTES && stream.samples.len() > 1 {
+            if !stream.evicting {
+                stream.evicting = true;
+                log::warn!(
+                    "[sync-evicted] '{name}' holds over {} MiB of frames: dropping the oldest, \
+                     so a view waiting on them may drop or hold a tick",
+                    MAX_VIDEO_BYTES >> 20
+                );
+            }
+            stream.pop_front();
+            events.push(SyncEvent::FrameEvicted { video: stream.spec.name.clone() });
         }
 
         for view in self.views.iter_mut().filter(|v| v.ticker == index) {
@@ -329,7 +392,8 @@ impl<F: FramePayload> Sync<F> {
             }
         }
 
-        self.on_wake(now_us)
+        events.extend(self.on_wake(now_us));
+        events
     }
 
     fn resolve(&mut self, now_us: u64) -> Vec<SyncEvent<F>> {
@@ -442,9 +506,9 @@ impl<F: FramePayload> Sync<F> {
                 })
                 .min()
                 .unwrap_or(u64::MAX);
-            let samples = &mut self.streams[i].samples;
-            while samples.get(1).is_some_and(|s| s.timestamp_us <= bound_us) {
-                samples.pop_front();
+            let stream = &mut self.streams[i];
+            while stream.samples.get(1).is_some_and(|s| s.timestamp_us <= bound_us) {
+                stream.pop_front();
             }
         }
     }
@@ -473,7 +537,14 @@ mod tests {
         source: Source,
     }
 
+    /// A raw 1080p frame.
+    const FRAME_BYTES: usize = 1920 * 1080 * 3;
+
     impl FramePayload for Frame {
+        fn size_bytes(&self) -> usize {
+            FRAME_BYTES
+        }
+
         fn timestamp_us(&self) -> u64 {
             self.timestamp_us
         }
@@ -569,9 +640,11 @@ mod tests {
                         o.groups.into_iter().map(|(n, s)| (n, s.timestamp_us / MS, s.source));
                     let frames =
                         o.frames.into_iter().map(|(n, f)| (n, f.timestamp_us / MS, f.source));
-                    Some((o.view, o.timestamp_us / MS, groups.chain(frames).collect()))
+                    let parts = groups.chain(frames).map(|(n, t, s)| (n.to_string(), t, s));
+                    Some((o.view.to_string(), o.timestamp_us / MS, parts.collect()))
                 }
                 SyncEvent::Dropped => None,
+                other => panic!("{other:?}"),
             })
             .collect()
     }
@@ -604,12 +677,28 @@ mod tests {
     }
 
     #[test]
+    fn only_the_stream_that_goes_back_in_time_starts_over() {
+        let streams = vec![group("arm", 30, Drop), group("base", 10, Drop)];
+        let views = vec![view("v", 30, &["arm"]), view("nav", 10, &["base"])];
+        let mut rig = Rig::new(streams, views);
+        rig.values("arm", 1000);
+        rig.values("base", 900_000);
+        let events = rig.values("base", 1000);
+        assert!(matches!(events[..], [SyncEvent::Restarted, SyncEvent::Observation(_)]));
+        assert_eq!(rig.sync.streams[0].samples.len(), 1, "arm keeps its samples");
+        // arm's view still knows when it last ticked.
+        assert!(rig.values("arm", 1010).is_empty());
+    }
+
+    #[test]
     fn a_stream_that_goes_back_in_time_starts_over() {
         let mut rig = Rig::new(vec![group("arm", 30, Drop)], vec![view("v", 30, &["arm"])]);
         rig.values("arm", 500_000);
         // Late by less than a second is only out of order.
         assert!(rig.values("arm", 499_500).is_empty());
-        assert_eq!(seen(rig.values("arm", 1000)), [obs("v", 1000, &[("arm", 1000, Live)])]);
+        let events = rig.values("arm", 1000);
+        assert!(matches!(events[0], SyncEvent::Restarted));
+        assert_eq!(seen(events[1..].to_vec()), [obs("v", 1000, &[("arm", 1000, Live)])]);
         assert_eq!(seen(rig.values("arm", 1033)), [obs("v", 1033, &[("arm", 1033, Live)])]);
 
         // One sample stamped at the end of time does not end the view.
@@ -619,7 +708,8 @@ mod tests {
             values: vec![0.0, 0.0].into(),
             now_us: 0,
         });
-        assert_eq!(seen(rig.values("arm", 1066)), [obs("v", 1066, &[("arm", 1066, Live)])]);
+        let events = rig.values("arm", 1066);
+        assert_eq!(seen(events[1..].to_vec()), [obs("v", 1066, &[("arm", 1066, Live)])]);
     }
 
     #[test]
@@ -870,6 +960,24 @@ mod tests {
             unread.values("arm", 1000 + i * 33);
         }
         assert_eq!(unread.sync.streams[0].samples.len(), 1);
+    }
+
+    #[test]
+    fn a_video_keeps_at_most_its_byte_budget() {
+        let streams = vec![group("slow", 1, Hold), camera("front", 30, Hold)];
+        let mut rig = Rig::new(streams, vec![view("v", 1, &["slow", "front"])]);
+        rig.values("slow", 1000);
+        // Until slow's next sample, its view may still read any frame since 1000.
+        let mut evicted = 0;
+        for i in 0..60 {
+            let events = rig.frame("front", 1000 + i * 33);
+            evicted +=
+                events.iter().filter(|e| matches!(e, SyncEvent::FrameEvicted { .. })).count();
+        }
+        let front = &rig.sync.streams[1];
+        assert_eq!(front.samples.len(), MAX_VIDEO_BYTES / FRAME_BYTES);
+        assert_eq!(front.bytes, front.samples.len() * FRAME_BYTES);
+        assert_eq!(evicted, 60 - front.samples.len());
     }
 
     #[test]

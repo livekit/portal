@@ -27,7 +27,7 @@ use crate::io::{
     Connect, Event, OpId, Output, Packet, ParticipantInfo, RPC_RECIPIENT_DISCONNECTED,
 };
 use crate::keypoint::{self, Keypoint};
-use crate::metrics::{DataStream, MetricsRegistry};
+use crate::metrics::{DataStream, MetricsRegistry, Received};
 use crate::rpc::RpcError;
 use crate::session::{PeerId, Presence, PresenceUpdate, Roster, RosterEvent};
 use crate::types::{Options, Role, Telemetry, Values, to_values};
@@ -154,8 +154,10 @@ impl<F> Base<F> {
 
     pub fn disconnect(&mut self) {
         self.local_peer = None;
-        self.roster.active_operator = None;
-        self.roster.clear_for_reconnect();
+        if self.roster.active_operator.take().is_some() {
+            self.emit(Event::ActiveOperatorChanged(None));
+        }
+        self.roster = Roster::default();
         self.announced.clear();
         self.fetches.clear();
         self.participants_changed |= !self.participants.is_empty();
@@ -201,7 +203,7 @@ impl<F> Base<F> {
             return;
         }
         let update = PresenceUpdate { self_role: self.role, peer, presence };
-        if let Some(event) = self.roster.update(update) {
+        for event in self.roster.update(update) {
             self.roster_event(event);
         }
         self.note_participant(peer, presence);
@@ -289,16 +291,18 @@ impl<F> Base<F> {
         self.forget_participant(peer);
         self.published.remove(peer);
         self.subscribed.retain(|(p, _)| p != peer);
+        self.keypoint_warned.remove(peer);
+        self.metrics.forget_sender(peer);
         for event in self.roster.remove(peer) {
             self.roster_event(event);
         }
     }
 
     fn roster_event(&mut self, event: RosterEvent) {
-        match &event {
-            RosterEvent::OperatorLeft(_) => {}
-            RosterEvent::ActiveOperatorChanged(id) => {
-                self.emit(Event::ActiveOperatorChanged(id.clone()))
+        match event {
+            RosterEvent::OperatorLeft => {}
+            RosterEvent::ActiveOperatorChanged => {
+                self.emit(Event::ActiveOperatorChanged(self.roster.active_operator.clone()))
             }
             // Whoever answers next may be a restarted robot with a new clock.
             RosterEvent::RobotLeft => self.clock.restart(),
@@ -306,11 +310,23 @@ impl<F> Base<F> {
         self.roster_events.push(event);
     }
 
-    pub fn link_restored(&mut self) {
-        self.roster.clear_for_reconnect();
-        // Presences arrive again, and each schema is fetched again.
-        self.announced.clear();
-        self.fetches.clear();
+    /// `peers` is the room as it is now: whoever is not in it left during the outage.
+    pub fn link_restored(&mut self, peers: &[(PeerId, Presence)]) {
+        let present = |peer: &PeerId| peers.iter().any(|(p, _)| p == peer);
+        let mut gone: HashSet<PeerId> = self.roster.known_peers().cloned().collect();
+        gone.extend(self.announced.keys().cloned());
+        gone.extend(self.published.keys().cloned());
+        gone.retain(|peer| !present(peer));
+        for peer in gone {
+            self.peer_left(&peer);
+        }
+        // A fetch in flight may have been lost with the link: ask again.
+        for (peer, _) in self.fetches.drain() {
+            self.announced.remove(&peer);
+        }
+        for (peer, presence) in peers {
+            self.presence_changed(peer, presence);
+        }
         // A subscription may not have survived: ask again, which a live one ignores.
         self.subscribed.clear();
     }
@@ -414,7 +430,10 @@ impl<F> Base<F> {
             return;
         };
         let values = to_values(&link.fields, &values);
-        self.metrics.record_received(DataStream::Telemetry, timestamp_us, self.now_us);
+        let now_us = self.now_us;
+        let stream = DataStream::Telemetry;
+        let received = Received { stream, sender: peer, group: "", timestamp_us, now_us };
+        self.metrics.record_received(received);
         self.emit(Event::Telemetry(Telemetry { values, timestamp_us, sender: peer.to_string() }));
     }
 
@@ -595,4 +614,19 @@ pub struct SendKeypoint<'a> {
     pub payload: Map<String, Value>,
     pub timestamp_us: Option<u64>,
     pub now_us: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_peer_that_left_is_warned_about_again() {
+        let mut base = Base::<()>::new(Role::Robot, Options::default());
+        base.presence_changed("op", &Presence::local(Role::Operator));
+        base.on_packet(Packet::Keypoint, "op", b"not json");
+        assert!(base.keypoint_warned.contains("op"));
+        base.peer_left("op");
+        assert!(base.keypoint_warned.is_empty());
+    }
 }

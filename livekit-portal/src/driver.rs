@@ -18,7 +18,7 @@ use std::time::Duration;
 use livekit::prelude::*;
 use livekit::webrtc::video_stream::native::NativeVideoStream;
 use livekit_portal_core::types::Role;
-use livekit_portal_core::{Input, Packet};
+use livekit_portal_core::{Input, Packet, Presence};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
@@ -131,15 +131,18 @@ impl EventLoop {
                 // What arrived before the outage is stale: getters read
                 // `None` until fresh data arrives.
                 shared.sinks.clear_latest();
-                shared.step(Input::LinkRestored);
-                // The core forgets who is in the room, and the SDK reports
-                // only what changed during the outage.
+                // The SDK reports only what changed during the outage: the
+                // core is handed the room as it is now.
                 let Some(conn) = shared.conn() else {
                     return;
                 };
-                for participant in conn.room.remote_participants().into_values() {
-                    shared.presence_changed(&participant.identity(), &participant.attributes());
-                }
+                let peers = conn
+                    .room
+                    .remote_participants()
+                    .into_values()
+                    .map(|p| (p.identity().to_string(), Presence::from_attributes(&p.attributes())))
+                    .collect();
+                shared.step(Input::LinkRestored { peers });
             }
             _ => {}
         }

@@ -193,7 +193,7 @@ impl Sinks {
                 self.telemetry_by_sender.deliver(telemetry, "telemetry", current)
             }
             Event::Observation(observation) => {
-                let callback = self.view_callbacks.lock().get(&observation.view).cloned();
+                let callback = self.view_callbacks.lock().get(&*observation.view).cloned();
                 if let Some(callback) = callback {
                     fire(&callback, &observation, "observation");
                 }

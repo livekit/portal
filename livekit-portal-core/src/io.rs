@@ -131,7 +131,10 @@ pub enum Input<'a, F> {
         id: OpId,
         result: Result<(), String>,
     },
-    LinkRestored,
+    /// The link came back: `peers` is everyone in the room now, as `Connect` lists them.
+    LinkRestored {
+        peers: Vec<(PeerId, Presence)>,
+    },
     /// Answers `Output::ScheduleWake`.
     Wake,
 }

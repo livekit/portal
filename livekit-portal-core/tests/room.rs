@@ -20,8 +20,8 @@ use livekit_portal_core::wire::{GroupKind, TELEMETRY_TRACK, schema_name, track_n
 use livekit_portal_core::{
     ActionSubscription, Connect, DEFAULT_RPC_TIMEOUT, Event, FramePayload, Input, Meta, OpId,
     Options, Output, ParticipantInfo, ParticipantSchema, PerformRpc, PortalCore, PortalError,
-    Presence, RPC_NO_ROBOT, RemoteCore, RemoteInit, RobotCore, RobotInit, RobotSchema, Role, Rpc,
-    RpcId, RpcRequest, SET_ACTIVE_OPERATOR_RPC, SendAction, SendKeypoint, SendState, SendTelemetry,
+    Presence, RemoteCore, RemoteInit, RobotCore, RobotInit, RobotSchema, Role, Rpc, RpcId,
+    RpcRequest, SET_ACTIVE_OPERATOR_RPC, SendAction, SendKeypoint, SendState, SendTelemetry,
     SendVideoFrame, Source, Step, TypedValue, Values, View,
 };
 
@@ -72,6 +72,10 @@ impl FramePayload for Frame {
 
     fn set_source(&mut self, source: Source) {
         self.source = source;
+    }
+
+    fn size_bytes(&self) -> usize {
+        0
     }
 
     fn placeholder(&self, _track_name: &str, _cached: Option<&Self>) -> Self {
@@ -130,6 +134,8 @@ struct Room {
     fetches: HashMap<String, usize>,
     /// Per peer, how far its clock runs ahead of the room's.
     skews: HashMap<String, i64>,
+    /// Peers whose link is down: who joins and leaves, and schemas, are lost on the way to them.
+    down: HashSet<String>,
 }
 
 struct Joining<'a> {
@@ -239,7 +245,25 @@ impl Room {
         self.execute(id, out);
     }
 
+    /// What was on its way to `id` about who is in the room is lost, until `restore_link`.
+    fn drop_link(&mut self, id: &str) {
+        self.down.insert(id.to_string());
+        self.queue.retain(|(_, _, to, delivery)| to != id || !lost_while_down(delivery));
+    }
+
+    fn restore_link(&mut self, id: &str) {
+        self.down.remove(id);
+        let peers = self
+            .peers
+            .iter()
+            .filter(|(p, _)| *p != id)
+            .map(|(p, peer)| (p.clone(), peer.presence.clone()))
+            .collect();
+        self.step(id, Input::LinkRestored { peers });
+    }
+
     fn leave(&mut self, id: &str) {
+        self.down.remove(id);
         if matches!(self.peers.remove(id).map(|p| p.core), Some(Core::Robot(_))) {
             self.robot_pointer = None;
         }
@@ -262,6 +286,9 @@ impl Room {
     }
 
     fn send(&mut self, to: &str, delivery: Delivery) {
+        if self.down.contains(to) && lost_while_down(&delivery) {
+            return;
+        }
         let latency = match delivery {
             Delivery::Video { .. } => VIDEO_LATENCY_US,
             _ => LATENCY_US,
@@ -587,6 +614,11 @@ impl Room {
     }
 }
 
+/// Who joined or left, and schema fetches.
+fn lost_while_down(delivery: &Delivery) -> bool {
+    matches!(delivery, Delivery::Presence(..) | Delivery::PeerLeft(_) | Delivery::Schema { .. })
+}
+
 fn recipient_gone() -> livekit_portal_core::RpcError {
     livekit_portal_core::RpcError::new(1503, "recipient disconnected", None)
 }
@@ -610,7 +642,7 @@ fn observations(
     events
         .iter()
         .filter_map(|e| match e {
-            Event::Observation(o) if o.view == view => Some(o.clone()),
+            Event::Observation(o) if &*o.view == view => Some(o.clone()),
             _ => None,
         })
         .collect()
@@ -885,10 +917,10 @@ fn a_pointer_with_no_robot_to_ask_fails_after_a_while() {
     assert!(room.events("recorder").iter().all(|e| !matches!(e, Event::RpcResult { .. })));
     room.run_for(1000 * MS);
     let failed = room.events("recorder").into_iter().find_map(|e| match e {
-        Event::RpcResult { result: Err(e), .. } => Some(e.code),
+        Event::RpcResult { result: Err(e), .. } => Some(PortalError::from(e)),
         _ => None,
     });
-    assert_eq!(failed, Some(RPC_NO_ROBOT));
+    assert!(matches!(failed, Some(PortalError::NoRobot)), "{failed:?}");
 }
 
 #[test]
@@ -928,6 +960,22 @@ fn a_non_portal_peer_cannot_steer() {
     room.step("robot", Input::RpcRequest(request));
     room.run_for(2_000 * MS);
     assert_eq!(room.core("robot").get_active_operator(), None);
+}
+
+#[test]
+fn a_disconnect_clears_the_pointer_and_says_so() {
+    for id in ["robot", "op"] {
+        let mut room = pair(Options::default());
+        room.set_active_operator("robot", "op");
+        room.run_for(50 * MS);
+        let core = room.core(id);
+        let cleared = core
+            .disconnect()
+            .into_iter()
+            .any(|o| matches!(o, Output::Emit(Event::ActiveOperatorChanged(None))));
+        assert!(cleared, "{id}");
+        assert_eq!(core.get_active_operator(), None, "{id}");
+    }
 }
 
 #[test]
@@ -1496,12 +1544,19 @@ fn random_room(seed: u64) -> Room {
                     room.execute(&from, out);
                 }
             }
+            7 if !present.is_empty() => {
+                let id = pick(&mut rng, &present);
+                match room.down.contains(&id) {
+                    true => room.restore_link(&id),
+                    false => room.drop_link(&id),
+                }
+            }
             _ => room.run_for(rng.below(60 * MS)),
         }
         for (id, peer) in &mut room.peers {
             for event in &peer.events {
                 if let Event::Observation(o) = event {
-                    let last = observed.entry((id.clone(), o.view.clone())).or_default();
+                    let last = observed.entry((id.clone(), o.view.to_string())).or_default();
                     assert!(
                         o.timestamp_us > *last,
                         "seed {seed}: {id}'s view {} went back",
@@ -1521,8 +1576,19 @@ fn random_room(seed: u64) -> Room {
             });
         }
         observed.retain(|(id, _), _| room.peers.contains_key(id));
+        // The robot a remote works with is the robot in its roster.
+        for (id, peer) in &mut room.peers {
+            let roster = peer.core.robot_identity();
+            let Ok(remote) = peer.core.remote() else { continue };
+            if let Some(robot) = remote.robot() {
+                assert_eq!(roster.as_ref(), Some(&robot.identity), "seed {seed}: {id}");
+            }
+        }
     }
 
+    for id in room.down.clone() {
+        room.restore_link(&id);
+    }
     room.run_for(5_000 * MS);
 
     let robot = room.peers.contains_key("robot");

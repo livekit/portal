@@ -576,6 +576,14 @@ impl TryFrom<RawConfig> for RobotSchema {
                 video.name
             ));
         }
+        let mut state_fields = config.state.iter().flat_map(|g| &g.fields);
+        if let Some(field) = state_fields.find(|f| config.video(&f.name).is_some()) {
+            return invalid(format!(
+                "'{}' names both a state field and a video; an observation read as one flat \
+                 map could not tell them apart",
+                field.name
+            ));
+        }
         let Some(views) = raw.views else {
             let first_rate =
                 config.state.first().map(|g| g.rate).or(config.videos.first().map(|v| v.rate));
@@ -931,6 +939,10 @@ rpcs:
             (group("{ group: g, rate: 1e-13, fields: [{ name: a, dtype: u8 }] }"), "`rate` must be from 0.01 to 10000"),
             (group("{ group: g, rate: 2e6, fields: [{ name: a, dtype: u8 }] }"), "got 2000000"),
             (group("{ group: g, fields: [] }"), "has no fields"),
+            (
+                "version: 2\nstate:\n  - { name: cam, dtype: f32 }\nvideos:\n  - { name: cam, codec: h264 }\n".to_string(),
+                "'cam' names both a state field and a video",
+            ),
             (group("{ group: g, fields: [{ name: a, dtype: f16 }] }"), "unknown variant `f16`, expected one of f64, f32"),
             (group("{ group: g, stall_behavior: freeze, fields: [{ name: a, dtype: u8 }] }"), "unknown variant `freeze`, expected one of drop, hold, omit"),
             (group("{ group: g, fields: [{ name: a, dtype: u8 }, { name: a, dtype: u8 }] }"), "'a' is declared twice"),

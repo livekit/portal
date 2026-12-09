@@ -19,42 +19,40 @@ from lerobot_teleoperator_livekit import (
 )
 from livekit.portal import RobotSchema
 
-from _common import HERE, env_int, env_str, load_env, mint_token, pace, required_env
+from _common import HERE, Settings, pace
 
 IDENTITY = "so101-robot"
 SCHEMA = HERE / "portal.yaml"
 
 
 def main() -> None:
-    load_env()
-    url = required_env("LIVEKIT_URL")
-    room = required_env("LIVEKIT_ROOM")
+    settings = Settings.from_env()
     schema = RobotSchema.parse(SCHEMA)
     fps = int(schema.state["arm"].rate)
 
     robot = SO101Follower(SO101FollowerConfig(
-        id=env_str("SO101_FOLLOWER_ID", "so101_follower"),
-        port=required_env("SO101_FOLLOWER_PORT"),
+        id=settings.follower_id,
+        port=settings.follower_port,
         cameras={name: OpenCVCameraConfig(
-            index_or_path=env_int("SO101_CAMERA_INDEX", 0),
+            index_or_path=settings.camera_index,
             fps=int(video.rate),
             width=video.width,
             height=video.height,
         ) for name, video in schema.videos.items()},
     ))
     teleop = LiveKitTeleoperator(LiveKitTeleoperatorConfig(
-        url=url,
-        token=mint_token(IDENTITY, room),
+        url=settings.url,
+        token=settings.token(IDENTITY),
         schema=str(SCHEMA),
     ), robot=robot)
 
     robot.connect()
     teleop.connect()
-    print(f"[robot] '{IDENTITY}' in '{room}' @ {fps} fps; ctrl-c to stop")
+    print(f"[robot] '{IDENTITY}' in '{settings.room}' @ {fps} fps; ctrl-c to stop")
 
     try:
         for _ in pace(fps):
-            # get_action() is empty once the operator stops sending: the arm holds.
+            # teleop.get_action() is empty once the operator stops sending: the arm holds.
             teleop.send_feedback(robot.get_observation())
             if action := teleop.get_action():
                 robot.send_action(action)

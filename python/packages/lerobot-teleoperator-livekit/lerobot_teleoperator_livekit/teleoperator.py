@@ -24,7 +24,7 @@ from lerobot.teleoperators.teleoperator import Teleoperator
 
 from livekit.portal import Robot as PortalRobot, RobotSchema
 
-from ._utils import BackgroundLoop, split_observation_features
+from livekit.portal._lerobot_utils import BackgroundLoop, split_observation_features
 
 logger = logging.getLogger(__name__)
 
@@ -220,7 +220,7 @@ class LiveKitTeleoperator(Teleoperator):
         if self._portal is None:
             return {}
         out: dict[str, Any] = {}
-        for action in self._portal.get_action().values():
+        for action in self._portal.get_actions().values():
             out.update(action.values)
         return out
 

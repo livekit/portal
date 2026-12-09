@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import ast
 import importlib
 import importlib.util
 import pathlib
@@ -60,6 +61,35 @@ def test_docs_import_real_names():
         if not (module == "livekit.portal.recording" and name == "RrdSink" and not _has("rerun"))
         and not hasattr(importlib.import_module(module), name)
     ]
+    assert missing == []
+
+
+def test_examples_import_real_names():
+    """Names from `livekit.portal`, and from the example's own `_common.py`."""
+
+    def defined(path: pathlib.Path) -> set:
+        tree = ast.parse(path.read_text())
+        names = set()
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.add(node.name)
+            elif isinstance(node, ast.Assign):
+                names.update(t.id for t in node.targets if isinstance(t, ast.Name))
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                names.update((a.asname or a.name).split(".")[0] for a in node.names)
+        return names
+
+    missing = []
+    for path in EXAMPLES:
+        for node in ast.walk(ast.parse(path.read_text())):
+            if not isinstance(node, ast.ImportFrom) or node.module is None:
+                continue
+            names = [a.name for a in node.names]
+            if node.module == "_common":
+                missing += [f"{path.relative_to(REPO)}: _common.{n}" for n in names if n not in defined(path.parent / "_common.py")]
+            elif node.module.startswith("livekit.portal"):
+                module = importlib.import_module(node.module)
+                missing += [f"{path.relative_to(REPO)}: {node.module}.{n}" for n in names if not hasattr(module, n)]
     assert missing == []
 
 

@@ -69,8 +69,8 @@ See [Troubleshooting](../../../docs/06-troubleshooting.md#nothing-is-arriving).
 - **Robot:** Builds `Robot("portal.yaml")` and declares the `say` RPC with
   `@robot.rpc`; Portal adds it to the schema it stores. Calls `send_state` once per tick with every field. Portal
   splits the fields into groups and sends `arm` at 30 Hz and `status` at 1 Hz.
-  Reads the active operator's latest action with `get_action()`, which leaves
-  out a group older than its `max_age_ms`.
+  Reads the active operator's latest `arm` action with `get_action("arm")`,
+  which is `None` once it is older than its `max_age_ms`.
 - **Teleoperator:** Takes no schema. Reads the views and action fields from
   `robot.get_schema()`, claims control with `set_active_operator`, calls
   `say` with `robot.call`, reads the

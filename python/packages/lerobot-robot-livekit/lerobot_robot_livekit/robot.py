@@ -28,7 +28,7 @@ from livekit.portal import (
     frame_bytes_to_numpy_rgb,
 )
 
-from ._utils import BackgroundLoop, split_observation_features
+from livekit.portal._lerobot_utils import BackgroundLoop, split_observation_features
 
 _log = logging.getLogger(__name__)
 
@@ -41,6 +41,7 @@ class LiveKitRobotConfig(RobotConfig):
     # Off in setups where another participant decides who has control.
     auto_claim_control: bool = True
 
+    # The view whose observations `get_observation` returns: by default the robot's first.
     view: str | None = None
     find_robot_timeout_s: float = 30.0
 
@@ -146,8 +147,18 @@ class LiveKitRobot(Robot):
                 self._portal.find_robot_participant(timeout=self.config.find_robot_timeout_s)
             )
             schema = robot.get_schema()
-            obs: dict = {name: float for name in schema.state_fields()}
-            for name, video in schema.videos.items():
+            # `get_observation` returns the view's state groups and videos, and nothing else.
+            views = {v.name: v for v in self._portal.get_views()}
+            view = views.get(self.config.view) if self.config.view else next(iter(views.values()), None)
+            if view is None:
+                raise ValueError(f"the robot has no view {self.config.view!r}; its views: {list(views)}")
+            obs: dict = {
+                name: float for group in view.include if group in schema.state for name in schema.state[group].fields
+            }
+            for name in view.include:
+                video = schema.videos.get(name)
+                if video is None:
+                    continue
                 declared = self._obs_features.get(name)
                 if video.width:
                     obs[name] = (video.height, video.width, 3)

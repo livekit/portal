@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Shared by the lerobot plugins, `lerobot-robot-livekit` and
+`lerobot-teleoperator-livekit`."""
 from __future__ import annotations
 
 import asyncio

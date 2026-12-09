@@ -29,9 +29,9 @@ async def main() -> None:
         robot.send_video_frame("cam1", camera_frame(i / rate, cam.width, cam.height), timestamp_us=ts)
         robot.send_state(arm_state(i / rate), timestamp_us=ts)
 
-        # Latest action per group from the operator in control. Hand it to your
-        # motors. A group goes missing once it is older than its max_age: stop.
-        action = robot.get_action().get("arm")
+        # Latest arm action from the operator in control. Hand it to your motors.
+        # It is None once it is older than its max_age: stop.
+        action = robot.get_action("arm")
         if action and i % rate == 0:
             print(f"[robot] action from {action.sender}: {action.values}")
             print_metrics("robot", robot.get_metrics())

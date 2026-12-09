@@ -7,29 +7,27 @@ follower, shown in a Rerun viewer.
 from lerobot.teleoperators.so_leader import SO101Leader, SO101LeaderConfig
 from lerobot_robot_livekit import LiveKitRobot, LiveKitRobotConfig
 
-from _common import env_str, load_env, log_metrics, log_step, mint_token, pace, required_env, start_viewer
+from _common import Settings, log_metrics, log_step, pace, start_viewer
 
 IDENTITY = "so101-operator"
 VIEW = "teleop"
 
 
 def main() -> None:
-    load_env()
-    url = required_env("LIVEKIT_URL")
-    room = required_env("LIVEKIT_ROOM")
+    settings = Settings.from_env()
 
     leader = SO101Leader(SO101LeaderConfig(
-        id=env_str("SO101_LEADER_ID", "so101_leader"),
-        port=required_env("SO101_LEADER_PORT"),
+        id=settings.leader_id,
+        port=settings.leader_port,
     ))
     # Nothing about the follower is configured here: connect() reads its schema.
-    robot = LiveKitRobot(LiveKitRobotConfig(url=url, token=mint_token(IDENTITY, room), view=VIEW))
+    robot = LiveKitRobot(LiveKitRobotConfig(url=settings.url, token=settings.token(IDENTITY), view=VIEW))
 
     leader.connect()
     robot.connect()
     fps = int(robot.schema.views[VIEW].rate)
-    start_viewer(room, next(iter(robot.schema.videos)))
-    print(f"[operator] '{IDENTITY}' in '{room}' @ {fps} fps; ctrl-c to stop")
+    start_viewer(settings.room, next(iter(robot.schema.videos)))
+    print(f"[operator] '{IDENTITY}' in '{settings.room}' @ {fps} fps; ctrl-c to stop")
 
     try:
         for i in pace(fps):

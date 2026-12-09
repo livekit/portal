@@ -13,17 +13,6 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = [
-    "pytest>=8",
-    "pytest-asyncio>=0.23",
-]
-examples = [
-    "livekit-api>=0.7",
-    "python-dotenv>=1",
-]
-integration = [
-    "livekit-api>=0.7",
-]
 # `RrdSink`: record an observer to Rerun `.rrd` archives.
 rerun = [
     "rerun-sdk>=0.24",

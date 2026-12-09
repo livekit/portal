@@ -484,6 +484,7 @@ class _Peer:
         name: Optional[str] = None,
         description: Optional[str] = None,
         timeout: float = 10.0,
+        hidden: bool = False,
     ) -> Any:
         """Declare an RPC, before `connect`: `@peer.rpc` or `@peer.rpc(...)`
         on a `def` or `async def`, run on this peer's asyncio loop.
@@ -500,7 +501,8 @@ class _Peer:
 
         `timeout` is how many seconds a caller waits. The RPC is listed in
         the schema this peer stores, so every other peer and agent can call
-        it."""
+        it. A `hidden` one is left out: it still answers a call by name, but
+        no peer or agent sees it, so a caller waits the default timeout."""
 
         def declare(fn: Callable[..., Any]) -> Callable[..., Any]:
             declared = _rpc.Declared.from_function(fn, name, description)
@@ -509,6 +511,7 @@ class _Peer:
                 description=declared.description,
                 params_json=json.dumps(declared.params),
                 timeout_ms=max(0, round(timeout * 1000)),
+                hidden=hidden,
             )
             self._inner.register_rpc(method, _RpcHandlerAdapter(declared))
             return fn
@@ -516,8 +519,8 @@ class _Peer:
         return declare if fn is None else declare(fn)
 
     def get_rpcs(self) -> List[Rpc]:
-        """The RPCs this peer declared, as listed in the schema it stores."""
-        return list(self.get_schema().rpcs.values())
+        """The RPCs this peer declared, hidden ones included."""
+        return [Rpc(**r) for r in json.loads(self._inner.get_rpcs_json())]
 
     async def perform_rpc(
         self,

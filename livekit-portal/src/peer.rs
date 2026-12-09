@@ -344,8 +344,8 @@ fn register_handler(lp: &LocalParticipant, method: String, handler: RpcHandler) 
     });
 }
 
-/// An RPC this peer offers, declared before `connect`. Every one is listed in the schema it
-/// stores, so other peers and agents can call it.
+/// An RPC this peer offers, declared before `connect`. Unless hidden, it is listed in the schema
+/// it stores, so other peers and agents can call it.
 pub struct RpcMethod {
     /// Letters, digits, `_` and `-`, at most 64.
     pub name: String,
@@ -354,6 +354,8 @@ pub struct RpcMethod {
     pub params: serde_json::Value,
     /// How long a caller waits; `DEFAULT_RPC_TIMEOUT` is usual.
     pub timeout: Duration,
+    /// Left out of the stored schema: it answers a call by name, but no peer sees it.
+    pub hidden: bool,
     /// Gets the payload as sent, and the caller's identity to check who may call.
     pub handler: RpcHandler,
 }
@@ -784,17 +786,17 @@ impl Peer {
         self.shared.sinks.active_operator_changed.set(move |id| callback(id.as_deref()));
     }
 
-    /// Before the first `connect`: the RPC is added to the schema this peer stores.
+    /// Before the first `connect`: unless hidden, the RPC is added to the schema this peer stores.
     pub fn register_rpc(&self, method: RpcMethod) -> PortalResult<()> {
-        let RpcMethod { name, description, params, timeout, handler } = method;
+        let RpcMethod { name, description, params, timeout, hidden, handler } = method;
         let mut handlers = self.rpc_handlers.lock();
-        let rpc = Rpc { name: name.clone(), description, params, timeout };
+        let rpc = Rpc { name: name.clone(), description, params, timeout, hidden };
         self.shared.with_core(|core, _| core.declare_rpc(rpc))?;
         handlers.insert(name, handler);
         Ok(())
     }
 
-    /// The RPCs this peer declared, as listed in the schema it stores.
+    /// The RPCs this peer declared, hidden ones included.
     pub fn get_rpcs(&self) -> Vec<Rpc> {
         self.shared.with_core(|core, _| core.declared_rpcs().to_vec())
     }

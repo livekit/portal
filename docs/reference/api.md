@@ -393,8 +393,8 @@ peer.get_telemetry(sender)       # latest from that peer, or None
 For commands that need a reply. Every role declares and calls.
 
 ```text
-@peer.rpc                                     # or @peer.rpc(name=, description=, timeout=10.0)
-peer.get_rpcs() -> List[Rpc]                  # what this peer declared
+@peer.rpc                                     # or @peer.rpc(name=, description=, timeout=10.0, hidden=False)
+peer.get_rpcs() -> List[Rpc]                  # what this peer declared, hidden ones included
 await participant.call(method, **arguments) -> Any
 await peer.perform_rpc(method, payload="", destination=None, response_timeout_ms=None) -> str
 ```
@@ -456,6 +456,7 @@ so every other peer and agent sees it. See
 | `name` | the function's name | Letters, digits, `_` and `-`, at most 64. Unique per peer. A bad one raises `PortalError.InvalidRpc`. |
 | `description` | the docstring | What an agent reads. |
 | `timeout` | `10.0` | Seconds a caller waits: `call()`, the agent tools, the code environment, and `perform_rpc` without `response_timeout_ms`. |
+| `hidden` | `False` | Left out of the stored schema: no peer, `get_raw_schema()`, agent tool or code environment sees it. It still answers a call by name, `perform_rpc` or `call()`, checked against its hints; a caller waits the default 10 s, as it cannot see `timeout`. Its name is unique among hidden and listed RPCs alike. |
 
 **Who may call.** Every peer and agent in the room may call every RPC. A
 handler that serves only the active operator checks the caller itself, as
@@ -499,7 +500,7 @@ and a response with `1504`.
 
 ### RPCs as agent tools
 
-Every RPC a peer declares is a tool an LLM can call.
+Every RPC a peer declares, unless hidden, is a tool an LLM can call.
 
 ```python
 found = await op.find_robot_participant()
@@ -761,7 +762,7 @@ Method names match Python. The differences:
 |---|---|
 | `Robot(schema)` | `Robot::new(yaml, options)`, `Robot::from_file(path, options)` |
 | `Operator(meta={...})` | `Operator::new(Options { meta, ..Options::default() })`, `meta` a `Meta` (a JSON map) |
-| `@peer.rpc` | `peer.register_rpc(RpcMethod { name, description, params, timeout, handler })`. `params` is the JSON Schema; the handler gets the raw JSON payload. |
+| `@peer.rpc` | `peer.register_rpc(RpcMethod { name, description, params, timeout, hidden, handler })`. `params` is the JSON Schema; the handler gets the raw JSON payload. |
 | `participant.call(method, **arguments)` | `participant.call(method, serde_json::json!({ .. }))`, returning a `serde_json::Value`. |
 | `get_rpc_tool_schemas(prefix="")` | `get_rpc_tool_schemas(prefix)`, a `Vec<serde_json::Value>`. |
 | Keyword arguments | `Options { e2ee_key, time_sync_source, action_subscription, .. }` |
@@ -810,7 +811,7 @@ found.getRpcToolSchemas('robot_');                      // [{ name, description,
 
 | Python | JS |
 |---|---|
-| `@peer.rpc` | `await peer.registerRpc({ name, description, params, timeoutMs, handler })`, before `connect`. `params` is the JSON Schema, written by hand. The handler gets `RpcInvocationData` with the raw JSON payload and returns the reply text: JSON, for `call()`. It rejects as `register_rpc` raises. |
+| `@peer.rpc` | `await peer.registerRpc({ name, description, params, timeoutMs, hidden, handler })`, before `connect`; `hidden` is optional. `params` is the JSON Schema, written by hand. The handler gets `RpcInvocationData` with the raw JSON payload and returns the reply text: JSON, for `call()`. It rejects as `register_rpc` raises. |
 | `participant.call(method, **arguments)` | `participant.call(method, args)`, resolving to the parsed reply. |
 | `get_rpc_tool_schemas(prefix="")` | `getRpcToolSchemas(prefix = '')` |
 | `get_schema()`, `get_raw_schema()` | The same, `getSchema()` and `getRawSchema()`: on the peer, a `Participant` and a `RobotParticipant`. A schema is its parsed JSON, keys as in the yaml. |

@@ -218,6 +218,8 @@ struct RpcInput {
     description: String,
     params: serde_json::Value,
     timeout_ms: Option<f64>,
+    #[serde(default)]
+    hidden: bool,
 }
 
 #[derive(Serialize)]
@@ -487,19 +489,19 @@ impl Core {
         js::to_value(&OwnSchema { yaml, schema })
     }
 
-    /// Before the first `connect`: the RPC is added to the schema this peer stores.
+    /// Before the first `connect`: unless hidden, the RPC is added to the schema this peer stores.
     #[wasm_bindgen(js_name = declareRpc)]
     pub fn declare_rpc(&mut self, rpc: JsValue) -> Result<(), JsError> {
-        let RpcInput { name, description, params, timeout_ms } = js::from_value(rpc)?;
+        let RpcInput { name, description, params, timeout_ms, hidden } = js::from_value(rpc)?;
         let timeout = match timeout_ms {
             Some(ms) => Duration::try_from_secs_f64(ms / 1000.0)
                 .map_err(|_| err(format!("RPC `{name}`: `timeoutMs` must be above 0")))?,
             None => DEFAULT_RPC_TIMEOUT,
         };
-        self.inner.declare_rpc(Rpc { name, description, params, timeout }).map_err(err)
+        self.inner.declare_rpc(Rpc { name, description, params, timeout, hidden }).map_err(err)
     }
 
-    /// The RPCs this peer declared, as its stored schema lists them.
+    /// The RPCs this peer declared, hidden ones included.
     #[wasm_bindgen(js_name = declaredRpcs)]
     pub fn declared_rpcs(&self) -> Result<JsValue, JsError> {
         js::to_value(&self.inner.declared_rpcs().iter().map(Rpc::to_json).collect::<Vec<_>>())

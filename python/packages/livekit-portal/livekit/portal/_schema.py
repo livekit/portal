@@ -87,6 +87,8 @@ class Rpc:
     """JSON Schema of the arguments, a JSON object."""
     timeout: float
     """Seconds a caller waits."""
+    hidden: bool = False
+    """Left out of the stored schema: only this peer's `get_rpcs` shows it."""
 
 
 @dataclass(frozen=True)

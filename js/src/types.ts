@@ -143,6 +143,11 @@ export interface RpcMethod {
   params: Record<string, unknown>;
   /** How long a caller waits. Defaults to 10 s. */
   timeoutMs?: number;
+  /**
+   * Left out of the stored schema: it still answers a call by name, but no
+   * peer or agent sees it, so a caller waits the default timeout.
+   */
+  hidden?: boolean;
   /** Gets the payload as sent, and `callerIdentity` to check who may call. Reply with JSON for `call()`. */
   handler: RpcHandler;
 }
@@ -154,6 +159,8 @@ export interface Rpc {
   params: Record<string, unknown>;
   /** Seconds. */
   timeout: number;
+  /** Only in this peer's own `getRpcs()`: a stored schema never lists a hidden one. */
+  hidden?: true;
 }
 
 /** An RPC as an LLM tool definition. */

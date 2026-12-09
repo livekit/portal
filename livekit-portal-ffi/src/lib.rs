@@ -570,7 +570,7 @@ impl From<RpcError> for core::RpcError {
     }
 }
 
-/// An RPC this peer declares, as listed in the schema it stores.
+/// An RPC this peer declares, as listed in the schema it stores unless hidden.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct RpcMethod {
     pub name: String,
@@ -578,6 +578,8 @@ pub struct RpcMethod {
     /// JSON Schema of the payload, a JSON object of the arguments.
     pub params_json: String,
     pub timeout_ms: u64,
+    #[uniffi(default = false)]
+    pub hidden: bool,
 }
 
 /// The host's handler for one RPC method.
@@ -936,13 +938,13 @@ impl Portal {
         Ok((&self.inner.peer().find_participant(&identity, timeout).await?).into())
     }
 
-    /// Before the first `connect`: the RPC is added to the schema this peer stores.
+    /// Before the first `connect`: unless hidden, the RPC is added to the schema this peer stores.
     pub fn register_rpc(
         &self,
         method: RpcMethod,
         handler: Arc<dyn RpcHandler>,
     ) -> PortalResult<()> {
-        let RpcMethod { name, description, params_json, timeout_ms } = method;
+        let RpcMethod { name, description, params_json, timeout_ms, hidden } = method;
         let params = serde_json::from_str(&params_json).map_err(|e| {
             PortalError::InvalidRpc(format!("RPC `{name}`: `params` is not JSON: {e}"))
         })?;
@@ -951,8 +953,14 @@ impl Portal {
             Box::pin(async move { handler.handle(data.into()).await.map_err(Into::into) })
         });
         let timeout = Duration::from_millis(timeout_ms);
-        let method = core::RpcMethod { name, description, params, timeout, handler };
+        let method = core::RpcMethod { name, description, params, timeout, hidden, handler };
         Ok(self.inner.peer().register_rpc(method)?)
+    }
+
+    /// The RPCs this peer declared, hidden ones included, as a JSON list.
+    pub fn get_rpcs_json(&self) -> String {
+        let rpcs = self.inner.peer().get_rpcs().iter().map(core::Rpc::to_json).collect();
+        serde_json::Value::Array(rpcs).to_string()
     }
 
     pub async fn perform_rpc(

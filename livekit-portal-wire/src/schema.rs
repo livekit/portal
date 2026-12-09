@@ -183,6 +183,8 @@ pub struct Rpc {
     pub params: serde_json::Value,
     /// How long a caller waits for the reply.
     pub timeout: Duration,
+    /// Left out of the stored schema: it answers a call by name, but no peer sees it.
+    pub hidden: bool,
 }
 
 impl Rpc {
@@ -203,19 +205,23 @@ impl Rpc {
         Ok(())
     }
 
-    /// Its entry under `rpcs`, every key written.
+    /// Its entry under `rpcs`, every key written; `hidden` only when set, as none stored is.
     pub fn to_json(&self) -> serde_json::Value {
         // Whole seconds are written as an integer, as a person would.
         let timeout = match self.timeout.subsec_nanos() {
             0 => serde_json::json!(self.timeout.as_secs()),
             _ => serde_json::json!(self.timeout.as_secs_f64()),
         };
-        serde_json::json!({
+        let mut json = serde_json::json!({
             "name": self.name,
             "description": self.description,
             "params": self.params,
             "timeout": timeout,
-        })
+        });
+        if self.hidden {
+            json["hidden"] = true.into();
+        }
+        json
     }
 }
 
@@ -711,6 +717,7 @@ impl TryFrom<RawRpc> for Rpc {
                 .params
                 .unwrap_or_else(|| serde_json::json!({ "type": "object", "properties": {} })),
             timeout,
+            hidden: false,
         };
         rpc.validate().map_err(SchemaError::Invalid)?;
         Ok(rpc)
@@ -1036,6 +1043,7 @@ rpcs:
                 "required": ["x"],
             }),
             timeout: Duration::from_millis(1500),
+            hidden: false,
         }
     }
 

@@ -62,6 +62,12 @@ describe('registerRpc', () => {
     expect(op.getRpcs()).toMatchObject([{ name: 'run_task', timeout: 10 }]);
   });
 
+  it('passes `hidden` through', async () => {
+    const robot = new Robot(SCHEMA);
+    await robot.registerRpc(rpc('reset', { hidden: true }));
+    expect(robot.getRpcs()).toMatchObject([{ name: 'reset', hidden: true }]);
+  });
+
   it('refuses what the core refuses, with its message', async () => {
     const robot = new Robot(SCHEMA);
     await expect(robot.registerRpc(rpc('arm.move_to'))).rejects.toThrow('RPC name `arm.move_to`: use letters');

@@ -212,12 +212,18 @@ def test_the_decorator_takes_options_and_returns_the_function():
     async def follow(path: list[Pose]) -> int:
         return len(path)
 
+    @robot.rpc(hidden=True)
+    def reset() -> None:
+        pass
+
     assert home() == "home"
     assert asyncio.run(follow([])) == 0
     rpcs = robot.get_schema().rpcs
     assert list(rpcs) == ["home", "drive"]
     assert (rpcs["home"].timeout, rpcs["drive"].timeout) == (10, 2.5)
-    assert robot.get_rpcs() == list(rpcs.values())
+    *listed, hidden = robot.get_rpcs()
+    assert listed == list(rpcs.values())
+    assert (hidden.name, hidden.hidden) == ("reset", True)
     assert rpcs["drive"].params == {"type": "object", "properties": {"path": {"type": "array", "items": POSE}}, "required": ["path"]}
 
 

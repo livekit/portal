@@ -93,6 +93,7 @@ fn rpc(name: &str, handler: RpcHandler) -> RpcMethod {
         description: format!("{name}, for the test."),
         params: serde_json::json!({ "type": "object", "properties": {} }),
         timeout: DEFAULT_RPC_TIMEOUT,
+        hidden: false,
         handler,
     }
 }
@@ -263,7 +264,7 @@ async fn rpcs_are_called_with_json_arguments() {
     let whoami: RpcHandler = Arc::new(|data| {
         Box::pin(async move { Ok(serde_json::json!(data.caller_identity).to_string()) })
     });
-    robot.register_rpc(rpc("whoami", whoami)).unwrap();
+    robot.register_rpc(RpcMethod { hidden: true, ..rpc("whoami", whoami) }).unwrap();
     let nap: RpcHandler = Arc::new(|_| {
         Box::pin(async move {
             tokio::time::sleep(Duration::from_secs(3)).await;
@@ -282,10 +283,11 @@ async fn rpcs_are_called_with_json_arguments() {
     op.register_rpc(rpc("echo", echo)).unwrap();
     op.connect(&url, &token(&room, "op")).await.unwrap();
     let found = op.find_robot_participant(WAIT).await.unwrap();
+    // Hidden: it answers by name, but no tool lists it.
     assert_eq!(found.call("whoami", serde_json::json!({})).await.unwrap(), "op");
     let tools = found.get_rpc_tool_schemas("robot_");
     let names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["robot_home", "robot_whoami", "robot_nap"]);
+    assert_eq!(names, ["robot_home", "robot_nap"]);
     assert_eq!(tools[1]["parameters"]["type"], "object");
 
     // Declared 1 s, the handler takes 3 s: the default 10 s would wait for it.

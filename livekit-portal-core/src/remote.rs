@@ -19,7 +19,7 @@ use livekit_portal_wire::{
     parse_track_name, schema_name, track_name,
 };
 
-use crate::base::{Base, Call, DataFrame, SchemaReply, add_rpc, check_schema_name};
+use crate::base::{Base, Call, DataFrame, SchemaReply, add_rpc, check_schema_name, listed};
 use crate::error::{PortalError, PortalResult};
 use crate::frame::FramePayload;
 use crate::groups::{GroupSender, Pack};
@@ -138,9 +138,10 @@ impl<F: FramePayload> RemoteCore<F> {
         if self.base.rpcs_sealed {
             return Err(PortalError::RpcAfterConnect);
         }
-        let rpcs = add_rpc(&self.own.schema.rpcs, rpc)?;
+        let rpcs = add_rpc(&self.base.declared_rpcs, rpc)?;
         let meta = self.own.schema.meta.clone();
-        self.own = ParticipantSchema { meta, rpcs }.try_into()?;
+        self.own = ParticipantSchema { meta, rpcs: listed(&rpcs) }.try_into()?;
+        self.base.declared_rpcs = rpcs;
         Ok(())
     }
 

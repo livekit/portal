@@ -41,13 +41,18 @@ struct TelemetryLink {
     schema: String,
 }
 
-/// The RPCs a peer declared in code, with `rpc` added.
+/// The RPCs a peer declared in code, hidden ones included, with `rpc` added.
 pub(crate) fn add_rpc(declared: &[Rpc], rpc: Rpc) -> PortalResult<Vec<Rpc>> {
     rpc.validate().map_err(PortalError::InvalidRpc)?;
     if declared.iter().any(|r| r.name == rpc.name) {
         return Err(PortalError::InvalidRpc(format!("RPC `{}` is declared twice", rpc.name)));
     }
     Ok(declared.iter().cloned().chain([rpc]).collect())
+}
+
+/// Those the stored schema lists.
+pub(crate) fn listed(declared: &[Rpc]) -> Vec<Rpc> {
+    declared.iter().filter(|r| !r.hidden).cloned().collect()
 }
 
 /// An RPC to a known peer.
@@ -67,6 +72,8 @@ pub(crate) struct Base<F> {
     pub local_peer: Option<PeerId>,
     /// The stored schema is written once, so RPCs are declared before the first connect.
     pub rpcs_sealed: bool,
+    /// Hidden ones included.
+    pub declared_rpcs: Vec<Rpc>,
     /// Per operator or observer: its role and the schema name it announces.
     announced: HashMap<PeerId, (Role, Option<String>)>,
     /// Per operator or observer: the fetch of its schema in flight. An answer to an
@@ -106,6 +113,7 @@ impl<F> Base<F> {
             roster: Roster::default(),
             local_peer: None,
             rpcs_sealed: false,
+            declared_rpcs: Vec::new(),
             announced: HashMap::new(),
             fetches: HashMap::new(),
             participants: HashMap::new(),

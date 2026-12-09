@@ -979,6 +979,7 @@ fn rpc(name: &str) -> Rpc {
             "required": ["x"],
         }),
         timeout: DEFAULT_RPC_TIMEOUT,
+        hidden: false,
     }
 }
 
@@ -1716,6 +1717,30 @@ fn rpcs_declared_in_code_are_added_to_an_operators_schema() {
         let seen = &room.core("reader").get_participants()[0];
         assert_eq!((seen.identity.as_str(), seen.role, &*seen.yaml), ("policy", role, &*yaml));
         assert_eq!(seen.schema.rpc_tools()[0]["name"], "run_task");
+    }
+}
+
+#[test]
+fn hidden_rpcs_are_declared_but_left_out_of_the_stored_schema() {
+    let stored = |core: &Core| match core {
+        Core::Robot(robot) => robot.yaml().to_string(),
+        Core::Remote(remote) => remote.own_schema().0.to_string(),
+    };
+    let cores = || [robot_core(YAML), remote_core(Role::Operator, Meta::new())];
+    for (mut core, mut listed_only) in cores().into_iter().zip(cores()) {
+        let hidden = Rpc { hidden: true, ..rpc("secret") };
+        core.declare_rpc(rpc("go")).unwrap();
+        core.declare_rpc(hidden.clone()).unwrap();
+        listed_only.declare_rpc(rpc("go")).unwrap();
+        assert_eq!(stored(&core), stored(&listed_only));
+        assert_eq!(core.local_presence().schema, listed_only.local_presence().schema);
+        assert_eq!(core.declared_rpcs(), [rpc("go"), hidden]);
+
+        // Hidden and listed share one set of names.
+        for clash in [rpc("secret"), Rpc { hidden: true, ..rpc("go") }] {
+            let error = core.declare_rpc(clash).unwrap_err().to_string();
+            assert!(error.ends_with("is declared twice"), "{error}");
+        }
     }
 }
 

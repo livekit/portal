@@ -190,11 +190,9 @@ impl<F: FramePayload> PortalCore<F> {
         }
     }
 
+    /// Hidden ones included.
     pub fn declared_rpcs(&self) -> &[Rpc] {
-        match self {
-            PortalCore::Robot(robot) => &robot.schema().rpcs,
-            PortalCore::Remote(remote) => &remote.own.schema.rpcs,
-        }
+        &self.base().declared_rpcs
     }
 
     pub fn options(&self) -> &Options {

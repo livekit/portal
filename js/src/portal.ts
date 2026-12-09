@@ -426,8 +426,8 @@ export class Portal {
   // --- RPC ------------------------------------------------------------------
 
   /**
-   * Before the first `connect`: the RPC is added to the schema this peer
-   * stores, so other peers and agents can call it. Rejects a bad name or
+   * Before the first `connect`: unless `hidden`, the RPC is added to the
+   * schema this peer stores, so other peers and agents can call it. Rejects a bad name or
    * `params`, a name declared twice, or a call after `connect`.
    */
   async registerRpc(rpc: RpcMethod): Promise<void> {
@@ -437,7 +437,7 @@ export class Portal {
     this.rpcHandlers.set(rpc.name, handler);
   }
 
-  /** The RPCs this peer declared, as its stored schema lists them. */
+  /** The RPCs this peer declared, hidden ones included. */
   getRpcs(): Rpc[] {
     return (this.core?.declaredRpcs() as Rpc[] | undefined) ?? [];
   }

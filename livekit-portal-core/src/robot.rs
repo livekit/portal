@@ -20,7 +20,7 @@ use livekit_portal_wire::{
     track_name,
 };
 
-use crate::base::{Base, DataFrame, SchemaReply, add_rpc};
+use crate::base::{Base, DataFrame, SchemaReply, add_rpc, listed};
 use crate::error::{PortalError, PortalResult};
 use crate::groups::{GroupSender, Pack};
 use crate::io::{
@@ -131,12 +131,13 @@ impl<F> RobotCore<F> {
         if self.base.rpcs_sealed {
             return Err(PortalError::RpcAfterConnect);
         }
-        let rpcs = add_rpc(&self.schema.rpcs, rpc)?;
-        let yaml = DeclaredRpcs { written: &self.written, rpcs: &rpcs };
+        let rpcs = add_rpc(&self.base.declared_rpcs, rpc)?;
+        let yaml = DeclaredRpcs { written: &self.written, rpcs: &listed(&rpcs) };
         let yaml = yaml.stored_yaml();
         self.schema = Arc::new(RobotSchema::parse(&yaml)?);
         self.schema_name = schema_name(&yaml);
         self.yaml = yaml.into();
+        self.base.declared_rpcs = rpcs;
         Ok(())
     }
 

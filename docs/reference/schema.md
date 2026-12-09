@@ -190,7 +190,8 @@ rpcs:
 | `params` | JSON Schema of the payload, a JSON object of the arguments. |
 | `timeout` | Seconds a caller waits. |
 
-The schema's name is the hash of this final text. A `rpcs:` section in a
+A hidden RPC (`hidden=True`) is left out, so it does not change the schema's
+name. The schema's name is the hash of this final text. A `rpcs:` section in a
 schema you write is an error.
 
 ## An operator's or observer's schema

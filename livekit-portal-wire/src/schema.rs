@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashSet;
+use std::fmt::Write;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -204,11 +205,10 @@ impl Rpc {
 
     /// Its entry under `rpcs`, every key written.
     pub fn to_json(&self) -> serde_json::Value {
-        let secs = self.timeout.as_secs_f64();
         // Whole seconds are written as an integer, as a person would.
         let timeout = match self.timeout.subsec_nanos() {
             0 => serde_json::json!(self.timeout.as_secs()),
-            _ => serde_json::json!(secs),
+            _ => serde_json::json!(self.timeout.as_secs_f64()),
         };
         serde_json::json!({
             "name": self.name,
@@ -228,10 +228,10 @@ pub struct DeclaredRpcs<'a> {
 impl DeclaredRpcs<'_> {
     /// The schema as stored: as written, with the RPCs appended, one JSON line each.
     pub fn stored_yaml(&self) -> String {
-        if self.rpcs.is_empty() {
-            return self.written.to_string();
-        }
         let mut yaml = self.written.to_string();
+        if self.rpcs.is_empty() {
+            return yaml;
+        }
         if !yaml.is_empty() && !yaml.ends_with('\n') {
             yaml.push('\n');
         }
@@ -243,7 +243,7 @@ impl DeclaredRpcs<'_> {
 
 fn push_rpcs(yaml: &mut String, rpcs: &[Rpc]) {
     for rpc in rpcs {
-        yaml.push_str(&format!("  - {}\n", rpc.to_json()));
+        let _ = writeln!(yaml, "  - {}", rpc.to_json());
     }
 }
 
@@ -262,12 +262,12 @@ pub struct RobotSchema {
 impl RobotSchema {
     /// A robot's schema as stored, RPCs included.
     pub fn parse(yaml: &str) -> Result<Self, SchemaError> {
-        Self::try_from(parse_raw(yaml)?)
+        Self::try_from(parse_versioned::<RawConfig>(yaml)?)
     }
 
     /// A robot's schema as written for it: its RPCs are declared in code.
     pub fn parse_written(yaml: &str) -> Result<Self, SchemaError> {
-        let raw = parse_raw(yaml)?;
+        let raw: RawConfig = parse_versioned(yaml)?;
         if raw.rpcs.is_some() {
             return invalid(NO_RPCS_SECTION.to_string());
         }
@@ -363,7 +363,6 @@ impl RobotSchema {
 }
 
 /// How an operator or observer describes itself: its `meta` and the RPCs it declared in code.
-/// Portal writes it; only the robot has a schema file.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ParticipantSchema {
     pub meta: Meta,
@@ -414,10 +413,6 @@ fn rpcs(raw: Option<Vec<RawRpc>>) -> Result<Vec<Rpc>, SchemaError> {
         raw.unwrap_or_default().into_iter().map(Rpc::try_from).collect::<Result<_, _>>()?;
     check_unique(rpcs.iter().map(|r| &r.name), "rpcs")?;
     Ok(rpcs)
-}
-
-fn parse_raw(yaml: &str) -> Result<RawConfig, SchemaError> {
-    parse_versioned(yaml)
 }
 
 fn parse_versioned<T: serde::de::DeserializeOwned>(yaml: &str) -> Result<T, SchemaError> {
@@ -565,93 +560,92 @@ impl TryFrom<RawConfig> for RobotSchema {
     }
 }
 
-fn groups(group_kind: GroupKind, entries: Vec<RawEntry>) -> Result<Vec<Group>, SchemaError> {
-    let kind = match group_kind {
-        GroupKind::State => "state",
-        GroupKind::Action => "action",
-    };
+fn groups(kind: GroupKind, entries: Vec<RawEntry>) -> Result<Vec<Group>, SchemaError> {
+    let context = kind.name();
     let flat = entries.iter().filter(|e| e.group.is_none()).count();
-    if flat != 0 && flat != entries.len() {
-        return invalid(format!("{kind}: mixes groups with bare fields; use one form"));
-    }
     let groups = if flat == 0 {
-        entries
-            .into_iter()
-            .map(|entry| {
-                let name = entry.group.unwrap_or_default();
-                let context = format!("{kind} group '{name}'");
-                // The name ends a track name, so it is kept to characters
-                // that are safe there. Dots are namespaces (`arm.left`).
-                let segment_ok = |s: &str| {
-                    !s.is_empty()
-                        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-                };
-                if !name.split('.').all(segment_ok) {
-                    return invalid(format!(
-                        "{context}: a group name is letters, digits, `_` and `-`, in segments \
-                         separated by dots"
-                    ));
-                }
-                if "portal.action.".len() + name.len() > MAX_TRACK_NAME_LEN {
-                    return invalid(format!("{context}: the name is too long for a track name"));
-                }
-                if entry.name.is_some() || entry.dtype.is_some() {
-                    return invalid(format!("{context}: `name` and `dtype` belong under `fields`"));
-                }
-                let rate = entry.rate.unwrap_or(DEFAULT_RATE);
-                check_rate(rate, &context)?;
-                let fields = fields(&context, entry.fields.unwrap_or_default())?;
-                if fields.is_empty() {
-                    return invalid(format!("{context}: has no fields"));
-                }
-                if group_kind == GroupKind::Action && entry.stall_behavior.is_some() {
-                    return invalid(format!(
-                        "{context}: `stall_behavior` is for state groups and cameras; \
-                         an action past `max_age_ms` is never run"
-                    ));
-                }
-                Ok(Group {
-                    name,
-                    rate,
-                    max_age_ms: check_max_age(entry.max_age_ms, &context)?,
-                    stall_behavior: entry.stall_behavior.unwrap_or_default(),
-                    fields,
-                    meta: entry.meta,
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?
+        entries.into_iter().map(|entry| group(kind, entry)).collect::<Result<Vec<_>, _>>()?
+    } else if flat == entries.len() {
+        vec![default_group(context, entries)?]
     } else {
-        let mut bare = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let extra = entry.rate.is_some()
-                || entry.max_age_ms.is_some()
-                || entry.stall_behavior.is_some()
-                || entry.fields.is_some();
-            let (Some(name), Some(dtype), false) = (entry.name, entry.dtype, extra) else {
-                return invalid(format!(
-                    "{kind}: a bare field takes `name`, `dtype` and `meta`; anything else needs \
-                     a `group`"
-                ));
-            };
-            bare.push(Field { name, dtype, meta: entry.meta });
-        }
-        vec![Group {
-            name: DEFAULT_GROUP.to_string(),
-            rate: DEFAULT_RATE,
-            max_age_ms: None,
-            stall_behavior: StallBehavior::default(),
-            fields: fields(kind, bare)?,
-            meta: Meta::new(),
-        }]
+        return invalid(format!("{context}: mixes groups with bare fields; use one form"));
     };
-    check_unique(groups.iter().map(|g| &g.name), kind)?;
+    check_unique(groups.iter().map(|g| &g.name), context)?;
     // `send_state` and `send_action` take one flat map, so a field name
     // must identify its group.
     check_unique(
         groups.iter().flat_map(|g| &g.fields).map(|f| &f.name),
-        &format!("{kind} fields"),
+        &format!("{context} fields"),
     )?;
     Ok(groups)
+}
+
+fn group(kind: GroupKind, entry: RawEntry) -> Result<Group, SchemaError> {
+    let name = entry.group.unwrap_or_default();
+    let context = format!("{} group '{name}'", kind.name());
+    // The name ends a track name, so it is kept to characters that are safe
+    // there. Dots are namespaces (`arm.left`).
+    let segment_ok = |s: &str| {
+        !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    };
+    if !name.split('.').all(segment_ok) {
+        return invalid(format!(
+            "{context}: a group name is letters, digits, `_` and `-`, in segments separated by \
+             dots"
+        ));
+    }
+    if "portal.action.".len() + name.len() > MAX_TRACK_NAME_LEN {
+        return invalid(format!("{context}: the name is too long for a track name"));
+    }
+    if entry.name.is_some() || entry.dtype.is_some() {
+        return invalid(format!("{context}: `name` and `dtype` belong under `fields`"));
+    }
+    let rate = entry.rate.unwrap_or(DEFAULT_RATE);
+    check_rate(rate, &context)?;
+    let fields = fields(&context, entry.fields.unwrap_or_default())?;
+    if fields.is_empty() {
+        return invalid(format!("{context}: has no fields"));
+    }
+    if kind == GroupKind::Action && entry.stall_behavior.is_some() {
+        return invalid(format!(
+            "{context}: `stall_behavior` is for state groups and cameras; an action past \
+             `max_age_ms` is never run"
+        ));
+    }
+    Ok(Group {
+        name,
+        rate,
+        max_age_ms: check_max_age(entry.max_age_ms, &context)?,
+        stall_behavior: entry.stall_behavior.unwrap_or_default(),
+        fields,
+        meta: entry.meta,
+    })
+}
+
+/// The flat form: bare fields, one group.
+fn default_group(context: &str, entries: Vec<RawEntry>) -> Result<Group, SchemaError> {
+    let mut bare = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let extra = entry.rate.is_some()
+            || entry.max_age_ms.is_some()
+            || entry.stall_behavior.is_some()
+            || entry.fields.is_some();
+        let (Some(name), Some(dtype), false) = (entry.name, entry.dtype, extra) else {
+            return invalid(format!(
+                "{context}: a bare field takes `name`, `dtype` and `meta`; anything else needs a \
+                 `group`"
+            ));
+        };
+        bare.push(Field { name, dtype, meta: entry.meta });
+    }
+    Ok(Group {
+        name: DEFAULT_GROUP.to_string(),
+        rate: DEFAULT_RATE,
+        max_age_ms: None,
+        stall_behavior: StallBehavior::default(),
+        fields: fields(context, bare)?,
+        meta: Meta::new(),
+    })
 }
 
 fn fields(context: &str, fields: Vec<Field>) -> Result<Vec<Field>, SchemaError> {
@@ -941,14 +935,6 @@ rpcs:
     }
 
     #[test]
-    fn role_is_an_unknown_key() {
-        for role in ["robot", "operator"] {
-            let got = err(&format!("version: 2\nrole: {role}\n"));
-            assert!(got.contains("unknown field `role`"), "{got}");
-        }
-    }
-
-    #[test]
     fn a_participant_schema_is_meta_and_its_rpcs() {
         let schema = ParticipantSchema {
             meta: serde_json::json!({ "description": "policy: pick # and place", "n": [1, 2] })
@@ -970,7 +956,6 @@ rpcs:
 
         for (yaml, want) in [
             ("version: 2\nstate:\n  - { name: a, dtype: u8 }\n", "unknown field `state`"),
-            ("version: 2\nrole: operator\n", "unknown field `role`"),
             ("version: 2\nrpcs:\n  - { name: go }\n  - { name: go }\n", "'go' is declared twice"),
             ("version: 2\nrpcs:\n  - { name: portal.x }\n", "use letters, digits"),
             ("version: 3\n", "unsupported schema version"),

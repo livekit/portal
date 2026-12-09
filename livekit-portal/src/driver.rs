@@ -18,7 +18,7 @@ use std::time::Duration;
 use livekit::prelude::*;
 use livekit::webrtc::video_stream::native::NativeVideoStream;
 use livekit_portal_core::types::Role;
-use livekit_portal_core::{Input, Packet, Presence};
+use livekit_portal_core::{Input, Packet};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
@@ -113,15 +113,11 @@ impl EventLoop {
             // The attributes may still be empty here; the attributes event
             // that follows reclassifies the peer.
             RoomEvent::ParticipantConnected(participant) => {
-                let identity = participant.identity();
-                let presence = Presence::from_attributes(&participant.attributes());
-                shared.step(Input::PresenceChanged { peer: identity.as_str(), presence });
+                shared.presence_changed(&participant.identity(), &participant.attributes())
             }
             // Includes this peer's own updates, which the core ignores.
             RoomEvent::ParticipantAttributesChanged { participant, .. } => {
-                let identity = participant.identity();
-                let presence = Presence::from_attributes(&participant.attributes());
-                shared.step(Input::PresenceChanged { peer: identity.as_str(), presence });
+                shared.presence_changed(&participant.identity(), &participant.attributes())
             }
             RoomEvent::ParticipantDisconnected(participant) => {
                 let identity = participant.identity();
@@ -142,9 +138,7 @@ impl EventLoop {
                     return;
                 };
                 for participant in conn.room.remote_participants().into_values() {
-                    let identity = participant.identity();
-                    let presence = Presence::from_attributes(&participant.attributes());
-                    shared.step(Input::PresenceChanged { peer: identity.as_str(), presence });
+                    shared.presence_changed(&participant.identity(), &participant.attributes());
                 }
             }
             _ => {}

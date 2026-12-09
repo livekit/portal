@@ -15,17 +15,17 @@
 use std::sync::Arc;
 
 use livekit_portal_wire::{
-    GroupKind, Meta, ParticipantSchema, RobotSchema, Rpc, SchemaError, View, decode_action,
-    decode_group, parse_track_name, schema_name, track_name,
+    GroupKind, ParticipantSchema, RobotSchema, Rpc, SchemaError, View, decode_action, decode_group,
+    parse_track_name, schema_name, track_name,
 };
 
-use crate::base::{Base, Call, add_rpc, check_schema_name};
+use crate::base::{Base, Call, DataFrame, SchemaReply, add_rpc, check_schema_name};
 use crate::error::{PortalError, PortalResult};
 use crate::frame::FramePayload;
 use crate::groups::{GroupSender, Pack};
 use crate::io::{
-    Connect, Event, Input, OpId, Output, RPC_NO_ROBOT, RPC_RECIPIENT_DISCONNECTED, RobotInfo,
-    RpcRequest, SET_ACTIVE_OPERATOR_RPC, Step,
+    Connect, Event, Input, OpId, Output, PEER_WAIT_US, RPC_NO_ROBOT, RPC_RECIPIENT_DISCONNECTED,
+    RobotInfo, RpcRequest, SET_ACTIVE_OPERATOR_RPC, Step,
 };
 use crate::metrics::DataStream;
 use crate::rpc::RpcError;
@@ -37,10 +37,6 @@ use crate::types::{
     Action, ActionSubscription, GroupSample, Observation, Options, Role, Source, State, Values,
     to_values,
 };
-
-/// `set_active_operator` right after `connect` is common, and the robot's attributes may not have
-/// arrived yet.
-const ROBOT_WAIT_US: u64 = 1_500_000;
 
 /// A `set_active_operator` waiting for the robot to appear.
 struct WaitingForRobot {
@@ -72,9 +68,11 @@ pub(crate) struct OwnSchema {
     pub schema: Arc<ParticipantSchema>,
 }
 
-impl OwnSchema {
-    pub fn new(meta: Meta, rpcs: Vec<Rpc>) -> PortalResult<Self> {
-        let yaml = ParticipantSchema { meta, rpcs }.stored_yaml();
+impl TryFrom<ParticipantSchema> for OwnSchema {
+    type Error = PortalError;
+
+    fn try_from(schema: ParticipantSchema) -> PortalResult<Self> {
+        let yaml = schema.stored_yaml();
         // Read back as every other peer will, which also checks its size.
         let schema = Arc::new(ParticipantSchema::parse(&yaml)?);
         Ok(Self { name: schema_name(&yaml), yaml: yaml.into(), schema })
@@ -114,7 +112,7 @@ impl<F: FramePayload> RemoteCore<F> {
             return Err(PortalError::WrongRole(role));
         }
         Ok(Self {
-            own: OwnSchema::new(options.meta.clone(), Vec::new())?,
+            own: ParticipantSchema { meta: options.meta.clone(), rpcs: Vec::new() }.try_into()?,
             base: Base::new(role, options),
             live: None,
             announced: None,
@@ -141,7 +139,8 @@ impl<F: FramePayload> RemoteCore<F> {
             return Err(PortalError::RpcAfterConnect);
         }
         let rpcs = add_rpc(&self.own.schema.rpcs, rpc)?;
-        self.own = OwnSchema::new(self.own.schema.meta.clone(), rpcs)?;
+        let meta = self.own.schema.meta.clone();
+        self.own = ParticipantSchema { meta, rpcs }.try_into()?;
         Ok(())
     }
 
@@ -209,13 +208,15 @@ impl<F: FramePayload> RemoteCore<F> {
                 self.base.track_published(peer, track, schema)
             }
             Input::TrackUnpublished { peer, track } => self.base.track_unpublished(peer, track),
-            Input::Frame { peer, track, timestamp_us, payload } => {
-                self.on_frame(peer, track, timestamp_us, payload)
+            Input::Frame { peer, track, timestamp_us: Some(timestamp_us), payload } => {
+                self.on_frame(DataFrame { peer, track, timestamp_us, payload })
             }
+            Input::Frame { timestamp_us: None, .. } => {}
             Input::Packet { kind, from, payload } => self.base.on_packet(kind, from, payload),
             Input::Schema { id, peer, name, result } => {
-                if !self.base.on_participant_schema(id, peer, name, result.clone()) {
-                    self.on_schema(id, peer, name, result);
+                let reply = SchemaReply { id, peer, name, result };
+                if !self.base.on_participant_schema(reply.clone()) {
+                    self.on_schema(reply);
                 }
             }
             Input::VideoFrame { peer, track, frame } => self.on_video_frame(peer, track, frame),
@@ -259,23 +260,18 @@ impl<F: FramePayload> RemoteCore<F> {
         let sender = self.base.local_peer.clone().filter(|_| echo);
         for packed in packed {
             self.base.metrics.bump_sent(DataStream::Action);
-            if let (Some(sender), Some(group)) =
-                (&sender, live.info.schema.action_group(&packed.group))
-            {
+            if let Some(sender) = &sender {
                 self.base.out.push(Output::Emit(Event::Action(Action {
-                    group: packed.group.clone(),
-                    values: to_values(&group.fields, &packed.values),
+                    group: packed.group.to_string(),
+                    values: to_values(packed.fields, &packed.values),
                     timestamp_us,
                     in_reply_to_ts_us,
                     sender: sender.clone(),
                     active,
                 })));
             }
-            self.base.out.push(Output::PushFrame {
-                track: track_name(GroupKind::Action, &packed.group),
-                timestamp_us,
-                payload: packed.payload,
-            });
+            let track = packed.track.to_string();
+            self.base.out.push(Output::PushFrame { track, timestamp_us, payload: packed.payload });
         }
         Ok(std::mem::take(&mut self.base.out))
     }
@@ -292,7 +288,7 @@ impl<F: FramePayload> RemoteCore<F> {
         }
         let id = self.base.next_op();
         let payload = identity.unwrap_or_default();
-        let deadline_us = now_us.saturating_add(ROBOT_WAIT_US);
+        let deadline_us = now_us.saturating_add(PEER_WAIT_US);
         self.waiting_for_robot.push(WaitingForRobot { id, payload, deadline_us });
         Ok((id, self.finish()))
     }
@@ -403,7 +399,8 @@ impl<F: FramePayload> RemoteCore<F> {
         self.base.emit(Event::RobotChanged(None));
     }
 
-    fn on_schema(&mut self, id: OpId, peer: &str, name: &str, result: Result<&str, String>) {
+    fn on_schema(&mut self, reply: SchemaReply<'_>) {
+        let SchemaReply { id, peer, name, result } = reply;
         let wanted = self.fetching.as_ref().is_some_and(|(p, n)| p == peer && n == name)
             && self.fetch_id == Some(id);
         if !wanted {
@@ -463,7 +460,7 @@ impl<F: FramePayload> RemoteCore<F> {
             add_view(&mut sync, view);
             true
         });
-        let actions = GroupSender::actions(&schema.action);
+        let actions = GroupSender::new(GroupKind::Action, &schema.action);
         let info = Arc::new(RobotInfo {
             identity: peer.to_string(),
             schema_name: name.to_string(),
@@ -473,12 +470,13 @@ impl<F: FramePayload> RemoteCore<F> {
         Ok(Live { info, sync, actions })
     }
 
-    fn on_frame(&mut self, peer: &str, track: &str, timestamp_us: Option<u64>, payload: &[u8]) {
+    fn on_frame(&mut self, frame: DataFrame<'_>) {
+        let DataFrame { peer, track, timestamp_us, payload } = frame;
         let Some((kind, group)) = parse_track_name(track) else {
-            self.base.on_telemetry_frame(peer, timestamp_us, payload);
+            self.base.on_telemetry_frame(frame);
             return;
         };
-        let (Some(live), Some(timestamp_us)) = (&mut self.live, timestamp_us) else {
+        let Some(live) = &mut self.live else {
             return;
         };
         let schema = live.info.schema.clone();
@@ -560,52 +558,46 @@ impl<F: FramePayload> RemoteCore<F> {
             return;
         };
         for event in events {
-            let event = match event {
-                SyncEvent::Dropped { .. } => {
-                    self.base.metrics.record_observation_dropped();
-                    continue;
-                }
-                SyncEvent::Observation(observation) => {
-                    let ViewObservation { view, timestamp_us, groups, frames } = observation;
-                    let mut oldest_age_us = 0;
-                    let mut held = false;
-                    let mut note = |source: Source, sample_us: u64| match source {
-                        Source::Live => {
-                            oldest_age_us =
-                                oldest_age_us.max(timestamp_us.saturating_sub(sample_us))
-                        }
-                        Source::Held => held = true,
-                        Source::Omitted => {}
-                    };
-                    let groups = groups
-                        .into_iter()
-                        .map(|(name, sample)| {
-                            note(sample.source, sample.timestamp_us);
-                            let fields =
-                                live.info.schema.state_group(&name).map_or(&[][..], |g| &g.fields);
-                            let sample = GroupSample {
-                                values: to_values(fields, &sample.values),
-                                timestamp_us: sample.timestamp_us,
-                                source: sample.source,
-                            };
-                            (name, sample)
-                        })
-                        .collect();
-                    for (name, frame) in &frames {
-                        note(frame.source(), frame.timestamp_us());
-                        if frame.source() == Source::Omitted {
-                            self.base.metrics.track(name).record_frame_omitted();
-                        }
-                    }
-                    self.base.metrics.record_observation(oldest_age_us);
-                    if held {
-                        self.base.metrics.record_held_observation();
-                    }
-                    let frames = frames.into_iter().collect();
-                    Event::Observation(Observation { view, timestamp_us, groups, frames })
-                }
+            let SyncEvent::Observation(observation) = event else {
+                self.base.metrics.record_observation_dropped();
+                continue;
             };
-            self.base.out.push(Output::Emit(event));
+            let ViewObservation { view, timestamp_us, groups, frames } = observation;
+            let mut oldest_age_us = 0;
+            let mut held = false;
+            let mut note = |source: Source, sample_us: u64| match source {
+                Source::Live => {
+                    oldest_age_us = oldest_age_us.max(timestamp_us.saturating_sub(sample_us))
+                }
+                Source::Held => held = true,
+                Source::Omitted => {}
+            };
+            let groups = groups
+                .into_iter()
+                .map(|(name, sample)| {
+                    note(sample.source, sample.timestamp_us);
+                    let fields = live.info.schema.state_group(&name).map_or(&[][..], |g| &g.fields);
+                    let sample = GroupSample {
+                        values: to_values(fields, &sample.values),
+                        timestamp_us: sample.timestamp_us,
+                        source: sample.source,
+                    };
+                    (name, sample)
+                })
+                .collect();
+            for (name, frame) in &frames {
+                note(frame.source(), frame.timestamp_us());
+                if frame.source() == Source::Omitted {
+                    self.base.metrics.track(name).record_frame_omitted();
+                }
+            }
+            self.base.metrics.record_observation(oldest_age_us);
+            if held {
+                self.base.metrics.record_held_observation();
+            }
+            let frames = frames.into_iter().collect();
+            let observation = Observation { view, timestamp_us, groups, frames };
+            self.base.out.push(Output::Emit(Event::Observation(observation)));
         }
     }
 }

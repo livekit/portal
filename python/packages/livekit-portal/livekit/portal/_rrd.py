@@ -38,10 +38,6 @@ if TYPE_CHECKING:
 SCHEMA_VERSION = 1
 
 
-def _ts(us: int) -> np.datetime64:
-    return np.datetime64(int(us), "us")
-
-
 def _part(name: str) -> str:
     return rr.escape_entity_path_part(name)
 
@@ -118,16 +114,12 @@ class RrdSink:
         )
 
     def write_state(self, state: "State") -> None:
-        rec = self._stream()
-        rec.reset_time()
-        rec.set_time("robot_time", timestamp=_ts(state.timestamp_us))
+        rec = self._at(state.timestamp_us)
         for name, value in state.values.items():
             rec.log(f"observation/{_part(name)}", rr.Scalars(float(value)))
 
     def write_frame(self, track: str, frame: "VideoFrameData") -> None:
-        rec = self._stream()
-        rec.reset_time()
-        rec.set_time("robot_time", timestamp=_ts(frame.timestamp_us))
+        rec = self._at(frame.timestamp_us)
         pixels = np.frombuffer(frame.data, dtype=np.uint8).reshape(frame.height, frame.width, 3)
         if self.jpeg_quality == 0:
             image = rr.Image(pixels)
@@ -138,44 +130,34 @@ class RrdSink:
         rec.log(f"observation/{_part(track)}", image)
 
     def write_frame_dropped(self, track: str, timestamp_us: int) -> None:
-        rec = self._stream()
-        rec.reset_time()
-        rec.set_time("robot_time", timestamp=_ts(timestamp_us))
+        rec = self._at(timestamp_us)
         rec.log(f"recorder/frames_dropped/{_part(track)}", rr.Scalars(1.0))
 
     def write_action(self, action: "Action") -> None:
-        rec = self._stream()
-        rec.reset_time()
         anchor = action.in_reply_to_ts_us
-        rec.set_time("robot_time", timestamp=_ts(action.timestamp_us if anchor is None else anchor))
-        rec.set_time("action_time", timestamp=_ts(action.timestamp_us))
+        rec = self._at(action.timestamp_us if anchor is None else anchor)
+        rec.set_time("action_time", timestamp=np.datetime64(int(action.timestamp_us), "us"))
         prefix = f"action/{_part(action.sender)}"
         for name, value in action.values.items():
             rec.log(f"{prefix}/{_part(name)}", rr.Scalars(float(value)))
         rec.log(f"{prefix}/active", rr.Scalars(1.0 if action.active else 0.0))
 
     def write_keypoint(self, keypoint: "Keypoint") -> None:
-        rec = self._stream()
-        rec.reset_time()
-        rec.set_time("robot_time", timestamp=_ts(keypoint.timestamp_us))
+        rec = self._at(keypoint.timestamp_us)
         rec.log(
             f"keypoints/{_part(keypoint.type)}",
             rr.AnyValues(payload=json.dumps(keypoint.payload), sender=keypoint.sender),
         )
 
     def write_telemetry(self, telemetry: "Telemetry") -> None:
-        rec = self._stream()
-        rec.reset_time()
-        rec.set_time("robot_time", timestamp=_ts(telemetry.timestamp_us))
+        rec = self._at(telemetry.timestamp_us)
         prefix = f"telemetry/{_part(telemetry.sender)}"
         for name, value in telemetry.values.items():
             path = "/".join(_part(p) for p in name.split("/"))
             rec.log(f"{prefix}/{path}", rr.Scalars(float(value)))
 
     def write_metrics(self, metrics: "PortalMetrics") -> None:
-        rec = self._stream()
-        rec.reset_time()
-        rec.set_time("robot_time", timestamp=_ts(self._now_us()))
+        rec = self._at(self._now_us())
         rows = {
             "rtt_us": metrics.rtt.rtt_us_last,
             "time_sync/offset_us": metrics.time_sync.offset_us,
@@ -197,7 +179,11 @@ class RrdSink:
         rec.flush()
         rec.disconnect()
 
-    def _stream(self) -> "rr.RecordingStream":
-        if self._rec is None:
+    def _at(self, timestamp_us: int) -> "rr.RecordingStream":
+        """The stream, with only `robot_time` set."""
+        rec = self._rec
+        if rec is None:
             raise RuntimeError("RrdSink is not open")
-        return self._rec
+        rec.reset_time()
+        rec.set_time("robot_time", timestamp=np.datetime64(int(timestamp_us), "us"))
+        return rec

@@ -17,7 +17,6 @@ use std::collections::HashMap;
 use bytes::Bytes;
 use livekit_portal_wire::{DType, Field, Meta};
 
-/// A participant's role comes from its presence, never from a schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Role {
     Robot,
@@ -90,13 +89,7 @@ impl TypedValue {
             TypedValue::U32(v) => v as f64,
             TypedValue::U16(v) => v as f64,
             TypedValue::U8(v) => v as f64,
-            TypedValue::Bool(v) => {
-                if v {
-                    1.0
-                } else {
-                    0.0
-                }
-            }
+            TypedValue::Bool(v) => f64::from(u8::from(v)),
         }
     }
 }
@@ -104,7 +97,7 @@ impl TypedValue {
 /// In schema order when the core builds it.
 pub type Values = indexmap::IndexMap<String, TypedValue>;
 
-pub fn to_values(fields: &[Field], values: &[f64]) -> Values {
+pub(crate) fn to_values(fields: &[Field], values: &[f64]) -> Values {
     fields
         .iter()
         .zip(values)
@@ -221,48 +214,17 @@ pub struct Options {
     pub clock_skew_us: i64,
 }
 
-impl From<f64> for TypedValue {
-    fn from(v: f64) -> Self {
-        TypedValue::F64(v)
-    }
+macro_rules! typed_value_from {
+    ($($t:ty => $variant:ident),*) => {
+        $(impl From<$t> for TypedValue {
+            fn from(v: $t) -> Self {
+                TypedValue::$variant(v)
+            }
+        })*
+    };
 }
-impl From<f32> for TypedValue {
-    fn from(v: f32) -> Self {
-        TypedValue::F32(v)
-    }
-}
-impl From<i32> for TypedValue {
-    fn from(v: i32) -> Self {
-        TypedValue::I32(v)
-    }
-}
-impl From<i16> for TypedValue {
-    fn from(v: i16) -> Self {
-        TypedValue::I16(v)
-    }
-}
-impl From<i8> for TypedValue {
-    fn from(v: i8) -> Self {
-        TypedValue::I8(v)
-    }
-}
-impl From<u32> for TypedValue {
-    fn from(v: u32) -> Self {
-        TypedValue::U32(v)
-    }
-}
-impl From<u16> for TypedValue {
-    fn from(v: u16) -> Self {
-        TypedValue::U16(v)
-    }
-}
-impl From<u8> for TypedValue {
-    fn from(v: u8) -> Self {
-        TypedValue::U8(v)
-    }
-}
-impl From<bool> for TypedValue {
-    fn from(v: bool) -> Self {
-        TypedValue::Bool(v)
-    }
-}
+
+typed_value_from!(
+    f64 => F64, f32 => F32, i32 => I32, i16 => I16, i8 => I8, u32 => U32, u16 => U16, u8 => U8,
+    bool => Bool
+);

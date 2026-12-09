@@ -26,14 +26,14 @@ export class FrameStore {
   add(track: string, frame: VideoFrame): number {
     const id = this.nextId++;
     this.frames.set(id, frame);
-    const ids = this.perTrack.get(track) ?? [];
+    let ids = this.perTrack.get(track);
+    if (!ids) this.perTrack.set(track, (ids = []));
     ids.push(id);
     while (ids.length > FRAMES_KEPT) {
       const old = ids.shift()!;
       this.frames.get(old)?.close();
       this.frames.delete(old);
     }
-    this.perTrack.set(track, ids);
     return id;
   }
 

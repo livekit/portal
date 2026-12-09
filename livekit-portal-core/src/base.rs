@@ -219,13 +219,8 @@ impl<F> Base<F> {
     }
 
     /// `false` when the answer is not for an operator or observer.
-    pub fn on_participant_schema(
-        &mut self,
-        id: OpId,
-        peer: &str,
-        name: &str,
-        result: Result<&str, String>,
-    ) -> bool {
+    pub fn on_participant_schema(&mut self, reply: SchemaReply<'_>) -> bool {
+        let SchemaReply { id, peer, name, result } = reply;
         if self.fetches.get(peer) != Some(&id) {
             return false;
         }
@@ -367,7 +362,7 @@ impl<F> Base<F> {
         };
         self.telemetry = Some(TelemetryLink {
             fields: fields.to_vec(),
-            sender: GroupSender::unthinned("telemetry", fields),
+            sender: GroupSender::telemetry(fields),
             last: Values::new(),
             schema: schema.to_string(),
         });
@@ -389,25 +384,20 @@ impl<F> Base<F> {
         merged.extend(values.iter().map(|(name, value)| (name.clone(), *value)));
         let pack = Pack { values: &merged, only: None, timestamp_us, in_reply_to_us: None };
         let packed = link.sender.pack(pack)?;
-        link.last = merged;
         for packed in packed {
             self.metrics.bump_sent(DataStream::Telemetry);
-            self.out.push(Output::PushFrame {
-                track: TELEMETRY_TRACK.to_string(),
-                timestamp_us,
-                payload: packed.payload,
-            });
+            let track = packed.track.to_string();
+            self.out.push(Output::PushFrame { track, timestamp_us, payload: packed.payload });
         }
+        link.last = merged;
         Ok(())
     }
 
-    pub fn on_telemetry_frame(&mut self, peer: &str, timestamp_us: Option<u64>, payload: &[u8]) {
-        let (Some(link), Some(timestamp_us)) = (&self.telemetry, timestamp_us) else {
+    pub fn on_telemetry_frame(&mut self, frame: DataFrame<'_>) {
+        let DataFrame { peer, timestamp_us, payload, .. } = frame;
+        let Some(link) = self.telemetry.as_ref().filter(|_| self.roster.is_known_peer(peer)) else {
             return;
         };
-        if !self.roster.is_known_peer(peer) {
-            return;
-        }
         let Ok(values) = decode_group(&link.fields, payload) else {
             log::warn!("[bad-payload] telemetry from '{peer}' does not fit the schema");
             return;
@@ -441,50 +431,49 @@ impl<F> Base<F> {
             return;
         }
         match kind {
-            Packet::Clock => {
-                let Some(packet) = ClockPacket::decode(payload) else {
+            Packet::Clock => self.on_clock(from, payload),
+            Packet::Keypoint => self.on_keypoint(from, payload),
+        }
+    }
+
+    fn on_clock(&mut self, from: &str, payload: &[u8]) {
+        match (self.role, ClockPacket::decode(payload)) {
+            (Role::Robot, Some(ClockPacket::Ping { seq, t1 })) => {
+                let pong = ClockPacket::Pong { seq, t1, t2: self.now_us, t3: self.now_us };
+                self.send_clock(pong, from.to_string());
+            }
+            (Role::Operator | Role::Observer, Some(ClockPacket::Pong { seq, t1, t2, t3 })) => {
+                if self.local_peer.is_none()
+                    || self.roster.robot.as_deref() != Some(from)
+                    || !self.clock.claim_pong(seq, t1)
+                {
+                    return;
+                }
+                let Ok(sample) = Sample::try_from(Exchange { t1, t2, t3, t4: self.now_us }) else {
                     return;
                 };
-                match (self.role, packet) {
-                    (Role::Robot, ClockPacket::Ping { seq, t1 }) => {
-                        let pong = ClockPacket::Pong { seq, t1, t2: self.now_us, t3: self.now_us };
-                        self.send_clock(pong, from.to_string());
-                    }
-                    (Role::Operator | Role::Observer, ClockPacket::Pong { seq, t1, t2, t3 }) => {
-                        if self.local_peer.is_none()
-                            || self.roster.robot.as_deref() != Some(from)
-                            || !self.clock.claim_pong(seq, t1)
-                        {
-                            return;
-                        }
-                        let exchange = Exchange { t1, t2, t3, t4: self.now_us };
-                        let Ok(sample) = Sample::try_from(exchange) else {
-                            return;
-                        };
-                        self.metrics.record_rtt(sample.rtt_us);
-                        let event = self.clock.record(from, sample);
-                        if matches!(event, EstimatorEvent::Synced | EstimatorEvent::Resynced)
-                            && self.clock.announces_sync()
-                        {
-                            self.emit(Event::TimeSynced);
-                        }
-                    }
-                    _ => {}
+                self.metrics.record_rtt(sample.rtt_us);
+                let event = self.clock.record(from, sample);
+                if matches!(event, EstimatorEvent::Synced | EstimatorEvent::Resynced)
+                    && self.clock.announces_sync()
+                {
+                    self.emit(Event::TimeSynced);
                 }
             }
-            Packet::Keypoint => {
-                if !self.roster.is_known_peer(from) {
-                    return;
-                }
-                match keypoint::decode(payload, from.to_string()) {
-                    Ok(keypoint) => self.emit(Event::Keypoint(keypoint)),
-                    Err(e) => {
-                        if self.keypoint_warned.insert(from.to_string()) {
-                            log::warn!("[bad-payload] keypoint from '{from}' is not valid: {e}");
-                        }
-                    }
-                }
+            _ => {}
+        }
+    }
+
+    fn on_keypoint(&mut self, from: &str, payload: &[u8]) {
+        if !self.roster.is_known_peer(from) {
+            return;
+        }
+        match keypoint::decode(payload, from.to_string()) {
+            Ok(keypoint) => self.emit(Event::Keypoint(keypoint)),
+            Err(e) if self.keypoint_warned.insert(from.to_string()) => {
+                log::warn!("[bad-payload] keypoint from '{from}' is not valid: {e}");
             }
+            Err(_) => {}
         }
     }
 
@@ -555,10 +544,27 @@ fn empty_participant(peer: &str, role: Role) -> ParticipantInfo {
 
 /// The server lets a blob be overwritten, so a name is trusted only once the text hashes to it.
 pub(crate) fn check_schema_name(name: &str, yaml: &str) -> Result<(), String> {
-    match schema_name(yaml) == name {
-        true => Ok(()),
-        false => Err(format!("the stored text does not match its name '{name}'")),
+    if schema_name(yaml) != name {
+        return Err(format!("the stored text does not match its name '{name}'"));
     }
+    Ok(())
+}
+
+/// A data track frame with its timestamp.
+pub(crate) struct DataFrame<'a> {
+    pub peer: &'a str,
+    pub track: &'a str,
+    pub timestamp_us: u64,
+    pub payload: &'a [u8],
+}
+
+/// Answers `Output::FetchSchema`.
+#[derive(Clone)]
+pub(crate) struct SchemaReply<'a> {
+    pub id: OpId,
+    pub peer: &'a str,
+    pub name: &'a str,
+    pub result: Result<&'a str, String>,
 }
 
 pub(crate) struct Wanted<'a> {

@@ -99,29 +99,14 @@ pub struct ViewObservation<F> {
 #[derive(Debug, Clone)]
 pub enum SyncEvent<F> {
     Observation(ViewObservation<F>),
-    /// `stream` was stale and set to `drop`, or had nothing to hold yet.
-    Dropped {
-        view: String,
-        timestamp_us: u64,
-        stream: String,
-    },
+    /// A stream was stale and set to `drop`, or had nothing to hold yet.
+    Dropped,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncError {
     UnknownStream { view: String, stream: String },
     EmptyView { view: String },
-}
-
-impl std::fmt::Display for SyncError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            SyncError::UnknownStream { view, stream } => {
-                write!(f, "view '{view}': '{stream}' is neither a state group nor a camera")
-            }
-            SyncError::EmptyView { view } => write!(f, "view '{view}': `include` is empty"),
-        }
-    }
 }
 
 enum Payload<F> {
@@ -344,9 +329,7 @@ impl<F: FramePayload> Sync<F> {
             }
         }
 
-        let events = self.resolve(now_us);
-        self.prune();
-        events
+        self.on_wake(now_us)
     }
 
     fn resolve(&mut self, now_us: u64) -> Vec<SyncEvent<F>> {
@@ -397,13 +380,7 @@ impl<F: FramePayload> Sync<F> {
                 (true, _) => Source::Live,
                 (false, StallBehavior::Hold) => Source::Held,
                 (false, StallBehavior::Omit) => Source::Omitted,
-                (false, StallBehavior::Drop) => {
-                    return SyncEvent::Dropped {
-                        view: observation.view,
-                        timestamp_us: t_us,
-                        stream: name,
-                    };
-                }
+                (false, StallBehavior::Drop) => return SyncEvent::Dropped,
             };
             match (stream.spec.kind, sample.map(|s| (&s.payload, s.timestamp_us))) {
                 (StreamKind::Group { .. }, Some((Payload::Values(values), ts)))
@@ -444,13 +421,7 @@ impl<F: FramePayload> Sync<F> {
                     observation.frames.push((name, placeholder));
                 }
                 // Nothing to hold, or no frame or size to shape a placeholder on.
-                _ => {
-                    return SyncEvent::Dropped {
-                        view: observation.view,
-                        timestamp_us: t_us,
-                        stream: name,
-                    };
-                }
+                _ => return SyncEvent::Dropped,
             }
         }
         SyncEvent::Observation(observation)
@@ -586,8 +557,8 @@ mod tests {
         }
     }
 
-    /// `Ok((view, T ms, [(stream, sample ms, source)]))` per observation, `Err` per drop.
-    type Seen = Result<(String, u64, Vec<(String, u64, Source)>), (String, u64, String)>;
+    /// `(view, T ms, [(stream, sample ms, source)])` per observation, `None` per drop.
+    type Seen = Option<(String, u64, Vec<(String, u64, Source)>)>;
 
     fn seen(events: Vec<SyncEvent<Frame>>) -> Vec<Seen> {
         events
@@ -598,17 +569,15 @@ mod tests {
                         o.groups.into_iter().map(|(n, s)| (n, s.timestamp_us / MS, s.source));
                     let frames =
                         o.frames.into_iter().map(|(n, f)| (n, f.timestamp_us / MS, f.source));
-                    Ok((o.view, o.timestamp_us / MS, groups.chain(frames).collect()))
+                    Some((o.view, o.timestamp_us / MS, groups.chain(frames).collect()))
                 }
-                SyncEvent::Dropped { view, timestamp_us, stream } => {
-                    Err((view, timestamp_us / MS, stream))
-                }
+                SyncEvent::Dropped => None,
             })
             .collect()
     }
 
     fn obs(view: &str, t_ms: u64, parts: &[(&str, u64, Source)]) -> Seen {
-        Ok((view.into(), t_ms, parts.iter().map(|(n, t, s)| (n.to_string(), *t, *s)).collect()))
+        Some((view.into(), t_ms, parts.iter().map(|(n, t, s)| (n.to_string(), *t, *s)).collect()))
     }
 
     use Source::{Held, Live, Omitted};
@@ -794,7 +763,7 @@ mod tests {
     #[test]
     fn stale_streams_resolve_by_stall_behavior() {
         for (behavior, want) in [
-            (Drop, Err(("v".to_string(), 1500, "base".to_string()))),
+            (Drop, None),
             (Hold, obs("v", 1500, &[("arm", 1500, Live), ("base", 1000, Held)])),
             (Omit, obs("v", 1500, &[("arm", 1500, Live), ("base", 1000, Omitted)])),
         ] {
@@ -852,11 +821,7 @@ mod tests {
         rig.values("arm", 1500);
         assert_eq!(
             seen(rig.wake_at(150)),
-            [
-                obs("sized", 1500, &[("arm", 1500, Live), ("front", 0, Omitted)]),
-                Err(("unsized".to_string(), 1500, "wrist".to_string())),
-                Err(("held".to_string(), 1500, "rear".to_string())),
-            ]
+            [obs("sized", 1500, &[("arm", 1500, Live), ("front", 0, Omitted)]), None, None,]
         );
     }
 

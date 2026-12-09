@@ -110,11 +110,6 @@ impl Robot {
             .unwrap_or_default()
     }
 
-    /// Fires only for the active operator's actions.
-    pub fn on_action(&self, callback: impl Fn(&Action) + Send + Sync + 'static) {
-        self.shared.sinks.action_by_group.callback.set(callback);
-    }
-
     /// With `None` every action is dropped.
     pub async fn set_active_operator(&self, identity: Option<String>) -> PortalResult<()> {
         let call =

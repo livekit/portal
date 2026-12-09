@@ -21,8 +21,10 @@ use std::sync::Arc;
 use livekit_portal_core::metrics::PortalMetrics;
 use livekit_portal_core::rpc::RpcError;
 use livekit_portal_core::types::{GroupSample, Source, TimeSyncSource, TypedValue};
-use livekit_portal_core::{Event, OpId, Output, ParticipantInfo, RobotInfo, View};
-use serde::{Deserialize, Serialize};
+use livekit_portal_core::{
+    Action, Event, Keypoint, OpId, Output, ParticipantInfo, RobotInfo, Values, View,
+};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_bytes::ByteBuf;
 use serde_json::json;
 use wasm_bindgen::prelude::*;
@@ -71,21 +73,13 @@ impl From<Value> for TypedValue {
 
 pub type InValues = HashMap<String, Value>;
 
-pub fn typed(values: InValues) -> livekit_portal_core::Values {
+pub fn typed(values: InValues) -> Values {
     values.into_iter().map(|(k, v)| (k, v.into())).collect()
 }
 
-/// Serialized in the schema's field order.
-pub struct Values(Vec<(String, Value)>);
-
-impl Serialize for Values {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_map(self.0.iter().map(|(k, v)| (k, v)))
-    }
-}
-
-fn values(typed: impl IntoIterator<Item = (String, TypedValue)>) -> Values {
-    Values(typed.into_iter().map(|(k, v)| (k, v.into())).collect())
+/// In the schema's field order.
+fn ser_values<S: Serializer>(values: &Values, s: S) -> Result<S::Ok, S::Error> {
+    s.collect_map(values.iter().map(|(k, v)| (k, Value::from(*v))))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -191,29 +185,35 @@ pub fn call(id: OpId, out: Vec<Output<WebFrame>>) -> Result<JsValue, JsError> {
     to_value(&Call { id: id.0, outputs: out.into_iter().map(JsOutput::from).collect() })
 }
 
+/// Adjacently tagged, so the driver hands `data` on without copying it.
 #[derive(Serialize)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(tag = "kind", content = "data", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum JsEvent {
     Action(JsAction),
     State {
         group: String,
+        #[serde(serialize_with = "ser_values")]
         values: Values,
         timestamp_us: u64,
     },
     Telemetry {
+        #[serde(serialize_with = "ser_values")]
         values: Values,
         timestamp_us: u64,
         sender: String,
     },
     VideoFrame {
         track: String,
-        frame: JsFrame,
+        #[serde(serialize_with = "ser_frame")]
+        frame: WebFrame,
     },
     Observation {
         view: String,
         timestamp_us: u64,
-        groups: HashMap<String, JsGroupSample>,
-        frames: HashMap<String, JsFrame>,
+        #[serde(serialize_with = "ser_groups")]
+        groups: HashMap<String, GroupSample>,
+        #[serde(serialize_with = "ser_frames")]
+        frames: HashMap<String, WebFrame>,
     },
     Keypoint {
         #[serde(rename = "type")]
@@ -223,15 +223,9 @@ pub enum JsEvent {
         sender: String,
     },
     TimeSynced,
-    ActiveOperatorChanged {
-        identity: Option<String>,
-    },
-    RobotChanged {
-        robot: Option<JsRobot>,
-    },
-    ParticipantsChanged {
-        participants: Vec<JsParticipant>,
-    },
+    ActiveOperatorChanged(Option<String>),
+    RobotChanged(Option<JsPeer>),
+    ParticipantsChanged(Vec<JsPeer>),
     RpcResult {
         id: u64,
         result: RpcResult,
@@ -242,6 +236,7 @@ pub enum JsEvent {
 #[serde(rename_all = "camelCase")]
 pub struct JsAction {
     group: String,
+    #[serde(serialize_with = "ser_values")]
     values: Values,
     timestamp_us: u64,
     in_reply_to_ts_us: Option<u64>,
@@ -249,55 +244,56 @@ pub struct JsAction {
     active: bool,
 }
 
-impl From<livekit_portal_core::Action> for JsAction {
-    fn from(a: livekit_portal_core::Action) -> Self {
-        Self {
-            group: a.group,
-            values: values(a.values),
-            timestamp_us: a.timestamp_us,
-            in_reply_to_ts_us: a.in_reply_to_ts_us,
-            sender: a.sender,
-            active: a.active,
-        }
+impl From<Action> for JsAction {
+    fn from(a: Action) -> Self {
+        let Action { group, values, timestamp_us, in_reply_to_ts_us, sender, active } = a;
+        Self { group, values, timestamp_us, in_reply_to_ts_us, sender, active }
     }
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct JsGroupSample {
-    values: Values,
+struct JsGroupSample<'a> {
+    #[serde(serialize_with = "ser_values")]
+    values: &'a Values,
     timestamp_us: u64,
     source: &'static str,
 }
 
-impl From<GroupSample> for JsGroupSample {
-    fn from(g: GroupSample) -> Self {
-        Self {
-            values: values(g.values),
+fn ser_groups<S: Serializer>(
+    groups: &HashMap<String, GroupSample>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    s.collect_map(groups.iter().map(|(name, g)| {
+        let sample = JsGroupSample {
+            values: &g.values,
             timestamp_us: g.timestamp_us,
             source: source_name(g.source),
-        }
-    }
+        };
+        (name, sample)
+    }))
 }
 
 /// A `handle` to a browser `VideoFrame` the driver holds, or rendered RGB24 `data`.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct JsFrame {
+struct JsFrame<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
     handle: Option<u32>,
-    data: Option<ByteBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<&'a serde_bytes::Bytes>,
     width: u32,
     height: u32,
     timestamp_us: u64,
     source: &'static str,
 }
 
-impl From<WebFrame> for JsFrame {
-    fn from(frame: WebFrame) -> Self {
+impl<'a> From<&'a WebFrame> for JsFrame<'a> {
+    fn from(frame: &'a WebFrame) -> Self {
         match frame {
             WebFrame::Pixels(f) => Self {
                 handle: None,
-                data: Some(ByteBuf::from(f.data.to_vec())),
+                data: Some(serde_bytes::Bytes::new(&f.data)),
                 width: f.width,
                 height: f.height,
                 timestamp_us: f.timestamp_us,
@@ -315,6 +311,14 @@ impl From<WebFrame> for JsFrame {
     }
 }
 
+fn ser_frame<S: Serializer>(frame: &WebFrame, s: S) -> Result<S::Ok, S::Error> {
+    JsFrame::from(frame).serialize(s)
+}
+
+fn ser_frames<S: Serializer>(frames: &HashMap<String, WebFrame>, s: S) -> Result<S::Ok, S::Error> {
+    s.collect_map(frames.iter().map(|(name, f)| (name, JsFrame::from(f))))
+}
+
 fn source_name(source: Source) -> &'static str {
     match source {
         Source::Live => "live",
@@ -323,20 +327,24 @@ fn source_name(source: Source) -> &'static str {
     }
 }
 
+/// The robot, or an operator or observer with its `role`.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct JsRobot {
+pub struct JsPeer {
     identity: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    role: Option<&'static str>,
     yaml: Arc<str>,
     schema: serde_json::Value,
     /// Its RPCs as `{name, description, parameters}` tool definitions.
     rpc_tools: serde_json::Value,
 }
 
-impl From<&RobotInfo> for JsRobot {
+impl From<&RobotInfo> for JsPeer {
     fn from(r: &RobotInfo) -> Self {
         Self {
             identity: r.identity.clone(),
+            role: None,
             yaml: r.yaml.clone(),
             schema: r.schema.to_json(),
             rpc_tools: r.schema.rpc_tools(),
@@ -344,22 +352,11 @@ impl From<&RobotInfo> for JsRobot {
     }
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JsParticipant {
-    identity: String,
-    role: &'static str,
-    yaml: Arc<str>,
-    schema: serde_json::Value,
-    /// Its RPCs as `{name, description, parameters}` tool definitions.
-    rpc_tools: serde_json::Value,
-}
-
-impl From<&ParticipantInfo> for JsParticipant {
+impl From<&ParticipantInfo> for JsPeer {
     fn from(p: &ParticipantInfo) -> Self {
         Self {
             identity: p.identity.clone(),
-            role: p.role.name(),
+            role: Some(p.role.name()),
             yaml: p.yaml.clone(),
             schema: p.schema.to_json(),
             rpc_tools: p.schema.rpc_tools(),
@@ -367,8 +364,8 @@ impl From<&ParticipantInfo> for JsParticipant {
     }
 }
 
-pub fn participants(list: &[Arc<ParticipantInfo>]) -> Vec<JsParticipant> {
-    list.iter().map(|p| JsParticipant::from(p.as_ref())).collect()
+pub fn participants(list: &[Arc<ParticipantInfo>]) -> Vec<JsPeer> {
+    list.iter().map(|p| JsPeer::from(p.as_ref())).collect()
 }
 
 pub fn view(v: &View) -> serde_json::Value {
@@ -379,39 +376,28 @@ impl From<Event<WebFrame>> for JsEvent {
     fn from(event: Event<WebFrame>) -> Self {
         match event {
             Event::Action(a) => JsEvent::Action(a.into()),
-            Event::State(s) => JsEvent::State {
-                group: s.group,
-                values: values(s.values),
-                timestamp_us: s.timestamp_us,
-            },
+            Event::State(s) => {
+                JsEvent::State { group: s.group, values: s.values, timestamp_us: s.timestamp_us }
+            }
             Event::Telemetry(t) => JsEvent::Telemetry {
-                values: values(t.values),
+                values: t.values,
                 timestamp_us: t.timestamp_us,
                 sender: t.sender,
             },
-            Event::VideoFrame { track, frame } => {
-                JsEvent::VideoFrame { track, frame: frame.into() }
-            }
+            Event::VideoFrame { track, frame } => JsEvent::VideoFrame { track, frame },
             Event::Observation(o) => JsEvent::Observation {
                 view: o.view,
                 timestamp_us: o.timestamp_us,
-                groups: o.groups.into_iter().map(|(k, g)| (k, g.into())).collect(),
-                frames: o.frames.into_iter().map(|(k, f)| (k, f.into())).collect(),
+                groups: o.groups,
+                frames: o.frames,
             },
-            Event::Keypoint(k) => JsEvent::Keypoint {
-                kind: k.kind,
-                payload: k.payload,
-                timestamp_us: k.timestamp_us,
-                sender: k.sender,
-            },
+            Event::Keypoint(Keypoint { kind, payload, timestamp_us, sender }) => {
+                JsEvent::Keypoint { kind, payload, timestamp_us, sender }
+            }
             Event::TimeSynced => JsEvent::TimeSynced,
-            Event::ActiveOperatorChanged(identity) => JsEvent::ActiveOperatorChanged { identity },
-            Event::RobotChanged(robot) => {
-                JsEvent::RobotChanged { robot: robot.as_deref().map(JsRobot::from) }
-            }
-            Event::ParticipantsChanged(list) => {
-                JsEvent::ParticipantsChanged { participants: participants(&list) }
-            }
+            Event::ActiveOperatorChanged(identity) => JsEvent::ActiveOperatorChanged(identity),
+            Event::RobotChanged(robot) => JsEvent::RobotChanged(robot.as_deref().map(JsPeer::from)),
+            Event::ParticipantsChanged(list) => JsEvent::ParticipantsChanged(participants(&list)),
             Event::RpcResult { id, result } => {
                 JsEvent::RpcResult { id: id.0, result: result.into() }
             }

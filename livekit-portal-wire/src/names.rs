@@ -23,28 +23,29 @@ pub const FRAME_ENCODING: &str = "portal-packed/1";
 
 pub const TELEMETRY_TRACK: &str = "portal.telemetry";
 
-const STATE_PREFIX: &str = "portal.state.";
-const ACTION_PREFIX: &str = "portal.action.";
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GroupKind {
     State,
     Action,
 }
 
+impl GroupKind {
+    /// Its section in the yaml, and its segment of a track name.
+    pub fn name(self) -> &'static str {
+        match self {
+            GroupKind::State => "state",
+            GroupKind::Action => "action",
+        }
+    }
+}
+
 pub fn track_name(kind: GroupKind, group: &str) -> String {
-    let prefix = match kind {
-        GroupKind::State => STATE_PREFIX,
-        GroupKind::Action => ACTION_PREFIX,
-    };
-    format!("{prefix}{group}")
+    format!("portal.{}.{group}", kind.name())
 }
 
 pub fn parse_track_name(name: &str) -> Option<(GroupKind, &str)> {
-    if let Some(group) = name.strip_prefix(STATE_PREFIX) {
-        return Some((GroupKind::State, group));
-    }
-    name.strip_prefix(ACTION_PREFIX).map(|group| (GroupKind::Action, group))
+    let (kind, group) = name.strip_prefix("portal.")?.split_once('.')?;
+    [GroupKind::State, GroupKind::Action].into_iter().find(|k| k.name() == kind).map(|k| (k, group))
 }
 
 pub fn schema_name(yaml: &str) -> String {

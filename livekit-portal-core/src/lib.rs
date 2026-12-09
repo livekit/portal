@@ -13,22 +13,19 @@
 // limitations under the License.
 
 mod base;
-#[doc(hidden)]
-pub mod clock;
+mod clock;
 pub mod error;
 pub mod frame;
 mod groups;
 pub mod io;
 pub mod keypoint;
 pub mod metrics;
-#[doc(hidden)]
-pub mod placeholder;
+mod placeholder;
 mod remote;
 mod robot;
 pub mod rpc;
 pub mod session;
-#[doc(hidden)]
-pub mod sync;
+mod sync;
 pub mod types;
 
 use std::sync::Arc;
@@ -159,7 +156,7 @@ impl<F: FramePayload> PortalCore<F> {
 
     /// The RPCs `peer` declared, as far as its schema has arrived: the robot's, an operator's
     /// or an observer's.
-    pub fn peer_rpcs(&self, peer: &str) -> &[Rpc] {
+    fn peer_rpcs(&self, peer: &str) -> &[Rpc] {
         if let PortalCore::Remote(remote) = self
             && let Some(robot) = remote.robot().filter(|robot| robot.identity == peer)
         {
@@ -193,7 +190,6 @@ impl<F: FramePayload> PortalCore<F> {
         }
     }
 
-    /// The RPCs this peer declared.
     pub fn declared_rpcs(&self) -> &[Rpc] {
         match self {
             PortalCore::Robot(robot) => &robot.schema().rpcs,

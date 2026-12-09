@@ -27,7 +27,7 @@ use livekit_portal_core::{
 
 use serde_json::Value;
 
-use crate::peer::{CallPeer, Peer, Shared, call_peer, rpc_tool_schemas};
+use crate::peer::{CallPeer, Peer, Shared, call_peer, millis, rpc_tool_schemas};
 
 /// The robot as an operator or observer sees it.
 #[derive(Clone)]
@@ -133,10 +133,11 @@ impl Remote {
         };
         let info =
             state.map_err(|_| PortalError::NotConnected)?.clone().ok_or(PortalError::NoRobot)?;
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        self.wait_time_synced(left).await.map_err(|_| {
-            PortalError::TimeSyncTimeout(u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX))
-        })?;
+        let mut synced = self.shared.synced.subscribe();
+        let synced = tokio::time::timeout_at(deadline, synced.wait_for(|synced| *synced)).await;
+        if !matches!(synced, Ok(Ok(_))) {
+            return Err(PortalError::TimeSyncTimeout(millis(timeout)));
+        }
         Ok(self.robot_participant(info))
     }
 
@@ -208,11 +209,6 @@ impl Remote {
 
     pub fn get_actions(&self) -> HashMap<String, Action> {
         self.shared.sinks.action_by_group.all()
-    }
-
-    /// Limited to what `Options::action_subscription` selects.
-    pub fn on_action(&self, callback: impl Fn(&Action) + Send + Sync + 'static) {
-        self.shared.sinks.action_by_group.callback.set(callback);
     }
 
     pub fn get_video_frame(&self, track: &str) -> Option<VideoFrameData> {

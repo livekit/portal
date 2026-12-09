@@ -6,7 +6,6 @@ import { Operator } from '@livekit/portal';
 const params = new URLSearchParams(location.search);
 const status = document.getElementById('status')!;
 
-// No yaml here: the robot's schema comes from the room.
 const op = new Operator();
 
 // Your teleop device or policy goes here. This one mirrors the arm back.

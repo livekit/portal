@@ -24,7 +24,6 @@ import numpy as np
 import pytest
 
 from livekit.portal import (
-    Observer,
     Operator,
     PortalError,
     Robot,

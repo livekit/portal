@@ -20,12 +20,12 @@ use livekit_portal_wire::{
     track_name,
 };
 
-use crate::base::{Base, add_rpc};
+use crate::base::{Base, DataFrame, SchemaReply, add_rpc};
 use crate::error::{PortalError, PortalResult};
 use crate::groups::{GroupSender, Pack};
 use crate::io::{
-    Connect, Event, Input, OpId, Output, RPC_CALLER_ROSTER_WAIT_US, RPC_NOT_AUTHORIZED,
-    RPC_NOT_CONNECTED, RPC_PRESENCE_FAILED, RpcId, RpcRequest, SET_ACTIVE_OPERATOR_RPC, Step,
+    Connect, Event, Input, OpId, Output, PEER_WAIT_US, RPC_NOT_AUTHORIZED, RPC_NOT_CONNECTED,
+    RPC_PRESENCE_FAILED, RpcId, RpcRequest, SET_ACTIVE_OPERATOR_RPC, Step,
 };
 use crate::metrics::DataStream;
 use crate::rpc::RpcError;
@@ -111,7 +111,7 @@ impl<F> RobotCore<F> {
         Ok(Self {
             base: Base::new(Role::Robot, options),
             schema_name: schema_name(&yaml),
-            state: GroupSender::new(&schema.state),
+            state: GroupSender::new(GroupKind::State, &schema.state),
             yaml: yaml.as_str().into(),
             written: yaml,
             schema: Arc::new(schema),
@@ -195,9 +195,10 @@ impl<F> RobotCore<F> {
                 self.base.track_published(peer, track, schema);
             }
             Input::TrackUnpublished { peer, track } => self.base.track_unpublished(peer, track),
-            Input::Frame { peer, track, timestamp_us, payload } => {
-                self.on_frame(peer, track, timestamp_us, payload)
+            Input::Frame { peer, track, timestamp_us: Some(timestamp_us), payload } => {
+                self.on_frame(DataFrame { peer, track, timestamp_us, payload })
             }
+            Input::Frame { timestamp_us: None, .. } => {}
             Input::Packet { kind, from, payload } => self.base.on_packet(kind, from, payload),
             Input::RpcRequest(request) => self.on_rpc_request(request),
             Input::RpcResponse { id, result } => self.base.rpc_response(id, result),
@@ -209,7 +210,7 @@ impl<F> RobotCore<F> {
             }
             Input::Wake => self.base.on_wake(),
             Input::Schema { id, peer, name, result } => {
-                self.base.on_participant_schema(id, peer, name, result);
+                self.base.on_participant_schema(SchemaReply { id, peer, name, result });
             }
             // The robot receives no video.
             Input::VideoFrame { .. } => {}
@@ -226,11 +227,8 @@ impl<F> RobotCore<F> {
         let pack = Pack { values, only: group, timestamp_us, in_reply_to_us: None };
         for packed in self.state.pack(pack)? {
             self.base.metrics.bump_sent(DataStream::State);
-            self.base.out.push(Output::PushFrame {
-                track: track_name(GroupKind::State, &packed.group),
-                timestamp_us,
-                payload: packed.payload,
-            });
+            let track = packed.track.to_string();
+            self.base.out.push(Output::PushFrame { track, timestamp_us, payload: packed.payload });
         }
         Ok(std::mem::take(&mut self.base.out))
     }
@@ -335,16 +333,16 @@ impl<F> RobotCore<F> {
         );
     }
 
-    fn on_frame(&mut self, peer: &str, track: &str, timestamp_us: Option<u64>, payload: &[u8]) {
+    fn on_frame(&mut self, frame: DataFrame<'_>) {
+        let DataFrame { peer, track, timestamp_us, payload } = frame;
         let Some((GroupKind::Action, group)) = parse_track_name(track) else {
-            self.base.on_telemetry_frame(peer, timestamp_us, payload);
+            self.base.on_telemetry_frame(frame);
             return;
         };
         if self.base.roster.active_operator.as_deref() != Some(peer) {
             return;
         }
-        let (Some(group), Some(timestamp_us)) = (self.schema.action_group(group), timestamp_us)
-        else {
+        let Some(group) = self.schema.action_group(group) else {
             return;
         };
         let Ok((in_reply_to_ts_us, values)) = decode_action(&group.fields, payload) else {
@@ -386,7 +384,7 @@ impl<F> RobotCore<F> {
             id,
             from: from.to_string(),
             payload: payload.to_string(),
-            deadline_us: self.base.now_us.saturating_add(RPC_CALLER_ROSTER_WAIT_US),
+            deadline_us: self.base.now_us.saturating_add(PEER_WAIT_US),
         });
     }
 

@@ -23,7 +23,7 @@ import pytest
 
 from livekit.portal import Observer, RobotSchema, TimeSyncSource
 from livekit.portal import livekit_portal_ffi as ffi
-from livekit.portal._recording import Recorder, SessionInfo, _Converters
+from livekit.portal._recording import Recorder, SessionInfo
 
 
 class MemorySink:
@@ -79,13 +79,7 @@ class MemorySink:
 
 
 YAML = "version: 2\nstate:\n  - { name: j, dtype: f32 }  # joint\n"
-IDENTITY = _Converters(
-    state=lambda x: x,
-    action=lambda x: x,
-    keypoint=lambda x: x,
-    metrics=lambda: "m",
-    telemetry=lambda x: x,
-)
+WRAP = dict.fromkeys(("state", "action", "keypoint", "telemetry"), lambda x: x)
 SESSION = SessionInfo(
     session="room",
     identity="observer",
@@ -99,7 +93,7 @@ SESSION = SessionInfo(
 
 def _recorder(sink, **kwargs) -> Recorder:
     kwargs.setdefault("metrics_interval_s", None)
-    rec = Recorder(sink, IDENTITY, **kwargs)
+    rec = Recorder(sink, WRAP, lambda: "m", **kwargs)
     rec.start(SESSION)
     return rec
 
@@ -201,7 +195,7 @@ def test_a_failing_write_is_skipped_and_recording_continues(caplog):
 
 
 def test_a_failing_open_raises_and_starts_nothing():
-    rec = Recorder(MemorySink(fail_on="open"), IDENTITY)
+    rec = Recorder(MemorySink(fail_on="open"), WRAP, lambda: "m")
     with pytest.raises(RuntimeError, match="boom in open"):
         rec.start(SESSION)
 
@@ -269,4 +263,4 @@ def test_observer_records_one_sink_at_a_time():
 
 def test_max_queued_frames_must_be_positive():
     with pytest.raises(ValueError, match="at least 1"):
-        Recorder(MemorySink(), IDENTITY, max_queued_frames=0)
+        Recorder(MemorySink(), WRAP, lambda: "m", max_queued_frames=0)

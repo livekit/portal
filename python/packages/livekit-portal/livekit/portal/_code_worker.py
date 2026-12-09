@@ -67,25 +67,16 @@ def _png(rgb: bytes, width: int, height: int) -> bytes:
     )
 
 
-def _encode_image(rgb: bytes, width: int, height: int) -> tuple[str, bytes]:
+def _image_item(rgb: bytes, width: int, height: int, name: Optional[str], ts: Optional[int]) -> dict:
     try:
         from PIL import Image
     except ImportError:
-        return "image/png", _png(rgb, width, height)
-    buffer = io.BytesIO()
-    Image.frombytes("RGB", (width, height), rgb).save(buffer, format="JPEG", quality=80)
-    return "image/jpeg", buffer.getvalue()
-
-
-def _image_item(rgb: bytes, width: int, height: int, name: Optional[str], ts: Optional[int]) -> dict:
-    mime, data = _encode_image(rgb, width, height)
-    return {
-        "type": "image",
-        "name": name,
-        "ts": ts,
-        "mime": mime,
-        "data": base64.b64encode(data).decode("ascii"),
-    }
+        mime, data = "image/png", _png(rgb, width, height)
+    else:
+        buffer = io.BytesIO()
+        Image.frombytes("RGB", (width, height), rgb).save(buffer, format="JPEG", quality=80)
+        mime, data = "image/jpeg", buffer.getvalue()
+    return {"type": "image", "name": name, "ts": ts, "mime": mime, "data": base64.b64encode(data).decode("ascii")}
 
 
 def _plain(value: Any) -> Any:

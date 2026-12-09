@@ -71,43 +71,31 @@ export interface RpcOptions {
 }
 
 // The wasm core's shapes (js/wasm/src/core.rs, js.rs).
-interface JsFrame {
-  handle: number | null;
-  data: Uint8Array | null;
-  width: number;
-  height: number;
-  timestampUs: number;
-  source: VideoFrameData['source'];
-}
-interface JsRobot {
+/** `handle` names a browser `VideoFrame` in the `FrameStore`. */
+type JsFrame = VideoFrameData & { handle?: number };
+interface PeerInfo<S> {
   identity: string;
   yaml: string;
-  schema: SchemaJson;
+  schema: S;
   rpcTools: RpcToolSchema[];
 }
-interface JsParticipant {
-  identity: string;
-  role: 'operator' | 'observer';
-  yaml: string;
-  schema: ParticipantSchemaJson;
-  rpcTools: RpcToolSchema[];
-}
+type JsParticipant = PeerInfo<ParticipantSchemaJson> & { role: 'operator' | 'observer' };
 interface RpcResult {
   ok: string | null;
   error: { code: number; message: string; data: string | null } | null;
 }
 type CoreEvent =
-  | ({ kind: 'action' } & Action)
-  | ({ kind: 'state' } & State)
-  | ({ kind: 'telemetry' } & Telemetry)
-  | { kind: 'videoFrame'; track: string; frame: JsFrame }
-  | ({ kind: 'observation'; frames: Record<string, JsFrame> } & Omit<Observation, 'frames'>)
-  | ({ kind: 'keypoint' } & Keypoint)
+  | { kind: 'action'; data: Action }
+  | { kind: 'state'; data: State }
+  | { kind: 'telemetry'; data: Telemetry }
+  | { kind: 'videoFrame'; data: { track: string; frame: JsFrame } }
+  | { kind: 'observation'; data: Observation & { frames: Record<string, JsFrame> } }
+  | { kind: 'keypoint'; data: Keypoint }
   | { kind: 'timeSynced' }
-  | { kind: 'activeOperatorChanged'; identity: string | null }
-  | { kind: 'robotChanged'; robot: JsRobot | null }
-  | { kind: 'participantsChanged'; participants: JsParticipant[] }
-  | { kind: 'rpcResult'; id: number; result: RpcResult };
+  | { kind: 'activeOperatorChanged'; data: string | null }
+  | { kind: 'robotChanged'; data: PeerInfo<SchemaJson> | null }
+  | { kind: 'participantsChanged'; data: JsParticipant[] }
+  | { kind: 'rpcResult'; data: { id: number; result: RpcResult } };
 type Bytes = Uint8Array<ArrayBuffer>;
 type Output =
   | { type: 'defineSchema'; name: string; yaml: string }
@@ -150,8 +138,13 @@ const DEFAULT_TIMEOUT_MS = 10_000;
 
 let wasmReady: Promise<unknown> | undefined;
 let logLevel: string | undefined;
-const loadWasm = () => (wasmReady ??= init().then(() => logLevel && setWasmLogLevel(logLevel)));
-const wire = () => wireNames() as WireNames;
+/** Set once the wasm loads. */
+let wire: WireNames;
+const loadWasm = () =>
+  (wasmReady ??= init().then(() => {
+    wire = wireNames() as WireNames;
+    if (logLevel) setWasmLogLevel(logLevel);
+  }));
 
 /** Route Portal's logs at or above `level` to the console. Defaults to "warn"; safe to call any time. */
 export function setLogLevel(level: 'error' | 'warn' | 'info' | 'debug' | 'trace' | 'off'): void {
@@ -188,13 +181,22 @@ interface RemoteData {
 const key = (peer: string, track: string) => `${peer}\u0000${track}`;
 
 /** A peer whose declared RPCs can be called, or handed to an LLM as tools. */
-abstract class Callee {
+abstract class Callee<S> {
   readonly identity: string;
-  protected constructor(
-    protected readonly info: { identity: string; rpcTools: RpcToolSchema[] },
+  constructor(
+    protected readonly info: PeerInfo<S>,
     private readonly owner: Portal,
   ) {
     this.identity = info.identity;
+  }
+
+  getSchema(): S {
+    return this.info.schema;
+  }
+
+  /** The schema as stored, comments included, with its RPCs. */
+  getRawSchema(): string {
+    return this.info.yaml;
   }
 
   /**
@@ -213,33 +215,14 @@ abstract class Callee {
 }
 
 /** The robot, as an operator or observer sees it. */
-export class RobotParticipant extends Callee {
-  constructor(protected override readonly info: JsRobot, owner: Portal) {
-    super(info, owner);
-  }
-  getSchema(): SchemaJson {
-    return this.info.schema;
-  }
-  /** The schema as the robot wrote it, comments included, with its RPCs. */
-  getRawSchema(): string {
-    return this.info.yaml;
-  }
-}
+export class RobotParticipant extends Callee<SchemaJson> {}
 
-/** An operator or observer, as any other peer sees it. */
-export class Participant extends Callee {
+/** An operator or observer, as any other peer sees it. Its schema is empty if it could not be read. */
+export class Participant extends Callee<ParticipantSchemaJson> {
   readonly role: 'operator' | 'observer';
-  constructor(protected override readonly info: JsParticipant, owner: Portal) {
+  constructor(info: JsParticipant, owner: Portal) {
     super(info, owner);
     this.role = info.role;
-  }
-  /** Its `meta` and the RPCs it registered. Empty if its schema could not be read. */
-  getSchema(): ParticipantSchemaJson {
-    return this.info.schema;
-  }
-  /** The schema as Portal stored it for the participant. */
-  getRawSchema(): string {
-    return this.info.yaml;
   }
 }
 
@@ -301,7 +284,7 @@ export class Portal {
       this.listen(room, session);
       await room.connect(url, token);
       if (this.options.e2eeKey) await room.setE2EEEnabled(true);
-      if (this.role === 'robot') room.registerRpcMethod(wire().setActiveOperatorRpc, this.relayRpc);
+      if (this.role === 'robot') room.registerRpcMethod(wire.setActiveOperatorRpc, this.relayRpc);
       for (const [method, handler] of this.rpcHandlers) room.registerRpcMethod(method, handler);
       const lp = room.localParticipant;
       const out = core.connect({
@@ -336,7 +319,7 @@ export class Portal {
     this.session++;
     // With no room, only the events and replies are carried out.
     this.execute(this.core!.disconnect() as Output[]);
-    const notConnected: RpcResult = { ok: null, error: { code: wire().rpcNotConnected, message: 'not connected', data: null } };
+    const notConnected: RpcResult = { ok: null, error: { code: wire.rpcNotConnected, message: 'not connected', data: null } };
     this.opWaiters.forEach((resolve) => resolve(notConnected));
     this.opWaiters.clear();
     this.rpcWaiters.forEach((resolve) => resolve(notConnected));
@@ -514,7 +497,7 @@ export class Portal {
     const result = new Promise<RpcResult>((resolve) => this.opWaiters.set(id, resolve));
     this.execute(outputs);
     const r = await result;
-    if (r.error?.code === wire().rpcNoRobot) throw new Error('no robot in the room yet, or its schema has not arrived');
+    if (r.error?.code === wire.rpcNoRobot) throw new Error('no robot in the room yet, or its schema has not arrived');
     return unwrap(r);
   }
 
@@ -711,72 +694,60 @@ export class Portal {
   private dispatch(e: CoreEvent): void {
     const { cb, latest } = this;
     switch (e.kind) {
-      case 'action': {
-        const { kind: _, ...a } = e;
-        latest.actions.set(a.group, a);
-        cb.action?.(a);
+      case 'action':
+        latest.actions.set(e.data.group, e.data);
+        cb.action?.(e.data);
         break;
-      }
-      case 'state': {
-        const { kind: _, ...s } = e;
-        latest.states.set(s.group, s);
-        cb.state?.(s);
+      case 'state':
+        latest.states.set(e.data.group, e.data);
+        cb.state?.(e.data);
         break;
-      }
-      case 'telemetry': {
-        const { kind: _, ...t } = e;
-        latest.telemetry.set(t.sender, t);
-        cb.telemetry?.(t);
+      case 'telemetry':
+        latest.telemetry.set(e.data.sender, e.data);
+        cb.telemetry?.(e.data);
         break;
-      }
       case 'videoFrame': {
-        const frame = this.frame(e.frame);
-        latest.video.set(e.track, frame);
-        cb.video.get(e.track)?.(frame);
+        const { track } = e.data;
+        const frame = this.frame(e.data.frame);
+        latest.video.set(track, frame);
+        cb.video.get(track)?.(frame);
         break;
       }
       case 'observation': {
-        const frames = Object.fromEntries(Object.entries(e.frames).map(([k, f]) => [k, this.frame(f)]));
-        const o: Observation = { view: e.view, timestampUs: e.timestampUs, groups: e.groups, frames };
+        const o = e.data;
+        for (const k in o.frames) o.frames[k] = this.frame(o.frames[k]!);
         latest.observations.set(o.view, o);
         cb.views.get(o.view)?.(o);
         cb.observation?.(o);
         break;
       }
-      case 'keypoint': {
-        const { kind: _, ...k } = e;
-        cb.keypoint?.(k);
+      case 'keypoint':
+        cb.keypoint?.(e.data);
         break;
-      }
       // Only wakes `findRobotParticipant`.
       case 'timeSynced':
         break;
       case 'participantsChanged':
-        cb.participantsChanged?.(this.participantsOf(e.participants));
+        cb.participantsChanged?.(this.participantsOf(e.data));
         break;
       case 'activeOperatorChanged':
-        cb.activeOperatorChanged?.(e.identity);
+        cb.activeOperatorChanged?.(e.data);
         break;
-      case 'robotChanged': {
+      case 'robotChanged':
         this.latest = new Latest();
-        this.robot = e.robot ? new RobotParticipant(e.robot, this) : undefined;
+        this.robot = e.data ? new RobotParticipant(e.data, this) : undefined;
         cb.robotChanged?.(this.robot ?? null);
         break;
-      }
       case 'rpcResult':
-        this.opWaiters.get(e.id)?.(e.result);
-        this.opWaiters.delete(e.id);
+        this.opWaiters.get(e.data.id)?.(e.data.result);
+        this.opWaiters.delete(e.data.id);
         break;
     }
   }
 
-  private frame(f: JsFrame): VideoFrameData {
-    const { handle, data, ...rest } = f;
-    return {
-      ...rest,
-      ...(handle !== null && { frame: this.frames.get(handle) }),
-      ...(data !== null && { data }),
-    };
+  private frame({ handle, ...frame }: JsFrame): VideoFrameData {
+    if (handle !== undefined) frame.frame = this.frames.get(handle);
+    return frame;
   }
 
   private listen(room: Room, session: number): void {
@@ -841,10 +812,10 @@ export class Portal {
 
   /** Robot side: relays `set_active_operator` to the core and waits for its answer. */
   private relayRpc: RpcHandler = (data) => {
-    if (!this.live) return Promise.reject(new RpcError(wire().rpcNotConnected, 'robot not connected'));
+    if (!this.live) return Promise.reject(new RpcError(wire.rpcNotConnected, 'robot not connected'));
     const id = this.nextRpc++;
     const reply = new Promise<RpcResult>((resolve) => this.rpcWaiters.set(id, resolve));
-    const method = wire().setActiveOperatorRpc;
+    const method = wire.setActiveOperatorRpc;
     this.input({ type: 'rpcRequest', id, method, from: data.callerIdentity, payload: data.payload });
     return reply.then(unwrap);
   };

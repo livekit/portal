@@ -100,7 +100,7 @@ describe('wasm core', () => {
       schema: { version: 2, meta: { task: 'pick' }, rpcs: [] },
       rpcTools: [],
     };
-    expect(events(out)).toContainEqual({ kind: 'participantsChanged', participants: [op2Info] });
+    expect(events(out)).toContainEqual({ kind: 'participantsChanged', data: [op2Info] });
     expect(robot.participants()).toEqual([op2Info]);
   });
 
@@ -113,7 +113,7 @@ describe('wasm core', () => {
 
   it('hands the robot to the operator once its schema arrives', () => {
     const { op, out, define } = pair();
-    const robot = events(out).find((e) => e.kind === 'robotChanged')?.robot;
+    const robot = events(out).find((e) => e.kind === 'robotChanged')?.data;
     expect(robot).toMatchObject({ identity: 'robot', yaml: define.yaml, schema: { state: [{ name: 'arm', stall_behavior: 'drop' }] } });
     expect(define.yaml).toBe(ROBOT_SCHEMA);
     expect(robot.schema).not.toHaveProperty('role');
@@ -132,9 +132,7 @@ describe('wasm core', () => {
     const frame = { type: 'frame', peer: 'robot', track: push!.track, timestampUs: push!.timestampUs, payload: push!.payload };
     expect(events(op.step(frame, T0 + 1000) as Out[])).toContainEqual({
       kind: 'state',
-      group: 'arm',
-      values: { j1: 0.5, gripper: true },
-      timestampUs: T0,
+      data: { group: 'arm', values: { j1: 0.5, gripper: true }, timestampUs: T0 },
     });
   });
 
@@ -158,10 +156,7 @@ describe('wasm core', () => {
     expect(ofType(mark, 'sendPacket')[0]).toMatchObject({ topic: 'portal_keypoint', reliable: true, to: null });
     expect(events(deliver(mark, 'robot', op, T0))).toContainEqual({
       kind: 'keypoint',
-      type: 'recording',
-      payload: { task: 'pick' },
-      timestampUs: T0,
-      sender: 'robot',
+      data: { type: 'recording', payload: { task: 'pick' }, timestampUs: T0, sender: 'robot' },
     });
   });
 
@@ -171,7 +166,7 @@ describe('wasm core', () => {
     const [set] = ofType(outputs, 'setAttributes');
     expect(set).toEqual({ type: 'setAttributes', id: expect.any(Number), attributes: { 'lk.portal.active_operator': 'op' } });
     const done = robot.step({ type: 'presenceSet', id: set!.id, error: null }, T0) as Out[];
-    expect(events(done)).toContainEqual({ kind: 'rpcResult', id, result: { ok: '', error: null } });
+    expect(events(done)).toContainEqual({ kind: 'rpcResult', data: { id, result: { ok: '', error: null } } });
     expect(robot.activeOperator()).toBe('op');
     expect(wireNames()).toMatchObject({ setActiveOperatorRpc: 'portal.set_active_operator' });
   });
@@ -181,7 +176,7 @@ describe('wasm core', () => {
     const { id, outputs } = op.performRpc({ method: 'ping', payload: '{}', nowUs: T0 }) as { id: number; outputs: Out[] };
     expect(outputs).toContainEqual({ type: 'rpc', id, to: 'robot', method: 'ping', payload: '{}', timeoutMs: null });
     const answer = op.step({ type: 'rpcResponse', id, result: { ok: 'pong', error: null } }, T0) as Out[];
-    expect(events(answer)).toContainEqual({ kind: 'rpcResult', id, result: { ok: 'pong', error: null } });
+    expect(events(answer)).toContainEqual({ kind: 'rpcResult', data: { id, result: { ok: 'pong', error: null } } });
   });
 
   it('hands over the RPCs a peer declared as tool schemas', () => {
@@ -192,7 +187,7 @@ describe('wasm core', () => {
     const out = op.connect({ localIdentity: 'op', localAttributes: {}, peers: [{ identity: 'robot', attributes: robot.connectAttributes() }], nowUs: T0 }) as Out[];
     const [fetch] = ofType(out, 'fetchSchema');
     const got = op.step({ type: 'schema', id: fetch!.id, peer: 'robot', name: fetch!.name, yaml: define!.yaml }, T0) as Out[];
-    const found = events(got).find((e) => e.kind === 'robotChanged')?.robot;
+    const found = events(got).find((e) => e.kind === 'robotChanged')?.data;
     expect(found.rpcTools).toEqual([{ name: 'home', description: 'Go home.', parameters: { type: 'object' } }]);
     expect(found.schema.rpcs).toEqual([{ name: 'home', description: 'Go home.', params: { type: 'object' }, timeout: 1.5 }]);
     // A call without a timeout waits the one the robot declared.

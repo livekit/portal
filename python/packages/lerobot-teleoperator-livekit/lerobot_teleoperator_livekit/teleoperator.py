@@ -14,9 +14,7 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
-import threading
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -26,7 +24,7 @@ from lerobot.teleoperators.teleoperator import Teleoperator
 
 from livekit.portal import Robot as PortalRobot, RobotSchema
 
-from ._utils import split_observation_features
+from ._utils import BackgroundLoop, split_observation_features
 
 logger = logging.getLogger(__name__)
 
@@ -153,8 +151,7 @@ class LiveKitTeleoperator(Teleoperator):
             self._feedback_features[name] = (video.height, video.width, 3) if video.width else ()
 
         self._portal: PortalRobot | None = None
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._loop_thread: threading.Thread | None = None
+        self._loop: BackgroundLoop | None = None
         self._connected = False
 
     @property
@@ -194,19 +191,7 @@ class LiveKitTeleoperator(Teleoperator):
                 " calling connect()."
             )
 
-        self._loop = asyncio.new_event_loop()
-        started = threading.Event()
-
-        def _runner() -> None:
-            asyncio.set_event_loop(self._loop)
-            started.set()
-            self._loop.run_forever()
-
-        self._loop_thread = threading.Thread(
-            target=_runner, name="livekit-portal-loop", daemon=True
-        )
-        self._loop_thread.start()
-        started.wait()
+        self._loop = BackgroundLoop()
         try:
             self._portal = PortalRobot(self._schema_source)
             for method, handler in self._rpc_handlers.items():
@@ -225,9 +210,7 @@ class LiveKitTeleoperator(Teleoperator):
             if self._portal is not None:
                 self._run(self._portal.disconnect())
         finally:
-            if self._portal is not None:
-                self._portal.close()
-                self._portal = None
+            self._portal = None
             self._stop_loop()
             self._connected = False
 
@@ -268,17 +251,11 @@ class LiveKitTeleoperator(Teleoperator):
             if skipped:
                 logger.debug("send_feedback: skipped %d unknown key(s): %s", len(skipped), skipped)
 
-
     def _stop_loop(self) -> None:
-        if self._loop is None:
-            return
-        self._loop.call_soon_threadsafe(self._loop.stop)
-        if self._loop_thread is not None:
-            self._loop_thread.join(timeout=5.0)
-        self._loop.close()
-        self._loop = None
-        self._loop_thread = None
+        if self._loop is not None:
+            self._loop.stop()
+            self._loop = None
 
     def _run(self, coro):
         assert self._loop is not None, "background loop not started"
-        return asyncio.run_coroutine_threadsafe(coro, self._loop).result()
+        return self._loop.run(coro)

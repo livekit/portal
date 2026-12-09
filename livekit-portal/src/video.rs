@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -28,8 +27,7 @@ use livekit::webrtc::prelude::{
 use livekit::webrtc::video_frame::FrameMetadata;
 use livekit::webrtc::video_source::native::NativeVideoSource;
 use livekit::webrtc::video_stream::native::NativeVideoStream;
-use parking_lot::Mutex;
-use tokio::sync::Notify;
+use tokio::sync::broadcast::{self, error::RecvError};
 
 use livekit_portal_core::error::{PortalError, PortalResult};
 use livekit_portal_core::metrics::TrackMetrics;
@@ -140,67 +138,6 @@ const RECV_CHANNEL_CAPACITY: usize = 8;
 
 const RECV_DROP_WARN_INTERVAL: Duration = Duration::from_secs(5);
 
-// The drain task must never block on downstream work (user callbacks, the
-// core), or libwebrtc's native receive queue overflows and drops frames in
-// bulk. It pushes here without blocking; when the consumer falls behind, the
-// oldest queued frame is dropped.
-struct FrameChannel {
-    inner: Mutex<FrameChannelState>,
-    notify: Notify,
-    capacity: usize,
-}
-
-struct FrameChannelState {
-    queue: VecDeque<VideoFrameData>,
-    closed: bool,
-}
-
-impl FrameChannel {
-    fn new(capacity: usize) -> Self {
-        Self {
-            inner: Mutex::new(FrameChannelState { queue: VecDeque::new(), closed: false }),
-            notify: Notify::new(),
-            capacity,
-        }
-    }
-
-    // Returns `true` when the oldest frame was dropped to make room.
-    fn push(&self, frame: VideoFrameData) -> bool {
-        let dropped = {
-            let mut st = self.inner.lock();
-            let dropped = st.queue.len() >= self.capacity && st.queue.pop_front().is_some();
-            st.queue.push_back(frame);
-            dropped
-        };
-        self.notify.notify_one();
-        dropped
-    }
-
-    fn close(&self) {
-        self.inner.lock().closed = true;
-        self.notify.notify_one();
-    }
-
-    // `None` once the channel is closed and drained.
-    async fn recv(&self) -> Option<VideoFrameData> {
-        loop {
-            // Interest is registered before the check, so a `push` racing
-            // between the check and the await is not missed.
-            let notified = self.notify.notified();
-            {
-                let mut st = self.inner.lock();
-                if let Some(frame) = st.queue.pop_front() {
-                    return Some(frame);
-                }
-                if st.closed {
-                    return None;
-                }
-            }
-            notified.await;
-        }
-    }
-}
-
 pub(crate) struct VideoReceiverOptions {
     /// Who publishes it.
     pub peer: String,
@@ -216,84 +153,115 @@ pub(crate) struct VideoReceiver {
 }
 
 impl VideoReceiver {
+    // The drain task must never block on downstream work (user callbacks, the core), or
+    // libwebrtc's native receive queue overflows and drops frames in bulk. A broadcast
+    // channel never blocks the sender: a lagging receiver loses the oldest frames.
     pub fn spawn(options: VideoReceiverOptions) -> Self {
         let VideoReceiverOptions { peer, name, stream, shared, metrics } = options;
-        let channel = Arc::new(FrameChannel::new(RECV_CHANNEL_CAPACITY));
-
-        let drain_channel = channel.clone();
-        let drain_shared = shared.clone();
-        let (drain_peer, drain_name) = (peer.clone(), name.clone());
-        let session = shared.sinks.session();
-        let drain_handle = tokio::spawn(async move {
-            let mut stream = stream;
-            let mut dropped_total: u64 = 0;
-            let mut last_warn: Option<Instant> = None;
-            let mut untimed_total: u64 = 0;
-            let mut last_untimed_warn: Option<Instant> = None;
-            while let Some(frame) = stream.next().await {
-                // Frames decoded before the SDK attaches its trailer handler
-                // arrive without a user_timestamp, as do frames from publishers
-                // that never enable it. They are skipped rather than stamped
-                // with a made-up time.
-                let Some(timestamp_us) =
-                    frame.frame_metadata.as_ref().and_then(|m| m.user_timestamp)
-                else {
-                    untimed_total += 1;
-                    // The first frame routinely races the trailer handler;
-                    // only repeated skips point at the sender.
-                    if untimed_total == 1 {
-                        log::debug!("[missing-timestamp] '{drain_name}' skipped first frame");
+        let (frames, mut queued) = broadcast::channel(RECV_CHANNEL_CAPACITY);
+        let drain = Drain {
+            session: shared.sinks.session(),
+            stream,
+            frames,
+            shared: shared.clone(),
+            peer: peer.clone(),
+            name: name.clone(),
+            metrics,
+            untimed: Tally::default(),
+        };
+        let process = tokio::spawn(async move {
+            let mut dropped = Tally::default();
+            loop {
+                let frame = match queued.recv().await {
+                    Ok(frame) => frame,
+                    Err(RecvError::Lagged(skipped)) => {
+                        if let Some(total) = dropped.count(skipped) {
+                            log::warn!(
+                                "[recv-overflow] '{name}' frame processing is behind; dropped \
+                                 {total} frame(s) so far to keep the receive loop draining. A \
+                                 slow on-frame or on-observation callback is the usual cause."
+                            );
+                        }
                         continue;
                     }
-                    let now = Instant::now();
-                    if last_untimed_warn
-                        .is_none_or(|t| now.duration_since(t) >= RECV_DROP_WARN_INTERVAL)
-                    {
-                        log::warn!(
-                            "[missing-timestamp] '{drain_name}' skipped {untimed_total} frame(s) \
-                             with no user_timestamp; the sender must enable \
-                             FrameMetadataFeatures.user_timestamp"
-                        );
-                        last_untimed_warn = Some(now);
-                    }
-                    continue;
+                    Err(RecvError::Closed) => return,
                 };
-                let frame_data = convert_frame(&frame, timestamp_us);
-
-                metrics.record_received(timestamp_us, anchored_now_us());
-
-                // Ahead of the core, which may be behind on callbacks, so the same check
-                // as the core's: a camera is the robot's track, not one named like it.
-                if drain_shared.sinks.is_camera(&drain_peer, &drain_name) {
-                    drain_shared.sinks.keep_video_frame(session, &drain_name, frame_data.clone());
-                }
-
-                if drain_channel.push(frame_data) {
-                    dropped_total += 1;
-                    let now = Instant::now();
-                    let should_warn =
-                        last_warn.is_none_or(|t| now.duration_since(t) >= RECV_DROP_WARN_INTERVAL);
-                    if should_warn {
-                        log::warn!(
-                            "[recv-overflow] '{drain_name}' frame processing is behind; dropped \
-                             {dropped_total} frame(s) so far to keep the receive loop \
-                             draining. A slow on-frame or on-observation callback is the \
-                             usual cause."
-                        );
-                        last_warn = Some(now);
-                    }
-                }
-            }
-            drain_channel.close();
-        });
-
-        let process_handle = tokio::spawn(async move {
-            while let Some(frame) = channel.recv().await {
                 shared.step(Input::VideoFrame { peer: &peer, track: &name, frame });
             }
         });
+        Self { _drain: AbortOnDrop(tokio::spawn(drain.run())), _process: AbortOnDrop(process) }
+    }
+}
 
-        Self { _drain: AbortOnDrop(drain_handle), _process: AbortOnDrop(process_handle) }
+/// Counts skipped frames, and says when to warn: at most every `RECV_DROP_WARN_INTERVAL`.
+#[derive(Default)]
+struct Tally {
+    total: u64,
+    warned_at: Option<Instant>,
+}
+
+impl Tally {
+    fn count(&mut self, skipped: u64) -> Option<u64> {
+        self.total += skipped;
+        let now = Instant::now();
+        if self.warned_at.is_some_and(|t| now.duration_since(t) < RECV_DROP_WARN_INTERVAL) {
+            return None;
+        }
+        self.warned_at = Some(now);
+        Some(self.total)
+    }
+}
+
+struct Drain {
+    session: u64,
+    stream: NativeVideoStream,
+    frames: broadcast::Sender<VideoFrameData>,
+    shared: Arc<Shared>,
+    peer: String,
+    name: String,
+    metrics: Arc<TrackMetrics>,
+    untimed: Tally,
+}
+
+impl Drain {
+    async fn run(mut self) {
+        while let Some(frame) = self.stream.next().await {
+            // Frames decoded before the SDK attaches its trailer handler, or from a publisher
+            // that never enables it, have no user_timestamp; they are skipped, not stamped.
+            let Some(timestamp_us) = frame.frame_metadata.as_ref().and_then(|m| m.user_timestamp)
+            else {
+                self.skip_untimed();
+                continue;
+            };
+            let frame = convert_frame(&frame, timestamp_us);
+            self.metrics.record_received(timestamp_us, anchored_now_us());
+            // Ahead of the core, which may be behind on callbacks, so the same check
+            // as the core's: a camera is the robot's track, not one named like it.
+            let sinks = &self.shared.sinks;
+            if sinks.is_camera(&self.peer, &self.name) {
+                sinks.keep_video_frame(self.session, &self.name, frame.clone());
+            }
+            // Fails only once the receiving task is gone.
+            let _ = self.frames.send(frame);
+        }
+    }
+
+    fn skip_untimed(&mut self) {
+        let name = &self.name;
+        // The first frame routinely races the trailer handler; only repeated skips point at
+        // the sender.
+        if self.untimed.total == 0 {
+            self.untimed.total = 1;
+            log::debug!("[missing-timestamp] '{name}' skipped first frame");
+            return;
+        }
+        let Some(total) = self.untimed.count(1) else {
+            return;
+        };
+        log::warn!(
+            "[missing-timestamp] '{name}' skipped {total} frame(s) with no user_timestamp; \
+             the sender must enable FrameMetadataFeatures.user_timestamp"
+        );
     }
 }
 
@@ -355,57 +323,5 @@ fn rgb_to_i420(src: &[u8], width: u32, height: u32, buffer: &mut I420Buffer) {
             width as i32,
             height as i32,
         );
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn frame(ts: u64) -> VideoFrameData {
-        VideoFrameData {
-            width: 2,
-            height: 2,
-            data: Bytes::from_static(&[0u8; 12]),
-            timestamp_us: ts,
-            source: Source::Live,
-        }
-    }
-
-    #[tokio::test]
-    async fn channel_drops_oldest_when_full() {
-        let ch = FrameChannel::new(2);
-        assert!(!ch.push(frame(1)));
-        assert!(!ch.push(frame(2)));
-        assert!(ch.push(frame(3)));
-        assert_eq!(ch.recv().await.unwrap().timestamp_us, 2);
-        assert_eq!(ch.recv().await.unwrap().timestamp_us, 3);
-    }
-
-    #[tokio::test]
-    async fn channel_close_drains_then_ends() {
-        let ch = FrameChannel::new(4);
-        ch.push(frame(1));
-        ch.close();
-        assert_eq!(ch.recv().await.unwrap().timestamp_us, 1);
-        assert!(ch.recv().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn channel_recv_wakes_on_push() {
-        let ch = Arc::new(FrameChannel::new(4));
-        let producer = ch.clone();
-        let handle = tokio::spawn(async move { producer.push(frame(42)) });
-        assert_eq!(ch.recv().await.unwrap().timestamp_us, 42);
-        handle.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn channel_recv_wakes_on_close() {
-        let ch = Arc::new(FrameChannel::new(4));
-        let closer = ch.clone();
-        let handle = tokio::spawn(async move { closer.close() });
-        assert!(ch.recv().await.is_none());
-        handle.await.unwrap();
     }
 }

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use livekit_portal_core::io::{RPC_NO_ROBOT, RPC_NOT_CONNECTED};
@@ -52,21 +53,23 @@ struct Init {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 struct JsOptions {
-    time_sync_source: Option<JsTimeSyncSource>,
-    action_subscription: Option<JsActionSubscription>,
+    time_sync_source: JsTimeSyncSource,
+    action_subscription: JsActionSubscription,
     meta: Meta,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 enum JsTimeSyncSource {
+    #[default]
     Portal,
     System,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 enum JsActionSubscription {
+    #[default]
     None,
     Active,
     All,
@@ -76,13 +79,13 @@ impl From<JsOptions> for Options {
     fn from(o: JsOptions) -> Self {
         Options {
             time_sync_source: match o.time_sync_source {
-                Some(JsTimeSyncSource::System) => TimeSyncSource::System,
-                Some(JsTimeSyncSource::Portal) | None => TimeSyncSource::Portal,
+                JsTimeSyncSource::Portal => TimeSyncSource::Portal,
+                JsTimeSyncSource::System => TimeSyncSource::System,
             },
             action_subscription: match o.action_subscription {
-                Some(JsActionSubscription::Active) => ActionSubscription::Active,
-                Some(JsActionSubscription::All) => ActionSubscription::All,
-                Some(JsActionSubscription::None) | None => ActionSubscription::None,
+                JsActionSubscription::None => ActionSubscription::None,
+                JsActionSubscription::Active => ActionSubscription::Active,
+                JsActionSubscription::All => ActionSubscription::All,
             },
             meta: o.meta,
             ..Options::default()
@@ -219,7 +222,7 @@ struct RpcInput {
 
 #[derive(Serialize)]
 struct OwnSchema {
-    yaml: String,
+    yaml: Arc<str>,
     schema: serde_json::Value,
 }
 
@@ -474,16 +477,14 @@ impl Core {
 
     #[wasm_bindgen(js_name = ownSchema)]
     pub fn own_schema(&self) -> Result<JsValue, JsError> {
-        let own = match &self.inner {
-            PortalCore::Robot(robot) => {
-                OwnSchema { yaml: robot.yaml().to_string(), schema: robot.schema().to_json() }
-            }
+        let (yaml, schema) = match &self.inner {
+            PortalCore::Robot(robot) => (robot.yaml().clone(), robot.schema().to_json()),
             PortalCore::Remote(remote) => {
                 let (yaml, schema) = remote.own_schema();
-                OwnSchema { yaml: yaml.to_string(), schema: schema.to_json() }
+                (yaml, schema.to_json())
             }
         };
-        js::to_value(&own)
+        js::to_value(&OwnSchema { yaml, schema })
     }
 
     /// Before the first `connect`: the RPC is added to the schema this peer stores.

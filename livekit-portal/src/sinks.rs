@@ -54,6 +54,23 @@ fn fire<A: ?Sized>(callback: &Shared<A>, arg: &A, what: &str) {
     }
 }
 
+/// A record kept in a `Latest`, by the key it carries.
+pub(crate) trait Keyed {
+    fn key(&self) -> &str;
+}
+
+macro_rules! keyed {
+    ($($record:ty => $field:ident),+) => {
+        $(impl Keyed for $record {
+            fn key(&self) -> &str {
+                &self.$field
+            }
+        })+
+    };
+}
+
+keyed!(Action => group, State => group, Telemetry => sender, Observation => view);
+
 pub(crate) struct Latest<R> {
     pub callback: Callback<R>,
     latest: Mutex<HashMap<String, R>>,
@@ -65,14 +82,14 @@ impl<R> Default for Latest<R> {
     }
 }
 
-impl<R: Clone> Latest<R> {
+impl<R: Keyed + Clone> Latest<R> {
     /// `current` is asked under the lock `clear` takes, so a record from before a clear is
     /// never stored after it.
-    fn deliver(&self, key: &str, record: R, what: &str, current: impl Fn() -> bool) {
+    fn deliver(&self, record: R, what: &str, current: impl Fn() -> bool) {
         self.callback.fire(&record, what);
         let mut latest = self.latest.lock();
         if current() {
-            latest.insert(key.to_string(), record);
+            replace(&mut latest, record);
         }
     }
 
@@ -89,8 +106,18 @@ impl<R: Clone> Latest<R> {
     }
 }
 
+/// Allocates the key only the first time it is seen.
+fn replace<R: Keyed>(map: &mut HashMap<String, R>, record: R) {
+    if let Some(slot) = map.get_mut(record.key()) {
+        *slot = record;
+        return;
+    }
+    map.insert(record.key().to_string(), record);
+}
+
 pub(crate) type Participants = Vec<Arc<ParticipantInfo>>;
 
+#[derive(Default)]
 pub(crate) struct Sinks {
     pub action_by_group: Latest<Action>,
     pub state_by_group: Latest<State>,
@@ -112,27 +139,6 @@ pub(crate) struct Sinks {
     session: AtomicU64,
 }
 
-impl Default for Sinks {
-    fn default() -> Self {
-        Self {
-            action_by_group: Latest::default(),
-            state_by_group: Latest::default(),
-            telemetry_by_sender: Latest::default(),
-            observation_by_view: Latest::default(),
-            view_callbacks: Mutex::new(HashMap::new()),
-            video_latest: Mutex::new(HashMap::new()),
-            video_callbacks: Mutex::new(HashMap::new()),
-            keypoint: Callback::default(),
-            active_operator_changed: Callback::default(),
-            robot_changed: Callback::default(),
-            participants_changed: Callback::default(),
-            robot: watch::channel(None).0,
-            participants: watch::channel(Vec::new()).0,
-            session: AtomicU64::new(0),
-        }
-    }
-}
-
 impl Sinks {
     pub fn is_camera(&self, peer: &str, track: &str) -> bool {
         matches!(&*self.robot.borrow(), Some(robot)
@@ -151,8 +157,14 @@ impl Sinks {
 
     pub fn keep_video_frame(&self, session: u64, track: &str, frame: VideoFrameData) {
         let mut latest = self.video_latest.lock();
-        if self.session() == session {
-            latest.insert(track.to_string(), frame);
+        if self.session() != session {
+            return;
+        }
+        match latest.get_mut(track) {
+            Some(slot) => *slot = frame,
+            None => {
+                latest.insert(track.to_string(), frame);
+            }
         }
     }
 
@@ -175,25 +187,17 @@ impl Sinks {
     pub fn dispatch(&self, event: Event<VideoFrameData>, session: u64) {
         let current = || self.session() == session;
         match event {
-            Event::Action(action) => {
-                let group = action.group.clone();
-                self.action_by_group.deliver(&group, action, "action", current);
-            }
-            Event::State(state) => {
-                let group = state.group.clone();
-                self.state_by_group.deliver(&group, state, "state", current);
-            }
+            Event::Action(action) => self.action_by_group.deliver(action, "action", current),
+            Event::State(state) => self.state_by_group.deliver(state, "state", current),
             Event::Telemetry(telemetry) => {
-                let sender = telemetry.sender.clone();
-                self.telemetry_by_sender.deliver(&sender, telemetry, "telemetry", current);
+                self.telemetry_by_sender.deliver(telemetry, "telemetry", current)
             }
             Event::Observation(observation) => {
-                let view = observation.view.clone();
-                let callback = self.view_callbacks.lock().get(&view).cloned();
+                let callback = self.view_callbacks.lock().get(&observation.view).cloned();
                 if let Some(callback) = callback {
                     fire(&callback, &observation, "observation");
                 }
-                self.observation_by_view.deliver(&view, observation, "observation", current);
+                self.observation_by_view.deliver(observation, "observation", current);
             }
             Event::VideoFrame { track, frame } => {
                 let callback = self.video_callbacks.lock().get(&track).cloned();

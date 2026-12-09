@@ -326,8 +326,8 @@ class CodeEnvironment:
         except asyncio.TimeoutError:
             process.kill()
             await process.wait()
-        reader, self._reader, self._identity = self._reader, None, None
-        self._robot_schema = None
+        reader, self._reader = self._reader, None
+        self._identity = self._robot_schema = None
         if reader is not None:
             await reader
 
@@ -440,13 +440,13 @@ class CodeEnvironment:
     async def call_tool(self, name: str, arguments: Optional[Dict[str, Any]] = None) -> RunResult:
         """Run one of the four tools by name."""
         arguments = arguments or {}
-        wait_s = 30.0 if arguments.get("wait_s") is None else float(arguments["wait_s"])
         if name == "get_robot_schema":
             return RunResult([Output("text", self.get_robot_schema())], self._running)
         if name == "run_code":
             return await self.run_code(arguments["code"], _RELEASE_S)
         if name == "get_outputs":
-            return await self.get_outputs(wait_s)
+            wait_s = arguments.get("wait_s")
+            return await self.get_outputs(30.0 if wait_s is None else float(wait_s))
         if name == "interrupt":
             return await self.interrupt()
         raise ValueError(f"no tool '{name}'; the tools are: {[s['name'] for s in TOOL_SCHEMAS]}")

@@ -19,7 +19,8 @@ import { beforeAll, describe, expect, it } from 'vitest';
 
 import { Core, initSync } from './generated/livekit_portal_wasm';
 import { Observer, Operator, type Participant, Portal, Robot, RobotParticipant } from './portal';
-import type { RpcMethod } from './types';
+import type { FrameStore } from './frames';
+import type { Observation, RpcMethod } from './types';
 
 const SCHEMA = 'version: 2\n# the arm\nstate:\n  - { name: j1, dtype: f32 }';
 const PARAMS = { type: 'object', properties: { x: { type: 'number' } }, required: ['x'] };
@@ -200,6 +201,20 @@ describe('participants', () => {
     arrive(robot, join(new Operator({ meta: { v: 1 } }), 'op'));
     step(robot, { type: 'peerLeft', peer: 'op' });
     expect(seen).toEqual([['op:operator:{"v":1}'], []]);
+  });
+
+  it("hands a camera frame over as the browser frame its handle names", () => {
+    const op = new Operator();
+    join(op, 'op');
+    arrive(op, join(new Robot(`${SCHEMA}\nvideos:\n  - { name: cam, codec: h264, rate: 30 }\nviews:\n  - { name: cams, rate: 30, include: [cam] }`), 'r1'));
+    const browserFrame = {} as VideoFrame;
+    const handle = (op as unknown as { frames: FrameStore }).frames.add('r1\u0000cam', browserFrame);
+    const seen: Observation[] = [];
+    op.onObservation((o) => seen.push(o));
+    step(op, { type: 'videoFrame', peer: 'r1', track: 'cam', handle, width: 4, height: 2, timestampUs: T0 });
+    const expected = { width: 4, height: 2, timestampUs: T0, source: 'live', frame: browserFrame };
+    expect(op.getVideoFrame('cam')).toStrictEqual(expected);
+    expect(seen.map((o) => o.frames.cam)).toStrictEqual([expected]);
   });
 
   it('hands the robot to onRobotChanged as a participant, and undefined when it leaves', () => {

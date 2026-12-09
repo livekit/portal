@@ -127,21 +127,14 @@ def _bare_schema(hint: Any, seen: Tuple[Any, ...]) -> Dict[str, Any]:
         if hint in seen:
             raise UnsupportedType(hint)
         fields, required = _fields(hint)
+        defaults = {f.name: f.default for f in dataclasses.fields(hint)} if dataclasses.is_dataclass(hint) else {}
         properties = {}
         for key, field_hint in fields.items():
             properties[key] = type_schema(field_hint, seen + (hint,))
-            default = _field_default(hint, key)
-            if default is not dataclasses.MISSING:
-                properties[key]["default"] = to_json_value(default)
+            if defaults.get(key, dataclasses.MISSING) is not dataclasses.MISSING:
+                properties[key]["default"] = to_json_value(defaults[key])
         return _object_schema(properties, [k for k in fields if k in required])
     raise UnsupportedType(hint)
-
-
-def _field_default(cls: Any, key: str) -> Any:
-    if not dataclasses.is_dataclass(cls):
-        return dataclasses.MISSING
-    field = next(f for f in dataclasses.fields(cls) if f.name == key)
-    return field.default
 
 
 def _describe(hint: Any) -> str:
@@ -165,8 +158,8 @@ def check(value: Any, hint: Any, path: str) -> Any:
         return None if value is None else check(value, inner, path)
     wrong = InvalidArguments(f"`{path}` must be {_describe(hint)}")
     origin, args = typing.get_origin(hint), typing.get_args(hint)
-    if hint is bool:
-        if type(value) is not bool:
+    if hint is bool or hint is str:
+        if type(value) is not hint:
             raise wrong
         return value
     if hint is int:
@@ -180,10 +173,6 @@ def check(value: Any, hint: Any, path: str) -> Any:
         if type(value) not in (int, float):
             raise wrong
         return float(value)
-    if hint is str:
-        if not isinstance(value, str):
-            raise wrong
-        return value
     if origin is Literal:
         if not any(value == a and type(value) is type(a) for a in args):
             raise wrong

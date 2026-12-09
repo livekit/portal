@@ -16,11 +16,9 @@
 //!
 //!   * `Portal` is one object for all three roles; the host language splits
 //!     it into `Robot`, `Operator` and `Observer`.
-//!   * Values cross as `f64` by field name and are typed from the schema,
-//!     here on the way in and in the host on the way out.
+//!   * Values cross as a `Value` (bool, int or float) by field name, and are
+//!     typed from the schema in the core.
 //!   * A schema crosses as text: the yaml, and its parsed form as JSON.
-
-#![recursion_limit = "256"]
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -52,6 +50,31 @@ macro_rules! mirror_enum {
         impl From<$core> for $name {
             fn from(value: $core) -> Self {
                 match value { $(<$core>::$variant => $name::$variant),+ }
+            }
+        }
+    };
+}
+
+/// A record with the same fields as its core type, each converted with `From` both ways.
+macro_rules! mirror_record {
+    ($(#[$meta:meta])* $name:ident <= $core:path {
+        $($(#[$fmeta:meta])* $field:ident: $ty:ty),+ $(,)?
+    }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, uniffi::Record)]
+        pub struct $name { $($(#[$fmeta])* pub $field: $ty),+ }
+
+        impl From<$core> for $name {
+            fn from(value: $core) -> Self {
+                let $core { $($field),+ } = value;
+                Self { $($field: $field.into()),+ }
+            }
+        }
+
+        impl From<$name> for $core {
+            fn from(value: $name) -> Self {
+                let $name { $($field),+ } = value;
+                Self { $($field: $field.into()),+ }
             }
         }
     };
@@ -340,23 +363,18 @@ impl From<&core::Keypoint> for Keypoint {
     }
 }
 
-/// Which state groups and cameras an observation holds, and how often one
-/// is built.
-#[derive(Debug, Clone, uniffi::Record)]
-pub struct View {
-    pub name: String,
-    pub rate: f64,
-    pub include: Vec<String>,
-    /// The entry of `include` that times the observations. `None` is the
-    /// first state group, or the first camera in a view of cameras.
-    pub tick: Option<String>,
-}
-
-impl From<core::View> for View {
-    fn from(v: core::View) -> Self {
-        Self { name: v.name, rate: v.rate, include: v.include, tick: v.tick }
+mirror_record!(
+    /// Which state groups and cameras an observation holds, and how often one
+    /// is built.
+    View <= core::View {
+        name: String,
+        rate: f64,
+        include: Vec<String>,
+        /// The entry of `include` that times the observations. `None` is the
+        /// first state group, or the first camera in a view of cameras.
+        tick: Option<String>,
     }
-}
+);
 
 /// A peer's own schema.
 #[derive(Debug, Clone, uniffi::Record)]
@@ -416,120 +434,69 @@ fn participant_infos(participants: &[core::Participant]) -> Vec<ParticipantInfo>
     participants.iter().map(Into::into).collect()
 }
 
-#[derive(Debug, Clone, Default, uniffi::Record)]
-pub struct SyncMetrics {
-    pub observations_emitted: u64,
+mirror_record!(SyncMetrics <= core::SyncMetrics {
+    observations_emitted: u64,
     /// Observations that carried at least one held sample.
-    pub held_observations_emitted: u64,
-    pub observations_dropped: u64,
-    pub frames_omitted: HashMap<String, u64>,
+    held_observations_emitted: u64,
+    observations_dropped: u64,
+    frames_omitted: HashMap<String, u64>,
     /// Age of the oldest sample in an observation, relative to it.
-    pub sample_age_us_p50: Option<u64>,
-    pub sample_age_us_p95: Option<u64>,
-}
+    sample_age_us_p50: Option<u64>,
+    sample_age_us_p95: Option<u64>,
+});
 
-#[derive(Debug, Clone, Default, uniffi::Record)]
-pub struct TransportMetrics {
-    pub frames_sent: HashMap<String, u64>,
-    pub frames_received: HashMap<String, u64>,
-    pub states_sent: u64,
-    pub states_received: u64,
-    pub actions_sent: u64,
-    pub actions_received: u64,
-    pub actions_dropped_stale: u64,
-    pub telemetry_sent: u64,
-    pub telemetry_received: u64,
-    pub frame_jitter_us: HashMap<String, u64>,
-    pub state_jitter_us: u64,
-    pub action_jitter_us: u64,
-}
+mirror_record!(TransportMetrics <= core::TransportMetrics {
+    frames_sent: HashMap<String, u64>,
+    frames_received: HashMap<String, u64>,
+    states_sent: u64,
+    states_received: u64,
+    actions_sent: u64,
+    actions_received: u64,
+    actions_dropped_stale: u64,
+    telemetry_sent: u64,
+    telemetry_received: u64,
+    frame_jitter_us: HashMap<String, u64>,
+    state_jitter_us: u64,
+    action_jitter_us: u64,
+});
 
-#[derive(Debug, Clone, Default, uniffi::Record)]
-pub struct PolicyMetrics {
-    pub e2e_us_p50: Option<u64>,
-    pub e2e_us_p95: Option<u64>,
-    pub correlated_received: u64,
-}
+mirror_record!(PolicyMetrics <= core::PolicyMetrics {
+    e2e_us_p50: Option<u64>,
+    e2e_us_p95: Option<u64>,
+    correlated_received: u64,
+});
 
-#[derive(Debug, Clone, Default, uniffi::Record)]
-pub struct RttMetrics {
-    pub rtt_us_last: Option<u64>,
-    pub rtt_us_mean: Option<u64>,
-    pub rtt_us_p95: Option<u64>,
-    pub pings_sent: u64,
-    pub pongs_received: u64,
-}
+mirror_record!(RttMetrics <= core::RttMetrics {
+    rtt_us_last: Option<u64>,
+    rtt_us_mean: Option<u64>,
+    rtt_us_p95: Option<u64>,
+    pings_sent: u64,
+    pongs_received: u64,
+});
 
-/// Clock sync with the robot.
-#[derive(Debug, Clone, uniffi::Record)]
-pub struct TimeSyncMetrics {
-    pub source: TimeSyncSource,
-    pub synced: bool,
-    pub offset_us: i64,
-    pub uncertainty_us: Option<u64>,
-    pub measured_offset_us: Option<i64>,
-    pub resyncs: u64,
-    pub samples_rejected: u64,
-}
-
-#[derive(Debug, Clone, uniffi::Record)]
-pub struct PortalMetrics {
-    pub sync: SyncMetrics,
-    pub transport: TransportMetrics,
-    pub rtt: RttMetrics,
-    pub time_sync: TimeSyncMetrics,
-    pub policy: PolicyMetrics,
-}
-
-impl From<core::PortalMetrics> for PortalMetrics {
-    fn from(m: core::PortalMetrics) -> Self {
-        Self {
-            sync: SyncMetrics {
-                observations_emitted: m.sync.observations_emitted,
-                held_observations_emitted: m.sync.held_observations_emitted,
-                observations_dropped: m.sync.observations_dropped,
-                frames_omitted: m.sync.frames_omitted,
-                sample_age_us_p50: m.sync.sample_age_us_p50,
-                sample_age_us_p95: m.sync.sample_age_us_p95,
-            },
-            transport: TransportMetrics {
-                frames_sent: m.transport.frames_sent,
-                frames_received: m.transport.frames_received,
-                states_sent: m.transport.states_sent,
-                states_received: m.transport.states_received,
-                actions_sent: m.transport.actions_sent,
-                actions_received: m.transport.actions_received,
-                actions_dropped_stale: m.transport.actions_dropped_stale,
-                telemetry_sent: m.transport.telemetry_sent,
-                telemetry_received: m.transport.telemetry_received,
-                frame_jitter_us: m.transport.frame_jitter_us,
-                state_jitter_us: m.transport.state_jitter_us,
-                action_jitter_us: m.transport.action_jitter_us,
-            },
-            rtt: RttMetrics {
-                rtt_us_last: m.rtt.rtt_us_last,
-                rtt_us_mean: m.rtt.rtt_us_mean,
-                rtt_us_p95: m.rtt.rtt_us_p95,
-                pings_sent: m.rtt.pings_sent,
-                pongs_received: m.rtt.pongs_received,
-            },
-            time_sync: TimeSyncMetrics {
-                source: m.time_sync.source.into(),
-                synced: m.time_sync.synced,
-                offset_us: m.time_sync.offset_us,
-                uncertainty_us: m.time_sync.uncertainty_us,
-                measured_offset_us: m.time_sync.measured_offset_us,
-                resyncs: m.time_sync.resyncs,
-                samples_rejected: m.time_sync.samples_rejected,
-            },
-            policy: PolicyMetrics {
-                e2e_us_p50: m.policy.e2e_us_p50,
-                e2e_us_p95: m.policy.e2e_us_p95,
-                correlated_received: m.policy.correlated_received,
-            },
-        }
+mirror_record!(
+    /// Clock sync with the robot.
+    TimeSyncMetrics <= core::TimeSyncMetrics {
+        source: TimeSyncSource,
+        synced: bool,
+        offset_us: i64,
+        uncertainty_us: Option<u64>,
+        measured_offset_us: Option<i64>,
+        resyncs: u64,
+        samples_rejected: u64,
     }
-}
+);
+
+mirror_record!(
+    PortalMetrics
+        <= core::PortalMetrics {
+            sync: SyncMetrics,
+            transport: TransportMetrics,
+            rtt: RttMetrics,
+            time_sync: TimeSyncMetrics,
+            policy: PolicyMetrics,
+        }
+);
 
 macro_rules! portal_errors {
     (core { $($shared:ident),+ $(,)? } own { $($own:ident),+ $(,)? }) => {
@@ -681,13 +648,6 @@ pub fn schema_name(yaml: String) -> String {
     core::wire::schema_name(&yaml)
 }
 
-fn remote_own_schema(remote: &core::Remote) -> OwnSchema {
-    OwnSchema {
-        yaml: remote.get_raw_schema().to_string(),
-        schema_json: remote.get_schema().to_json().to_string(),
-    }
-}
-
 enum Inner {
     Robot(core::Robot),
     Operator(core::Operator),
@@ -753,6 +713,8 @@ impl Portal {
 
         let peer = inner.peer();
         let cb = callbacks.clone();
+        peer.on_action(move |action| cb.on_action(action.into()));
+        let cb = callbacks.clone();
         peer.on_telemetry(move |telemetry| cb.on_telemetry(telemetry.into()));
         let cb = callbacks.clone();
         peer.on_keypoint(move |keypoint| cb.on_keypoint(keypoint.into()));
@@ -764,22 +726,13 @@ impl Portal {
         peer.on_active_operator_changed(move |id| {
             cb.on_active_operator_changed(id.map(str::to_string))
         });
-
-        let cb = callbacks.clone();
-        let on_action = move |action: &core::Action| cb.on_action(action.into());
-        match &inner {
-            Inner::Robot(robot) => robot.on_action(on_action),
-            Inner::Operator(_) | Inner::Observer(_) => {
-                let remote = inner.remote()?;
-                remote.on_action(on_action);
-                let cb = callbacks.clone();
-                remote
-                    .on_observation(None, move |observation| cb.on_observation(observation.into()));
-                let cb = callbacks.clone();
-                remote.on_state(move |state| cb.on_state(state.into()));
-                let cb = callbacks.clone();
-                remote.on_robot_changed(move |robot| cb.on_robot_changed(robot.map(Into::into)));
-            }
+        if let Ok(remote) = inner.remote() {
+            let cb = callbacks.clone();
+            remote.on_observation(None, move |observation| cb.on_observation(observation.into()));
+            let cb = callbacks.clone();
+            remote.on_state(move |state| cb.on_state(state.into()));
+            let cb = callbacks.clone();
+            remote.on_robot_changed(move |robot| cb.on_robot_changed(robot.map(Into::into)));
         }
         Ok(Arc::new(Self { inner, callbacks }))
     }
@@ -860,9 +813,7 @@ impl Portal {
     }
 
     pub fn add_view(&self, view: View) -> PortalResult<()> {
-        let view =
-            core::View { name: view.name, rate: view.rate, include: view.include, tick: view.tick };
-        Ok(self.inner.remote()?.add_view(view)?)
+        Ok(self.inner.remote()?.add_view(view.into())?)
     }
 
     pub fn remove_view(&self, name: String) -> PortalResult<()> {
@@ -900,14 +851,12 @@ impl Portal {
 
     /// This peer's own schema, with the RPCs declared so far.
     pub fn get_own_schema(&self) -> OwnSchema {
-        match &self.inner {
-            Inner::Robot(robot) => OwnSchema {
-                yaml: robot.get_raw_schema().to_string(),
-                schema_json: robot.get_schema().to_json().to_string(),
-            },
-            Inner::Operator(remote) => remote_own_schema(remote),
-            Inner::Observer(remote) => remote_own_schema(remote),
-        }
+        let (yaml, schema_json) = match &self.inner {
+            Inner::Robot(robot) => (robot.get_raw_schema(), robot.get_schema().to_json()),
+            Inner::Operator(remote) => (remote.get_raw_schema(), remote.get_schema().to_json()),
+            Inner::Observer(remote) => (remote.get_raw_schema(), remote.get_schema().to_json()),
+        };
+        OwnSchema { yaml: yaml.to_string(), schema_json: schema_json.to_string() }
     }
 
     pub fn send_telemetry(
@@ -930,16 +879,11 @@ impl Portal {
         payload_json: String,
         timestamp_us: Option<u64>,
     ) -> PortalResult<Vec<String>> {
+        let invalid = |message: String| PortalError::InvalidKeypoint(message);
         let payload = match serde_json::from_str(&payload_json) {
             Ok(serde_json::Value::Object(map)) => map,
-            Ok(_) => {
-                return Err(PortalError::InvalidKeypoint("payload must be a JSON object".into()));
-            }
-            Err(e) => {
-                return Err(PortalError::InvalidKeypoint(format!(
-                    "payload is not valid JSON: {e}"
-                )));
-            }
+            Ok(_) => return Err(invalid("payload must be a JSON object".into())),
+            Err(e) => return Err(invalid(format!("payload is not valid JSON: {e}"))),
         };
         Ok(self.inner.peer().send_keypoint(&kind, payload, timestamp_us).await?)
     }

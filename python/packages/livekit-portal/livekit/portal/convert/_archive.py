@@ -129,15 +129,13 @@ class _Frames:
 
     def at(self, ts_us: int, max_stale_us: int) -> Optional[np.ndarray]:
         i = bisect.bisect_right(self._index, (ts_us, float("inf"), 0)) - 1
-        if i < 0 or ts_us - self._index[i][0] > max_stale_us:
-            return None
-        _, number, row = self._index[i]
-        return _decode(self._batches[number], row)
+        return None if i < 0 or ts_us - self._index[i][0] > max_stale_us else self._decode(i)
 
     def first(self) -> Optional[np.ndarray]:
-        if not self._index:
-            return None
-        _, number, row = self._index[0]
+        return self._decode(0) if self._index else None
+
+    def _decode(self, i: int) -> np.ndarray:
+        _, number, row = self._index[i]
         return _decode(self._batches[number], row)
 
 
@@ -286,17 +284,7 @@ def read_archive(path: "str | os.PathLike[str]", view: Optional[str] = None) -> 
         raise ValueError(f"{path.name} was recorded before v0.4: it does not hold the robot's schema")
     robot = RobotSchema.parse(doc["robot_schema"])
     streams = {**robot.state, **robot.videos}
-    if view is None:
-        resolved = next(iter(robot.views.values()))
-    elif view in robot.views:
-        resolved = robot.views[view]
-    elif view in streams:
-        resolved = View(name=view, rate=streams[view].rate, include=list(streams), tick=view)
-    else:
-        raise ValueError(
-            f"no view, state group or camera named {view!r}; "
-            f"views: {list(robot.views)}, streams: {list(streams)}"
-        )
+    resolved = _resolve_view(robot, streams, view)
     tick = _tick(resolved, robot)
     schema = Schema(
         session=doc.get("session", ""),
@@ -313,19 +301,7 @@ def read_archive(path: "str | os.PathLike[str]", view: Optional[str] = None) -> 
     action_fields = set(schema.action)
     actions: Dict[Tuple[str, int], _Action] = {}
     for chunk in chunks:
-        parts, current, escaped = [], [], False
-        for ch in chunk.entity_path.lstrip("/"):
-            if escaped:
-                current.append(ch)
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == "/":
-                parts.append("".join(current))
-                current = []
-            else:
-                current.append(ch)
-        parts.append("".join(current))
+        parts = _entity_parts(chunk.entity_path)
         if chunk.is_static or len(parts) < 2:
             continue
         batch = chunk.to_record_batch()
@@ -386,6 +362,36 @@ def read_archive(path: "str | os.PathLike[str]", view: Optional[str] = None) -> 
     for frames in archive._frames.values():
         frames.finish()
     return archive
+
+
+def _resolve_view(robot: RobotSchema, streams: Dict[str, Any], view: Optional[str]) -> View:
+    if view is None:
+        return next(iter(robot.views.values()))
+    if view in robot.views:
+        return robot.views[view]
+    if view in streams:
+        return View(name=view, rate=streams[view].rate, include=list(streams), tick=view)
+    raise ValueError(
+        f"no view, state group or camera named {view!r}; views: {list(robot.views)}, streams: {list(streams)}"
+    )
+
+
+def _entity_parts(path: str) -> List[str]:
+    """An entity path's parts, unescaped."""
+    parts, current, escaped = [], [], False
+    for ch in path.lstrip("/"):
+        if escaped:
+            current.append(ch)
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == "/":
+            parts.append("".join(current))
+            current = []
+        else:
+            current.append(ch)
+    parts.append("".join(current))
+    return parts
 
 
 def _as_of(series: List[Any], ts_us: int, max_stale_us: int, key) -> Optional[Any]:

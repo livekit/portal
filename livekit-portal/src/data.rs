@@ -159,10 +159,12 @@ impl DataIo {
     }
 
     pub fn subscribe(&self, peer: String, track: String) {
+        let key = (peer, track);
         let mut remote = self.remote.lock();
-        let Some(entry) = remote.get_mut(&(peer.clone(), track.clone())) else {
+        let Some(entry) = remote.get_mut(&key) else {
             return;
         };
+        let (peer, track) = key;
         if entry.reader.as_ref().is_some_and(|reader| !reader.0.is_finished()) {
             return;
         }

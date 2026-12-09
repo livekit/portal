@@ -34,9 +34,9 @@ pub const RPC_UNSUPPORTED_METHOD: u32 = 1400;
 pub const RPC_APPLICATION_ERROR: u32 = 1500;
 pub const RPC_RECIPIENT_DISCONNECTED: u32 = 1503;
 
-/// How long the robot waits for a `set_active_operator` caller to appear in the rosters before
-/// refusing it.
-pub const RPC_CALLER_ROSTER_WAIT_US: u64 = 1_500_000;
+/// How long a `set_active_operator` waits for the peer on the other end to appear: its presence
+/// may land after the call.
+pub(crate) const PEER_WAIT_US: u64 = 1_500_000;
 
 /// Numbered by the driver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

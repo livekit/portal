@@ -40,7 +40,6 @@ from ._recording import (
     Recorder,
     SessionInfo,
     Sink,
-    _Converters,
 )
 from ._schema import (
     Field,
@@ -159,13 +158,43 @@ class Keypoint:
     sender: str
 
 
-def _wrap_keypoint(keypoint: _ffi.Keypoint) -> Keypoint:
-    return Keypoint(
-        type=keypoint.kind,
-        payload=json.loads(keypoint.payload_json),
-        timestamp_us=keypoint.timestamp_us,
-        sender=keypoint.sender,
-    )
+def _from_ffi(values: List[_ffi.FieldValue]) -> Dict[str, TypedValue]:
+    """In schema order."""
+    return {f.name: f.value.v for f in values}
+
+
+def _wrap_action(a: _ffi.Action) -> Action:
+    return Action(a.group, _from_ffi(a.values), a.timestamp_us, a.sender, a.active, a.in_reply_to_ts_us)
+
+
+def _wrap_state(s: _ffi.State) -> State:
+    return State(s.group, _from_ffi(s.values), s.timestamp_us)
+
+
+def _wrap_telemetry(t: _ffi.Telemetry) -> Telemetry:
+    return Telemetry(_from_ffi(t.values), t.timestamp_us, t.sender)
+
+
+def _wrap_keypoint(k: _ffi.Keypoint) -> Keypoint:
+    return Keypoint(k.kind, json.loads(k.payload_json), k.timestamp_us, k.sender)
+
+
+def _wrap_observation(o: _ffi.Observation) -> Observation:
+    groups = {name: GroupSample(_from_ffi(g.values), g.timestamp_us, g.source) for name, g in o.groups.items()}
+    return Observation(o.view, o.timestamp_us, groups, o.frames)
+
+
+def _wrap_actions(raw: Dict[str, _ffi.Action]) -> Dict[str, Action]:
+    return {group: _wrap_action(a) for group, a in raw.items()}
+
+
+# What the dispatcher and the recorder build from each kind of FFI record.
+_WRAP: Dict[str, Callable[[Any], Any]] = {
+    "action": _wrap_action,
+    "state": _wrap_state,
+    "telemetry": _wrap_telemetry,
+    "keypoint": _wrap_keypoint,
+}
 
 
 def _to_enum(enum: Any, value: Any) -> Any:
@@ -190,11 +219,6 @@ def _to_ffi(values: Mapping[str, Any]) -> Dict[str, _ffi.Value]:
         else:
             out[name] = _ffi.Value.FLOAT(float(v))
     return out
-
-
-def _from_ffi(values: List[_ffi.FieldValue]) -> Dict[str, TypedValue]:
-    """In schema order."""
-    return {f.name: f.value.v for f in values}
 
 
 class _Dispatcher(_ffi.PortalCallbacks):
@@ -223,57 +247,40 @@ class _Dispatcher(_ffi.PortalCallbacks):
         if cb is not None:
             self._schedule(cb, *args)
 
-    def _tap(self, kind: str, item: Any) -> None:
+    def _deliver(self, kind: str, raw: Any) -> None:
         tap = self.tap
         if tap is not None:
-            tap(kind, item)
-
-    def wrap_action(self, a: _ffi.Action) -> Action:
-        return Action(
-            group=a.group,
-            values=_from_ffi(a.values),
-            timestamp_us=a.timestamp_us,
-            in_reply_to_ts_us=a.in_reply_to_ts_us,
-            sender=a.sender,
-            active=a.active,
-        )
-
-    def wrap_state(self, s: _ffi.State) -> State:
-        return State(s.group, _from_ffi(s.values), s.timestamp_us)
-
-    def wrap_telemetry(self, t: _ffi.Telemetry) -> Telemetry:
-        return Telemetry(_from_ffi(t.values), t.timestamp_us, t.sender)
-
-    def wrap_observation(self, o: _ffi.Observation) -> Observation:
-        groups = {
-            name: GroupSample(_from_ffi(g.values), g.timestamp_us, g.source)
-            for name, g in o.groups.items()
-        }
-        return Observation(o.view, o.timestamp_us, groups, o.frames)
-
-    def _deliver(self, kind: str, raw: Any, wrap: Callable[[Any], Any]) -> None:
-        self._tap(kind, raw)
-        if kind in self.callbacks:
-            self._fire(kind, wrap(raw))
+            tap(kind, raw)
+        cb = self.callbacks.get(kind)
+        if cb is not None:
+            self._schedule(cb, _WRAP[kind](raw))
 
     def on_action(self, action: _ffi.Action) -> None:
-        self._deliver("action", action, self.wrap_action)
+        self._deliver("action", action)
 
     def on_state(self, state: _ffi.State) -> None:
-        self._deliver("state", state, self.wrap_state)
+        self._deliver("state", state)
+
+    def on_telemetry(self, telemetry: _ffi.Telemetry) -> None:
+        self._deliver("telemetry", telemetry)
+
+    def on_keypoint(self, keypoint: _ffi.Keypoint) -> None:
+        self._deliver("keypoint", keypoint)
 
     def on_observation(self, observation: _ffi.Observation) -> None:
         every = self.callbacks.get("observation")
         one = self.view_callbacks.get(observation.view)
         if every is None and one is None:
             return
-        wrapped = self.wrap_observation(observation)
+        wrapped = _wrap_observation(observation)
         for cb in (one, every):
             if cb is not None:
                 self._schedule(cb, wrapped)
 
     def on_video_frame(self, track_name: str, frame: VideoFrameData) -> None:
-        self._tap("frame", (track_name, frame))
+        tap = self.tap
+        if tap is not None:
+            tap("frame", (track_name, frame))
         cb = self.video_callbacks.get(track_name)
         if cb is not None:
             self._schedule(cb, track_name, frame)
@@ -283,12 +290,6 @@ class _Dispatcher(_ffi.PortalCallbacks):
 
     def on_active_operator_changed(self, identity: Optional[str]) -> None:
         self._fire("active_operator_changed", identity)
-
-    def on_keypoint(self, keypoint: _ffi.Keypoint) -> None:
-        self._deliver("keypoint", keypoint, _wrap_keypoint)
-
-    def on_telemetry(self, telemetry: _ffi.Telemetry) -> None:
-        self._deliver("telemetry", telemetry, self.wrap_telemetry)
 
     def on_robot_changed(self, robot: Optional[_ffi.RobotInfo]) -> None:
         hook = self.robot_hook
@@ -410,7 +411,7 @@ class _Peer:
 
     def get_telemetry(self, sender: str) -> Optional[Telemetry]:
         raw = self._inner.get_telemetry(sender)
-        return None if raw is None else self._dispatcher.wrap_telemetry(raw)
+        return None if raw is None else _wrap_telemetry(raw)
 
     def on_telemetry(self, callback: Callable[[Telemetry], Any]) -> None:
         self._dispatcher.callbacks["telemetry"] = callback
@@ -426,11 +427,9 @@ class _Peer:
 
         Returns the observers present: an empty list means no one recorded
         it. Must fit in one data packet, about 64 KB on a default server."""
-        if not isinstance(type, str):
-            raise TypeError(f"keypoint type must be a str, got {type.__class__.__name__}")
         if payload is None:
             payload = {}
-        if not isinstance(payload, dict):
+        elif not isinstance(payload, dict):
             raise TypeError(f"keypoint payload must be a dict, got {payload.__class__.__name__}")
         return list(await self._inner.send_keypoint(type, json.dumps(payload), timestamp_us))
 
@@ -533,6 +532,14 @@ class _Peer:
         timeout the peer declared for `method`."""
         return await self._inner.perform_rpc(destination, method, payload, response_timeout_ms)
 
+    def get_raw_schema(self) -> str:
+        """This peer's own schema as Portal stores it: as written, comments
+        included, with the RPCs declared so far appended."""
+        return self._inner.get_own_schema().yaml
+
+    def on_action(self, callback: Callable[[Action], Any]) -> None:
+        self._dispatcher.callbacks["action"] = callback
+
     def get_metrics(self) -> PortalMetrics:
         """Since construction."""
         return self._inner.get_metrics()
@@ -563,11 +570,6 @@ class Robot(_Peer):
         """With the RPCs declared so far."""
         return RobotSchema._from_json(self._inner.get_own_schema().schema_json)
 
-    def get_raw_schema(self) -> str:
-        """The schema as stored: as written, comments included, with the
-        RPCs declared so far appended."""
-        return self._inner.get_own_schema().yaml
-
     def send_state(
         self,
         values: Mapping[str, Any],
@@ -594,71 +596,45 @@ class Robot(_Peer):
         if isinstance(frame, np.ndarray):
             if frame.dtype != np.uint8 or frame.ndim != 3 or frame.shape[2] != 3:
                 raise ValueError(
-                    f"numpy RGB frame must be uint8 with shape (H, W, 3); got dtype={frame.dtype}, "
-                    f"shape={frame.shape}"
+                    f"numpy RGB frame must be uint8 with shape (H, W, 3); got {frame.dtype} {frame.shape}"
                 )
             h, w, _ = frame.shape
-            if width is not None and width != w:
-                raise ValueError(f"width mismatch: array is {w}, argument is {width}")
-            if height is not None and height != h:
-                raise ValueError(f"height mismatch: array is {h}, argument is {height}")
+            if width not in (None, w) or height not in (None, h):
+                raise ValueError(f"{width}x{height} does not match the array's {w}x{h}")
             rgb = frame.tobytes()
         elif isinstance(frame, (bytes, bytearray, memoryview)):
             if width is None or height is None:
                 raise ValueError("width and height are required when frame is raw bytes")
-            expected = width * height * 3
-            if len(frame) != expected:
-                raise ValueError(
-                    f"raw RGB frame size mismatch: expected {expected} bytes "
-                    f"(W*H*3 = {width}*{height}*3), got {len(frame)}"
-                )
-            rgb, w, h = (frame if isinstance(frame, bytes) else bytes(frame)), width, height
+            w, h, rgb = width, height, bytes(frame)
+            if len(rgb) != w * h * 3:
+                raise ValueError(f"raw RGB frame size mismatch: {w}x{h} needs {w * h * 3} bytes, got {len(rgb)}")
         else:
-            raise TypeError(
-                f"unsupported frame type: {type(frame).__name__}. "
-                "Pass bytes or np.ndarray (H,W,3) uint8."
-            )
+            raise TypeError(f"a frame is bytes or an (H, W, 3) uint8 np.ndarray, not {type(frame).__name__}")
         self._inner.send_video_frame(track_name, rgb, w, h, timestamp_us)
 
     def get_action(self) -> Dict[str, Action]:
         """The newest action of each group from the active operator. A group
         older than its `max_age` is left out: a missing key means stop."""
-        wrap = self._dispatcher.wrap_action
-        return {group: wrap(a) for group, a in self._inner.get_actions().items()}
-
-    def on_action(self, callback: Callable[[Action], Any]) -> None:
-        self._dispatcher.callbacks["action"] = callback
-
-
-def _function_tools(
-    specs: List[Dict[str, Any]], call: Callable[[str, Dict[str, Any]], Any], instead: str
-) -> List[Any]:
-    """LiveKit Agents function tools, one per `{name, description,
-    parameters}` spec. `call(name, arguments)` runs one."""
-    try:
-        from livekit.agents import function_tool
-    except ImportError as e:
-        raise ImportError(
-            f"this builds LiveKit Agents tools: install `livekit-agents`, or use {instead} "
-            "with another framework"
-        ) from e
-
-    def tool(name: str) -> Any:
-        async def run(raw_arguments: Dict[str, Any]) -> str:
-            return await call(name, raw_arguments)
-
-        return run
-
-    return [function_tool(tool(spec["name"]), raw_schema=spec) for spec in specs]
+        return _wrap_actions(self._inner.get_actions())
 
 
 class _Callee:
     """A peer whose RPCs can be called: with keyword arguments, or as agent
     tools. Each call waits the RPC's declared `timeout`."""
 
-    _owner: "_Peer"
-    identity: str
-    get_schema: Callable[[], Any]
+    def __init__(self, info: Any, owner: "_Peer") -> None:
+        self._info = info
+        self._owner = owner
+
+    @property
+    def identity(self) -> str:
+        return self._info.identity
+
+    def get_raw_schema(self) -> str:
+        """The schema as Portal stored it: as written, comments included,
+        with its RPCs appended. What to hand a model as context."""
+        return self._info.yaml
+
     _tool_schemas: Callable[[], List[Dict[str, Any]]]
 
     async def _perform(self, method: str, arguments: Dict[str, Any]) -> str:
@@ -682,29 +658,34 @@ class _Callee:
         `prefix`, which keeps two peers' tools apart. Calling a tool calls
         the RPC with its arguments and returns the reply: a string as is,
         anything else as JSON. Needs `livekit-agents`."""
+        try:
+            from livekit.agents import function_tool
+        except ImportError as e:
+            raise ImportError(
+                "this builds LiveKit Agents tools: install `livekit-agents`, or use "
+                "get_rpc_tool_schemas() with another framework"
+            ) from e
 
-        async def call(name: str, arguments: Dict[str, Any]) -> str:
-            reply = await self._perform(name[len(prefix):], arguments)
-            parsed = json.loads(reply) if reply else None
-            return parsed if isinstance(parsed, str) else reply
+        def tool(method: str) -> Any:
+            async def run(raw_arguments: Dict[str, Any]) -> str:
+                reply = await self._perform(method, raw_arguments)
+                parsed = json.loads(reply) if reply else None
+                return parsed if isinstance(parsed, str) else reply
 
-        return _function_tools(self.get_rpc_tool_schemas(prefix), call, "get_rpc_tool_schemas()")
+            return run
+
+        specs = self.get_rpc_tool_schemas(prefix)
+        return [function_tool(tool(spec["name"][len(prefix):]), raw_schema=spec) for spec in specs]
 
 
 class Participant(_Callee):
     """An operator or observer, as any other peer sees it. The robot is a
     `RobotParticipant`."""
 
-    def __init__(self, info: _ffi.ParticipantInfo, owner: "_Peer") -> None:
-        self._info = info
-        self._owner = owner
+    _info: _ffi.ParticipantInfo
 
     def __repr__(self) -> str:
         return f"Participant({self.identity!r}, {self.role.name.lower()})"
-
-    @property
-    def identity(self) -> str:
-        return self._info.identity
 
     @property
     def role(self) -> "Role":
@@ -715,33 +696,18 @@ class Participant(_Callee):
         be read."""
         return ParticipantSchema._from_json(self._info.schema_json)
 
-    def get_raw_schema(self) -> str:
-        """The schema as Portal stored it for the participant."""
-        return self._info.yaml
-
     def _tool_schemas(self) -> List[Dict[str, Any]]:
         return json.loads(self._info.rpc_tools_json)
 
 
 class RobotParticipant(_Callee):
-    def __init__(self, info: _ffi.RobotInfo, owner: "_Remote") -> None:
-        self._info = info
-        self._owner = owner
-        self._schema: Optional[RobotSchema] = None
-
-    @property
-    def identity(self) -> str:
-        return self._info.identity
+    _info: _ffi.RobotInfo
+    _schema: Optional[RobotSchema] = None
 
     def get_schema(self) -> RobotSchema:
         if self._schema is None:
             self._schema = RobotSchema._from_json(self._info.schema_json)
         return self._schema
-
-    def get_raw_schema(self) -> str:
-        """The yaml as the robot wrote it, comments included, with its RPCs
-        appended: what to hand a model as context."""
-        return self._info.yaml
 
     def _tool_schemas(self) -> List[Dict[str, Any]]:
         return json.loads(_ffi.schema_rpc_tools(self._info.yaml))
@@ -782,10 +748,6 @@ class _Remote(_Peer):
     def get_schema(self) -> ParticipantSchema:
         """This peer's own schema: its `meta` and the RPCs declared so far."""
         return ParticipantSchema._from_json(self._inner.get_own_schema().schema_json)
-
-    def get_raw_schema(self) -> str:
-        """This peer's own schema as Portal stores it."""
-        return self._inner.get_own_schema().yaml
 
     def _set_robot(self, info: Optional[_ffi.RobotInfo]) -> Optional[RobotParticipant]:
         robot = None if info is None else RobotParticipant(info, self)
@@ -841,7 +803,7 @@ class _Remote(_Peer):
         """The latest observation of a view. Without a name, the first
         view: the default one, unless the robot's schema declares views."""
         raw = self._inner.get_observation(view)
-        return None if raw is None else self._dispatcher.wrap_observation(raw)
+        return None if raw is None else _wrap_observation(raw)
 
     def on_observation(
         self, callback: Callable[[Observation], Any], *, view: Optional[str] = None
@@ -853,7 +815,7 @@ class _Remote(_Peer):
 
     def get_state(self, group: str) -> Optional[State]:
         raw = self._inner.get_state(group)
-        return None if raw is None else self._dispatcher.wrap_state(raw)
+        return None if raw is None else _wrap_state(raw)
 
     def set_raw_state(self, raw_state: bool) -> None:
         """Receive every state group, not only the groups a view reads."""
@@ -866,15 +828,12 @@ class _Remote(_Peer):
 
     def get_action(self, group: str) -> Optional[Action]:
         """The latest action of `group`."""
-        return self.get_actions().get(group)
+        raw = self._inner.get_actions().get(group)
+        return None if raw is None else _wrap_action(raw)
 
     def get_actions(self) -> Dict[str, Action]:
         """The latest action of every group."""
-        wrap = self._dispatcher.wrap_action
-        return {name: wrap(a) for name, a in self._inner.get_actions().items()}
-
-    def on_action(self, callback: Callable[[Action], Any]) -> None:
-        self._dispatcher.callbacks["action"] = callback
+        return _wrap_actions(self._inner.get_actions())
 
     def get_video_frame(self, track_name: str) -> Optional[VideoFrameData]:
         return self._inner.get_video_frame(track_name)
@@ -943,16 +902,10 @@ class Observer(_Remote):
             raise RuntimeError(
                 "no robot yet: await find_robot_participant() before record_to()"
             )
-        dispatcher = self._dispatcher
         recorder = Recorder(
             sink,
-            _Converters(
-                state=dispatcher.wrap_state,
-                action=dispatcher.wrap_action,
-                telemetry=dispatcher.wrap_telemetry,
-                keypoint=_wrap_keypoint,
-                metrics=self.get_metrics,
-            ),
+            _WRAP,
+            self.get_metrics,
             max_queued_frames=max_queued_frames,
             metrics_interval_s=metrics_interval_s,
         )
@@ -969,7 +922,7 @@ class Observer(_Remote):
             )
         )
         self._recorder = recorder
-        dispatcher.tap = recorder.enqueue
+        self._dispatcher.tap = recorder.enqueue
         self._inner.set_raw_state(True)
         for track in schema.videos:
             self._inner.watch_video(track)

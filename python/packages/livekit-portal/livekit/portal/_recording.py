@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Imports nothing from the package root, which imports this: conversions
-from FFI records are passed in by the caller."""
+"""Imports nothing from the package root, which imports this: the caller
+passes in how to wrap each FFI record."""
 from __future__ import annotations
 
 import collections
@@ -21,11 +21,10 @@ import logging
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, Deque, Dict, Optional, Protocol, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Deque, Dict, Mapping, Optional, Protocol, Tuple
 
 if TYPE_CHECKING:
-    from . import Action, Keypoint, PortalMetrics, State, Telemetry, TimeSyncSource
-    from . import VideoFrameData
+    from . import Action, Keypoint, PortalMetrics, State, TimeSyncSource, VideoFrameData
     from ._schema import RobotSchema
 
 _log = logging.getLogger("livekit.portal.recording")
@@ -76,15 +75,6 @@ class ObserverMetrics:
     queued: int = 0
 
 
-@dataclass
-class _Converters:
-    state: Callable[[Any], "State"]
-    action: Callable[[Any], "Action"]
-    keypoint: Callable[[Any], "Keypoint"]
-    metrics: Callable[[], "PortalMetrics"]
-    telemetry: Callable[[Any], "Telemetry"]
-
-
 _Item = Tuple[str, Any]
 
 
@@ -98,12 +88,14 @@ class _Counters:
 
 class Recorder:
     """`enqueue` never blocks. A full queue drops video frames only: losing
-    a keypoint would lose an episode boundary."""
+    a keypoint would lose an episode boundary. `wrap` maps each record kind
+    to what turns its FFI record into the one the sink takes."""
 
     def __init__(
         self,
         sink: Sink,
-        convert: _Converters,
+        wrap: Mapping[str, Callable[[Any], Any]],
+        metrics: Callable[[], "PortalMetrics"],
         *,
         max_queued_frames: int = DEFAULT_MAX_QUEUED_FRAMES,
         metrics_interval_s: Optional[float] = DEFAULT_METRICS_INTERVAL_S,
@@ -111,9 +103,16 @@ class Recorder:
         if max_queued_frames < 1:
             raise ValueError("max_queued_frames must be at least 1")
         self._sink = sink
-        self._write_frame_dropped = getattr(sink, "write_frame_dropped", None)
-        self._write_telemetry = getattr(sink, "write_telemetry", None)
-        self._convert = convert
+        self._wrap = wrap
+        self._metrics = metrics
+        self._writers: Dict[str, Optional[Callable[..., None]]] = {
+            "state": sink.write_state,
+            "action": sink.write_action,
+            "keypoint": sink.write_keypoint,
+            "telemetry": getattr(sink, "write_telemetry", None),
+            "frame": sink.write_frame,
+            "frame_dropped": getattr(sink, "write_frame_dropped", None),
+        }
         self._max_queued_frames = max_queued_frames
         self._metrics_interval_s = metrics_interval_s
         self._queue: Deque[_Item] = collections.deque()
@@ -128,7 +127,7 @@ class Recorder:
         self._thread.start()
 
     def enqueue(self, kind: str, item: Any) -> None:
-        if kind == "telemetry" and self._write_telemetry is None:
+        if kind == "telemetry" and self._writers["telemetry"] is None:
             return
         with self._cond:
             if self._stopping:
@@ -136,7 +135,7 @@ class Recorder:
             if kind == "frame":
                 if self._counters.queued_frames >= self._max_queued_frames:
                     self._counters.frames_dropped += 1
-                    if self._write_frame_dropped is not None:
+                    if self._writers["frame_dropped"] is not None:
                         track, frame = item
                         self._queue.append(("frame_dropped", (track, frame.timestamp_us)))
                         self._cond.notify()
@@ -187,22 +186,14 @@ class Recorder:
 
     def _write(self, kind: str, item: Any) -> None:
         try:
-            if kind == "state":
-                self._sink.write_state(self._convert.state(item))
-            elif kind == "frame":
-                track, frame = item
-                self._sink.write_frame(track, frame)
-                self._counters.frames_written += 1
-            elif kind == "frame_dropped":
-                self._write_frame_dropped(*item)
-            elif kind == "action":
-                self._sink.write_action(self._convert.action(item))
-            elif kind == "keypoint":
-                self._sink.write_keypoint(self._convert.keypoint(item))
-            elif kind == "telemetry":
-                self._write_telemetry(self._convert.telemetry(item))
-            elif kind == "metrics":
-                self._sink.write_metrics(self._convert.metrics())
+            if kind == "metrics":
+                self._sink.write_metrics(self._metrics())
+            elif kind in self._wrap:
+                self._writers[kind](self._wrap[kind](item))
+            else:
+                self._writers[kind](*item)
+                if kind == "frame":
+                    self._counters.frames_written += 1
         except Exception:  # noqa: BLE001
             # A bad write loses one record, not the recording.
             failures = self._counters.failed_writes.get(kind, 0) + 1

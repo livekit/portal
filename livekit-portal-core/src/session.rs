@@ -48,11 +48,11 @@ impl Presence {
         }
     }
 
-    pub fn compatible_role(&self) -> Option<Role> {
+    pub(crate) fn compatible_role(&self) -> Option<Role> {
         self.role.filter(|_| self.is_compatible())
     }
 
-    pub fn is_compatible(&self) -> bool {
+    fn is_compatible(&self) -> bool {
         self.protocol_version.as_deref() == Some(PROTOCOL_VERSION)
     }
 
@@ -93,14 +93,14 @@ pub fn parse_role(name: &str) -> Option<Role> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RosterEvent {
+pub(crate) enum RosterEvent {
     OperatorLeft(PeerId),
     ActiveOperatorChanged(Option<PeerId>),
     RobotLeft,
 }
 
 #[derive(Debug, Default)]
-pub struct Roster {
+pub(crate) struct Roster {
     /// On the robot: the source of truth. Elsewhere: a mirror of the robot's.
     pub active_operator: Option<PeerId>,
     /// Excluding self.
@@ -112,7 +112,7 @@ pub struct Roster {
     version_mismatch_warned: HashSet<PeerId>,
 }
 
-pub struct PresenceUpdate<'a> {
+pub(crate) struct PresenceUpdate<'a> {
     pub self_role: Role,
     pub peer: &'a str,
     pub presence: &'a Presence,

@@ -30,12 +30,11 @@ from livekit.portal import (
     Operator,
     PortalError,
     Robot,
-    RobotSchema,
     Source,
     frame_bytes_to_numpy_rgb,
 )
 from livekit.portal import livekit_portal_ffi as ffi
-from livekit.portal import _from_ffi, _to_ffi
+from livekit.portal import _from_ffi, _to_ffi, _wrap_action, _wrap_observation, _wrap_state, _wrap_telemetry
 
 SCHEMA = {
     "version": 2,
@@ -76,11 +75,10 @@ def test_received_values_keep_their_type_and_schema_order():
 
 
 def test_every_record_is_unwrapped():
-    d = Robot(SCHEMA)._dispatcher
-    state = d.wrap_state(ffi.State(group="default", values=_fields(s_f32=0.5, s_u8=1, s_bool=True), timestamp_us=5))
+    state = _wrap_state(ffi.State(group="default", values=_fields(s_f32=0.5, s_u8=1, s_bool=True), timestamp_us=5))
     assert (state.group, state.timestamp_us, state.values) == ("default", 5, {"s_f32": 0.5, "s_u8": 1, "s_bool": True})
 
-    action = d.wrap_action(
+    action = _wrap_action(
         ffi.Action(
             group="default", values=_fields(a_f32=1.0, a_bool=False), timestamp_us=7, in_reply_to_ts_us=5,
             sender="op", active=False,
@@ -89,16 +87,15 @@ def test_every_record_is_unwrapped():
     assert action.values == {"a_f32": 1.0, "a_bool": False}
     assert (action.timestamp_us, action.in_reply_to_ts_us, action.sender, action.active) == (7, 5, "op", False)
 
-    telemetry = d.wrap_telemetry(
+    telemetry = _wrap_telemetry(
         ffi.Telemetry(values=_fields(battery=0.5, charging=False), timestamp_us=9, sender="robot")
     )
     assert telemetry.values == {"battery": 0.5, "charging": False}
 
 
 def test_observations_flatten_to_one_state():
-    d = Robot(SCHEMA)._dispatcher
     sample = ffi.GroupSample(values=_fields(s_bool=True, s_u8=4), timestamp_us=4, source=Source.HELD)
-    obs = d.wrap_observation(
+    obs = _wrap_observation(
         ffi.Observation(view="policy", timestamp_us=5, groups={"default": sample}, frames={})
     )
     group = obs.groups["default"]
@@ -247,7 +244,7 @@ def test_recording_needs_the_robot_first():
 
 async def test_invalid_keypoint_arguments_fail_before_sending():
     op = Operator()
-    with pytest.raises(TypeError, match="type must be a str"):
+    with pytest.raises(TypeError, match="must be str"):
         await op.send_keypoint(1)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="payload must be a dict"):
         await op.send_keypoint("idle", ["not", "a", "dict"])  # type: ignore[arg-type]

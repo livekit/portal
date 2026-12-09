@@ -96,8 +96,7 @@ pub struct RttMetrics {
 const SAMPLE_RING_CAP: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum DataStream {
+pub(crate) enum DataStream {
     State,
     Action,
     Telemetry,
@@ -135,7 +134,7 @@ impl MetricsRegistry {
         self.per_track.lock().entry(name.to_string()).or_default().clone()
     }
 
-    pub fn bump_sent(&self, stream: DataStream) {
+    pub(crate) fn bump_sent(&self, stream: DataStream) {
         match stream {
             DataStream::State => self.states_sent.fetch_add(1, Ordering::Relaxed),
             DataStream::Action => self.actions_sent.fetch_add(1, Ordering::Relaxed),
@@ -143,11 +142,11 @@ impl MetricsRegistry {
         };
     }
 
-    pub fn record_stale_action(&self) {
+    pub(crate) fn record_stale_action(&self) {
         self.actions_dropped_stale.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn record_received(&self, stream: DataStream, send_ts_us: u64, recv_ts_us: u64) {
+    pub(crate) fn record_received(&self, stream: DataStream, send_ts_us: u64, recv_ts_us: u64) {
         match stream {
             DataStream::State => {
                 self.states_received.fetch_add(1, Ordering::Relaxed);
@@ -164,7 +163,7 @@ impl MetricsRegistry {
     }
 
     /// Skips a receive time not after `reply_ts` (clock skew) rather than record a wrapped u64.
-    pub fn record_e2e(&self, in_reply_to_ts_us: Option<u64>, recv_ts_us: u64) {
+    pub(crate) fn record_e2e(&self, in_reply_to_ts_us: Option<u64>, recv_ts_us: u64) {
         let Some(reply_ts) = in_reply_to_ts_us else { return };
         if recv_ts_us <= reply_ts {
             return;
@@ -173,29 +172,29 @@ impl MetricsRegistry {
         self.e2e_samples.lock().push(recv_ts_us - reply_ts);
     }
 
-    pub fn record_observation(&self, oldest_age_us: u64) {
+    pub(crate) fn record_observation(&self, oldest_age_us: u64) {
         self.observations_emitted.fetch_add(1, Ordering::Relaxed);
         self.sample_ages.lock().push(oldest_age_us);
     }
 
-    pub fn record_held_observation(&self) {
+    pub(crate) fn record_held_observation(&self) {
         self.held_observations_emitted.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn record_observation_dropped(&self) {
+    pub(crate) fn record_observation_dropped(&self) {
         self.observations_dropped.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn record_ping_sent(&self) {
+    pub(crate) fn record_ping_sent(&self) {
         self.pings_sent.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn record_rtt(&self, rtt_us: u64) {
+    pub(crate) fn record_rtt(&self, rtt_us: u64) {
         self.pongs_received.fetch_add(1, Ordering::Relaxed);
         self.rtt_samples.lock().push(rtt_us);
     }
 
-    pub fn snapshot(&self) -> PortalMetrics {
+    pub(crate) fn snapshot(&self) -> PortalMetrics {
         let mut frames_sent = HashMap::new();
         let mut frames_received = HashMap::new();
         let mut frame_jitter_us = HashMap::new();
@@ -265,10 +264,10 @@ impl MetricsRegistry {
 #[derive(Default)]
 #[doc(hidden)]
 pub struct TrackMetrics {
-    pub frames_sent: AtomicU64,
-    pub frames_received: AtomicU64,
-    pub frames_omitted: AtomicU64,
-    pub jitter: Mutex<JitterState>,
+    frames_sent: AtomicU64,
+    frames_received: AtomicU64,
+    frames_omitted: AtomicU64,
+    jitter: Mutex<JitterState>,
 }
 
 impl TrackMetrics {
@@ -281,23 +280,22 @@ impl TrackMetrics {
         self.jitter.lock().sample(send_ts_us, recv_ts_us);
     }
 
-    pub fn record_frame_omitted(&self) {
+    pub(crate) fn record_frame_omitted(&self) {
         self.frames_omitted.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 #[derive(Default)]
-#[doc(hidden)]
-pub struct JitterState {
+struct JitterState {
     /// `(send, recv)` of the previous sample.
     last: Option<(u64, u64)>,
-    pub jitter_us: u64,
+    jitter_us: u64,
 }
 
 impl JitterState {
     /// RFC 3550: `J += (|D| − J) / 16`, `D = (recv − last_recv) − (send − last_send)`. `recv` must be
     /// on a local clock that never steps, or a sync correction reads as jitter.
-    pub fn sample(&mut self, send_ts_us: u64, recv_ts_us: u64) {
+    fn sample(&mut self, send_ts_us: u64, recv_ts_us: u64) {
         if let Some((ls, lr)) = self.last {
             let d_recv = recv_ts_us as i128 - lr as i128;
             let d_send = send_ts_us as i128 - ls as i128;
@@ -310,8 +308,7 @@ impl JitterState {
 }
 
 /// Sort on read (N ≤ 256) keeps writes O(1).
-#[doc(hidden)]
-pub struct SampleRing {
+struct SampleRing {
     buf: Vec<u64>,
     idx: usize,
     len: usize,
@@ -324,11 +321,11 @@ impl Default for SampleRing {
 }
 
 impl SampleRing {
-    pub fn new(cap: usize) -> Self {
+    fn new(cap: usize) -> Self {
         Self { buf: vec![0; cap], idx: 0, len: 0 }
     }
 
-    pub fn push(&mut self, v: u64) {
+    fn push(&mut self, v: u64) {
         self.buf[self.idx] = v;
         self.idx = (self.idx + 1) % self.buf.len();
         if self.len < self.buf.len() {
@@ -336,17 +333,12 @@ impl SampleRing {
         }
     }
 
-    pub fn last(&self) -> Option<u64> {
+    fn last(&self) -> Option<u64> {
         let cap = self.buf.len();
         (self.len > 0).then(|| self.buf[(self.idx + cap - 1) % cap])
     }
 
-    pub fn clear(&mut self) {
-        self.idx = 0;
-        self.len = 0;
-    }
-
-    pub fn percentile(&self, p: f64) -> Option<u64> {
+    fn percentile(&self, p: f64) -> Option<u64> {
         if self.len == 0 {
             return None;
         }
@@ -356,7 +348,7 @@ impl SampleRing {
         Some(v[rank])
     }
 
-    pub fn mean(&self) -> Option<u64> {
+    fn mean(&self) -> Option<u64> {
         if self.len == 0 {
             return None;
         }

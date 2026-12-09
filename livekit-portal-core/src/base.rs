@@ -242,12 +242,10 @@ impl<F> Base<F> {
             return false;
         }
         self.fetches.remove(peer);
-        let Some((role, wanted)) = self.announced.get(peer).cloned() else {
+        // The current fetch, so the announcement it was made for still stands.
+        let Some(role) = self.announced.get(peer).map(|(role, _)| *role) else {
             return true;
         };
-        if wanted.as_deref() != Some(name) {
-            return true;
-        }
         let parsed = result.and_then(|yaml| {
             check_schema_name(name, yaml)?;
             let schema = ParticipantSchema::parse(yaml).map_err(|e| e.to_string())?;

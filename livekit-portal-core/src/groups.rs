@@ -190,9 +190,8 @@ impl GroupSender {
     }
 }
 
-/// A value of the field's own dtype, or an `f64` for a numeric field: that is where a value too
-/// large for the field is clamped and reported, which a caller's own cast would hide. Only a
-/// whole `f64` goes into an integer field, and only a bool goes into a bool field.
+/// Its own dtype, or an `f64` for a numeric field, whole for an integer one. An `f64` is let in so
+/// that a value too large is clamped and reported here, not hidden by the caller's cast.
 fn fits(value: TypedValue, dtype: DType) -> bool {
     match value {
         _ if value.dtype() == dtype => true,

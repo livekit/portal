@@ -492,8 +492,8 @@ agent = Agent(instructions="...", tools=tools + policy.get_rpc_tools(prefix="pol
 ```
 
 - `get_rpc_tools()` needs `livekit-agents` installed. Calling a tool calls the
-  RPC with the tool's arguments and waits its `timeout`. The reply text is the
-  tool's result.
+  RPC with the tool's arguments and waits its `timeout`. The tool's result is
+  the reply: a string as is, anything else as JSON.
 - `prefix` goes before each tool's name, to keep two peers' tools apart, such
   as a robot's `stop` and a policy's. The call goes to the RPC's own name.
 - To keep an RPC from an agent, pass the agent a subset of the tools.
@@ -537,7 +537,7 @@ livekit-portal code-env --url ... --token ...   # the same tools over MCP, on st
 | In the code | |
 |---|---|
 | `operator` | A connected `Operator`. |
-| `robot` | One async method per RPC the robot declares: `await robot.home()`. It waits the RPC's `timeout` and returns the reply text. |
+| `robot` | One async method per RPC the robot declares: `await robot.home()`. It waits the RPC's `timeout` and returns the reply, parsed from JSON. |
 | `operators` | The other operators by identity, each with its declared RPCs. |
 | `send_output(value, name=None)` | Pushes text, JSON, a camera frame or an observation into `outputs`. |
 | `tools=` | Each function, under its own name. |

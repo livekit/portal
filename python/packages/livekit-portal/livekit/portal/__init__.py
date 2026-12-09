@@ -692,11 +692,13 @@ class _Callee:
     def get_rpc_tools(self, prefix: str = "") -> List[Any]:
         """One LiveKit Agents function tool per RPC it declared, named after
         `prefix`, which keeps two peers' tools apart. Calling a tool calls
-        the RPC with its arguments and returns the reply text. Needs
-        `livekit-agents`."""
+        the RPC with its arguments and returns the reply: a string as is,
+        anything else as JSON. Needs `livekit-agents`."""
 
         async def call(name: str, arguments: Dict[str, Any]) -> str:
-            return await self._perform(name[len(prefix):], arguments)
+            reply = await self._perform(name[len(prefix):], arguments)
+            parsed = json.loads(reply) if reply else None
+            return parsed if isinstance(parsed, str) else reply
 
         return _function_tools(self.get_rpc_tool_schemas(prefix), call, "get_rpc_tool_schemas()")
 

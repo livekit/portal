@@ -88,7 +88,7 @@ async def test_declared_rpcs_become_tools(pair, monkeypatch):
     monkeypatch.setitem(sys.modules, "livekit.agents", agents)
     (spec, call), _ = pair.found.get_rpc_tools()
     assert spec["name"] == "home"
-    assert await call({"speed": 2}) == '"home:2.0"'
+    assert await call({"speed": 2}) == "home:2.0"
 
 
 @pytest.mark.parametrize(

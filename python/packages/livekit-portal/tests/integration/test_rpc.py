@@ -206,7 +206,7 @@ async def test_the_declared_timeout_is_how_long_a_caller_waits(pair):
     assert time.monotonic() - start < 1.45, "gave up at its own timeout"
 
     tools = {tool.info.name: tool for tool in found.get_rpc_tools()}
-    assert await tools["patient"]({"seconds": 1.5}) == '"awake"'
+    assert await tools["patient"]({"seconds": 1.5}) == "awake"
     with pytest.raises(PortalError.Rpc, match="(?i)timeout|timed out"):
         await tools["hasty"]({"seconds": 1.5})
 
@@ -215,7 +215,7 @@ async def test_prefixed_tools_call_the_real_rpc(pair):
     robot = await _started(pair)
     tools = {tool.info.name: tool for tool in robot.get_rpc_tools(prefix="robot_")}
     assert set(tools) == {"robot_move_to", "robot_follow", "robot_drive", "robot_refuse", "robot_crash"}
-    assert await tools["robot_move_to"]({"x": 1, "y": 2}) == '"at 1.0,2.0 by 0.1"'
+    assert await tools["robot_move_to"]({"x": 1, "y": 2}) == "at 1.0,2.0 by 0.1"
     assert json.loads(await tools["robot_drive"]({"speed": 3})) == 3.0
     with pytest.raises(PortalError.Rpc, match="`x` must be a number"):
         await tools["robot_move_to"]({"x": "far", "y": 2})

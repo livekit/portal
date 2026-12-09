@@ -57,10 +57,14 @@ async def env(pair):
         """Twice x."""
         return 2 * x
 
+    async def halve(x: float) -> float:
+        """Half x."""
+        return x / 2
+
     pair.schema = ROBOT
     pair.declare = _declare
     await pair.start_robot()
-    environment = CodeEnvironment(tools=[double], context=["The gripper is fragile."])
+    environment = CodeEnvironment(tools=[double, halve], context=["The gripper is fragile."])
     await environment.connect(URL, pair.token("agent"))
     yield environment
     await environment.disconnect()
@@ -75,6 +79,7 @@ async def test_the_agent_plans_from_the_schema_and_the_prompt(env, pair):
     assert "move_to" in env.get_robot_schema()
     prompt = env.get_system_prompt()
     assert "The gripper is fragile." in prompt and "- double(x: float) -> float: Twice x." in prompt
+    assert "- async halve(x: float) -> float: Half x." in prompt
     assert [tool["name"] for tool in env.get_tool_schemas()] == [
         "get_robot_schema", "run_code", "get_outputs", "interrupt",
     ]
@@ -84,6 +89,7 @@ async def test_the_agent_plans_from_the_schema_and_the_prompt(env, pair):
 
 async def test_code_keeps_its_state_and_returns_what_it_pushes(env):
     assert _values(await env.run_code("x = double(20.5)")) == []
+    assert _values(await env.run_code("print(await halve(x))")) == [("text", "20.5")]
     result = await env.run_code('print("x is", x)\nsend_output({"x": x})\nx')
     assert _values(result) == [("text", "x is 41.0"), ("json", {"x": 41.0})] and not result.running
 

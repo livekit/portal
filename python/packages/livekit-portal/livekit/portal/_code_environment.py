@@ -211,7 +211,8 @@ def _describe(tool: Callable[..., Any]) -> str:
     except (TypeError, ValueError):
         signature = "(...)"
     doc = inspect.getdoc(tool) or "No description."
-    return f"- {tool.__name__}{signature}: {doc}"
+    prefix = "async " if inspect.iscoroutinefunction(tool) else ""
+    return f"- {prefix}{tool.__name__}{signature}: {doc}"
 
 
 def _context_text(context: Sequence[Union[str, "os.PathLike[str]"]]) -> str:

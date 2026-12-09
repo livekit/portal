@@ -35,6 +35,7 @@ pub enum PortalError {
     #[error("no robot in the room yet, or its schema has not arrived")]
     NoRobot,
 
+    /// `perform_rpc` without a destination, in a room with no other Portal peer.
     #[error("no peer in the room")]
     NoPeer,
     #[error("no operator or observer '{0}' in the room, or its schema has not arrived")]
@@ -55,9 +56,6 @@ pub enum PortalError {
         #[source]
         source: std::io::Error,
     },
-
-    #[error("the robot's schema could not be fetched: {0}")]
-    SchemaFetch(String),
 
     #[error("the schema declares no telemetry fields")]
     NoTelemetrySchema,

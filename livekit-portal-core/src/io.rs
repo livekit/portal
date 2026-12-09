@@ -119,7 +119,7 @@ pub enum Input<'a, F> {
         track: &'a str,
         frame: F,
     },
-    /// A call to one of Portal's own RPC methods.
+    /// A call to `SET_ACTIVE_OPERATOR_RPC`, the one RPC method Portal serves itself.
     RpcRequest(RpcRequest<'a>),
     /// Answers `Output::Rpc`.
     RpcResponse {
@@ -141,7 +141,6 @@ pub enum Input<'a, F> {
 
 pub struct RpcRequest<'a> {
     pub id: RpcId,
-    pub method: &'a str,
     pub from: &'a str,
     pub payload: &'a str,
 }
@@ -186,9 +185,9 @@ pub enum Output<F> {
         reliable: bool,
         to: Option<PeerId>,
     },
-    /// With an id, answered by `Input::PresenceSet`.
+    /// Answered by `Input::PresenceSet`.
     SetPresence {
-        id: Option<OpId>,
+        id: OpId,
         presence: Presence,
     },
     /// Answered by `Input::RpcResponse`.

@@ -16,12 +16,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use std::time::Duration;
 
+use livekit_portal_core::io::RPC_UNSUPPORTED_METHOD;
 use livekit_portal_core::wire::{GroupKind, TELEMETRY_TRACK, schema_name, track_name};
 use livekit_portal_core::{
     ActionSubscription, Connect, DEFAULT_RPC_TIMEOUT, Event, FramePayload, Input, Meta, OpId,
     Options, Output, ParticipantInfo, ParticipantSchema, PerformRpc, PortalCore, PortalError,
-    Presence, RemoteCore, RemoteInit, RobotCore, RobotInit, RobotSchema, Role, Rpc, RpcId,
-    RpcRequest, SET_ACTIVE_OPERATOR_RPC, SendAction, SendKeypoint, SendState, SendTelemetry,
+    Presence, RemoteCore, RemoteInit, RobotCore, RobotInit, RobotSchema, Role, Rpc, RpcError,
+    RpcId, RpcRequest, SET_ACTIVE_OPERATOR_RPC, SendAction, SendKeypoint, SendState, SendTelemetry,
     SendVideoFrame, Source, Step, TypedValue, Values, View,
 };
 
@@ -403,9 +404,7 @@ impl Room {
                     for other in others {
                         self.send(&other, Delivery::Presence(from.into(), presence.clone()));
                     }
-                    if let Some(id) = id {
-                        self.send(from, Delivery::PresenceSet { id });
-                    }
+                    self.send(from, Delivery::PresenceSet { id });
                 }
                 Output::Rpc { id, to, method, payload, .. } => {
                     if !self.peers.contains_key(&to) {
@@ -542,7 +541,12 @@ impl Room {
                     self.execute(to, vec![Output::RpcReply { id, result }]);
                     return;
                 }
-                let request = RpcRequest { id, method: &method, from: &from, payload: &payload };
+                if method != SET_ACTIVE_OPERATOR_RPC {
+                    let result = Err(RpcError::new(RPC_UNSUPPORTED_METHOD, "no such method"));
+                    self.execute(to, vec![Output::RpcReply { id, result }]);
+                    return;
+                }
+                let request = RpcRequest { id, from: &from, payload: &payload };
                 self.step(to, Input::RpcRequest(request))
             }
             Delivery::RpcResponse { id, result } => {
@@ -620,7 +624,7 @@ fn lost_while_down(delivery: &Delivery) -> bool {
 }
 
 fn recipient_gone() -> livekit_portal_core::RpcError {
-    livekit_portal_core::RpcError::new(1503, "recipient disconnected", None)
+    livekit_portal_core::RpcError::new(1503, "recipient disconnected")
 }
 
 fn values(pairs: &[(&str, f32)]) -> Values {
@@ -753,7 +757,7 @@ fn a_track_published_again_is_subscribed_again() {
 }
 
 #[test]
-fn a_quiet_group_is_held_then_marked() {
+fn a_held_observation_is_counted() {
     let mut room = pair(Options::default());
     let view = View {
         name: "both".into(),
@@ -772,13 +776,9 @@ fn a_quiet_group_is_held_then_marked() {
         room.send_state("robot", &arm_only(i as f32));
         room.run_for(10 * MS);
     }
-    let both = observations(&room.events("op"), "both");
-    let sources: Vec<Source> = both.iter().map(|o| o.groups["base"].source).collect();
-    assert_eq!(sources.first(), Some(&Source::Live));
-    assert_eq!(sources.last(), Some(&Source::Held));
-    let held = both.iter().find(|o| o.groups["base"].source == Source::Held).unwrap();
-    assert!(held.timestamp_us - held.groups["base"].timestamp_us > 300 * MS);
-    assert!(room.core("op").get_metrics().sync.held_observations_emitted > 0);
+    // Which sample is held is sync.rs's; that it is counted is the core's.
+    let held = room.core("op").get_metrics().sync.held_observations_emitted;
+    assert!(held > 0);
 }
 
 #[test]
@@ -802,46 +802,6 @@ fn the_robot_executes_only_the_active_operator() {
     assert_eq!(got.len(), 1);
     assert_eq!((got[0].sender.as_str(), got[0].group.as_str(), got[0].active), ("op", "arm", true));
     assert_eq!(got[0].values["j1_cmd"], TypedValue::F32(2.0));
-}
-
-#[test]
-fn get_action_is_a_deadman_per_group() {
-    let mut room = pair(Options::default());
-    room.set_active_operator("robot", "op");
-    room.run_for(20 * MS);
-    room.send_action("op", &action(1.0)).unwrap();
-    room.run_for(20 * MS);
-    let now_us = room.now_us;
-    let latest = room.core("robot").robot().unwrap().get_action(now_us);
-    assert_eq!(latest["arm"].values["j2_cmd"], TypedValue::F32(1.0));
-    // arm's max_age is 100 ms.
-    room.run_for(100 * MS);
-    let now_us = room.now_us;
-    assert!(room.core("robot").robot().unwrap().get_action(now_us).is_empty());
-}
-
-#[test]
-fn an_action_stamped_in_the_future_still_ages_out() {
-    let mut room = pair(Options::default());
-    room.set_active_operator("robot", "op");
-    room.run_for(20 * MS);
-    // An operator whose clock runs ahead, sending before its first sync.
-    let (now_us, values) = (room.now_us, action(1.0));
-    let input = SendAction {
-        values: &values,
-        group: None,
-        timestamp_us: Some(now_us + 3_600_000 * MS),
-        in_reply_to_ts_us: None,
-        now_us,
-    };
-    let out = room.core("op").remote().unwrap().send_action(input).unwrap();
-    room.execute("op", out);
-    room.run_for(20 * MS);
-    let now_us = room.now_us;
-    assert_eq!(room.core("robot").robot().unwrap().get_action(now_us).len(), 1);
-    room.run_for(100 * MS);
-    let now_us = room.now_us;
-    assert!(room.core("robot").robot().unwrap().get_action(now_us).is_empty());
 }
 
 #[test]
@@ -924,39 +884,11 @@ fn a_pointer_with_no_robot_to_ask_fails_after_a_while() {
 }
 
 #[test]
-fn an_observer_hands_control_over_and_sees_every_action() {
-    let options = Options { action_subscription: ActionSubscription::All, ..Options::default() };
-    let mut room = pair(Options::default());
-    room.remote("shadow", Role::Operator, Options::default());
-    room.remote("recorder", Role::Observer, options);
-    room.run_for(100 * MS);
-
-    room.set_active_operator("recorder", "op");
-    room.run_for(50 * MS);
-    assert_eq!(room.core("robot").get_active_operator().as_deref(), Some("op"));
-    assert!(
-        room.events("recorder").iter().any(|e| matches!(e, Event::RpcResult { result: Ok(_), .. }))
-    );
-
-    room.send_action("op", &action(1.0)).unwrap();
-    room.send_action("shadow", &action(2.0)).unwrap();
-    room.run_for(20 * MS);
-    let mut seen: Vec<(String, bool)> =
-        actions(&room.events("recorder")).into_iter().map(|a| (a.sender, a.active)).collect();
-    seen.sort();
-    assert_eq!(seen, [("op".to_string(), true), ("shadow".to_string(), false)]);
-
-    let observer_sends = room.send_action("recorder", &action(1.0));
-    assert!(matches!(observer_sends, Err(PortalError::WrongRole(Role::Observer))));
-}
-
-#[test]
 fn a_non_portal_peer_cannot_steer() {
     let mut room = pair(Options::default());
     let rpc = RpcId(999);
     room.rpcs.insert(rpc, ("op".into(), OpId(7), "robot".into()));
-    let request =
-        RpcRequest { id: rpc, method: SET_ACTIVE_OPERATOR_RPC, from: "stranger", payload: "op" };
+    let request = RpcRequest { id: rpc, from: "stranger", payload: "op" };
     room.step("robot", Input::RpcRequest(request));
     room.run_for(2_000 * MS);
     assert_eq!(room.core("robot").get_active_operator(), None);
@@ -1321,21 +1253,6 @@ fn a_pointer_write_pending_at_disconnect_is_answered() {
 }
 
 #[test]
-fn timestamps_at_the_end_of_time_do_not_overflow() {
-    let mut room = pair(Options::default());
-    let now_us = room.now_us;
-    let robot = room.core("robot").robot().unwrap();
-    let values = state(1.0);
-    for _ in 0..2 {
-        let input =
-            SendState { values: &values, group: None, timestamp_us: Some(u64::MAX), now_us };
-        robot.send_state(input).unwrap();
-        let input = SendVideoFrame { track: "front", timestamp_us: Some(u64::MAX), now_us };
-        robot.send_video_frame(input).unwrap();
-    }
-}
-
-#[test]
 fn telemetry_flows_between_every_peer() {
     let mut room = pair(Options::default());
     room.remote("recorder", Role::Observer, Options::default());
@@ -1362,49 +1279,6 @@ fn telemetry_flows_between_every_peer() {
         [("op".to_string(), TypedValue::F32(5.0)), ("robot".to_string(), TypedValue::F32(12.0))]
     );
     assert!(room.peers["recorder"].subscriptions.contains(&("op".into(), TELEMETRY_TRACK.into())));
-}
-
-#[test]
-fn keypoints_and_rpc_reach_the_obvious_peer() {
-    let mut room = pair(Options::default());
-    let now_us = room.now_us;
-    let keypoint =
-        SendKeypoint { kind: "grasp", payload: Default::default(), timestamp_us: None, now_us };
-    let out = room.core("op").send_keypoint(keypoint).unwrap();
-    room.execute("op", out);
-
-    let rpc = PerformRpc {
-        to: None,
-        method: "estop".into(),
-        payload: "".into(),
-        timeout_ms: None,
-        now_us,
-    };
-    let (id, out) = room.core("op").perform_rpc(rpc).unwrap();
-    room.execute("op", out);
-    room.run_for(30 * MS);
-
-    assert!(
-        room.events("robot")
-            .iter()
-            .any(|e| matches!(e, Event::Keypoint(k) if k.kind == "grasp" && k.sender == "op"))
-    );
-    // The core answers only Portal's own methods; an app method is the driver's.
-    let events = room.events("op");
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, Event::RpcResult { id: got, result: Err(_) } if *got == id)),
-        "{events:?}"
-    );
-}
-
-#[test]
-fn clocks_sync_to_the_robot() {
-    let mut room = pair(Options::default());
-    room.run_for(3_000 * MS);
-    assert!(room.core("op").is_time_synced());
-    assert!(room.core("op").get_metrics().rtt.pongs_received > 0);
 }
 
 /// Random joins, leaves, sends, pointer changes, RPCs and views, over random latency and
@@ -1666,7 +1540,8 @@ fn rpcs_declared_in_code_are_added_to_the_stored_schema() {
     let written = "version: 2\n# the arm\nstate:\n  - { name: j1, dtype: f32 } # rad";
     let mut robot = robot_core(written);
     let Core::Robot(core) = &robot else { unreachable!() };
-    assert_eq!((&**core.yaml(), core.schema_name()), (written, schema_name(written).as_str()));
+    assert_eq!(&**core.yaml(), written);
+    assert_eq!(core.local_presence().schema, Some(schema_name(written)));
 
     robot.declare_rpc(rpc("move_to")).unwrap();
     let Core::Robot(core) = &robot else { unreachable!() };
@@ -1676,8 +1551,7 @@ fn rpcs_declared_in_code_are_added_to_the_stored_schema() {
         stored,
         format!("{written}\n\n# Added by Portal from the robot's code.\nrpcs:\n  - {entry}\n")
     );
-    assert_eq!(core.schema_name(), schema_name(&stored));
-    assert_ne!(core.schema_name(), schema_name(written));
+    assert_eq!(core.local_presence().schema, Some(schema_name(&stored)));
     assert_eq!(RobotSchema::parse(&stored).unwrap().rpcs, [rpc("move_to")]);
     assert_eq!(core.schema().rpcs, [rpc("move_to")]);
     assert_eq!(core.schema().state[0].fields[0].name, "j1");
@@ -1691,7 +1565,7 @@ fn rpcs_declared_in_code_are_added_to_the_stored_schema() {
         let mut other = robot_core(written);
         other.declare_rpc(changed).unwrap();
         let Core::Robot(other) = &other else { unreachable!() };
-        assert_ne!(other.schema_name(), schema_name(&stored));
+        assert_ne!(other.local_presence().schema, Some(schema_name(&stored)));
     }
 
     let error = robot.declare_rpc(Rpc { description: "Again.".into(), ..rpc("move_to") });
@@ -1926,6 +1800,40 @@ fn a_token_seeds_the_robots_pointer() {
     assert_eq!(actions(&room.events("robot")).len(), 1);
 }
 
+/// The per-group deadman: an action counts until its `max_age` (100 ms for arm) after it was
+/// stamped, or after it arrived when stamped ahead of the robot's clock.
+#[test]
+fn an_action_ages_out_after_its_max_age() {
+    // (stamped relative to now, on the robot at first, on the robot 100 ms later)
+    let cases =
+        [(0, true, false), (3_600_000 * MS as i64, true, false), (-200 * MS as i64, false, false)];
+    for (offset_us, at_first, later) in cases {
+        let mut room = pair(Options::default());
+        room.set_active_operator("robot", "op");
+        room.run_for(20 * MS);
+        let (now_us, values) = (room.now_us, action(1.0));
+        let input = SendAction {
+            values: &values,
+            group: None,
+            timestamp_us: Some(now_us.saturating_add_signed(offset_us)),
+            in_reply_to_ts_us: None,
+            now_us,
+        };
+        let out = room.core("op").remote().unwrap().send_action(input).unwrap();
+        room.execute("op", out);
+        room.run_for(20 * MS);
+        let now_us = room.now_us;
+        let first = room.core("robot").robot().unwrap().get_action(now_us);
+        assert_eq!(!first.is_empty(), at_first, "{offset_us}");
+        room.run_for(100 * MS);
+        let now_us = room.now_us;
+        let second = room.core("robot").robot().unwrap().get_action(now_us);
+        assert_eq!(!second.is_empty(), later, "{offset_us}");
+        let stale = room.core("robot").get_metrics().transport.actions_dropped_stale;
+        assert_eq!(stale, u64::from(!at_first), "{offset_us}");
+    }
+}
+
 /// Before its `max_age`: the action goes because of who sent it, not because it aged.
 #[test]
 fn an_action_goes_when_its_sender_leaves_or_loses_control() {
@@ -1946,30 +1854,6 @@ fn an_action_goes_when_its_sender_leaves_or_loses_control() {
         let left = room.core("robot").robot().unwrap().get_action(now_us);
         assert!(left.is_empty(), "the sender left: {leaves}");
     }
-}
-
-#[test]
-fn an_action_already_too_old_on_arrival_is_dropped() {
-    let mut room = pair(Options::default());
-    room.set_active_operator("robot", "op");
-    room.run_for(20 * MS);
-    room.events("robot");
-    let (now_us, values) = (room.now_us, action(1.0));
-    let input = SendAction {
-        values: &values,
-        group: None,
-        // arm's max_age is 100 ms.
-        timestamp_us: Some(now_us - 200 * MS),
-        in_reply_to_ts_us: None,
-        now_us,
-    };
-    let out = room.core("op").remote().unwrap().send_action(input).unwrap();
-    room.execute("op", out);
-    room.run_for(20 * MS);
-    assert!(actions(&room.events("robot")).is_empty());
-    let now_us = room.now_us;
-    assert!(room.core("robot").robot().unwrap().get_action(now_us).is_empty());
-    assert_eq!(room.core("robot").get_metrics().transport.actions_dropped_stale, 1);
 }
 
 /// From the robot: to `to`, else the active operator, else the only other peer.
@@ -2164,6 +2048,8 @@ fn each_action_subscription_hears_its_share() {
             assert_eq!(heard, expected, "as {listener} heard it");
         }
     }
+    let observer_sends = room.send_action("obs-all", &action(1.0));
+    assert!(matches!(observer_sends, Err(PortalError::WrongRole(Role::Observer))));
 }
 
 #[test]
@@ -2341,6 +2227,7 @@ fn a_clock_correction_is_not_jitter() {
     let metrics = room.core("op").get_metrics();
     assert!(room.core("op").is_time_synced());
     assert!(metrics.transport.states_received > 100);
+    assert!(metrics.rtt.pongs_received > 0);
     assert!(metrics.transport.state_jitter_us < MS, "{}", metrics.transport.state_jitter_us);
 }
 

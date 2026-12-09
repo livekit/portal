@@ -49,7 +49,7 @@ pub use metrics::{
 };
 pub use remote::{RemoteCore, RemoteInit, SendAction};
 pub use robot::{RobotCore, RobotInit, SendState, SendVideoFrame};
-pub use rpc::{RpcError, RpcHandler, RpcInvocationData};
+pub use rpc::RpcError;
 pub use session::{PeerId, Presence};
 pub use types::{
     Action, ActionSubscription, GroupSample, Observation, Options, Role, Source, State, Telemetry,

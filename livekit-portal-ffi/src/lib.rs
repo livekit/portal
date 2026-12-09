@@ -525,7 +525,7 @@ macro_rules! portal_errors {
 portal_errors! {
     core {
         Room, AlreadyConnected, NotConnected, NoRobot, NoPeer, NoParticipant, AmbiguousPeer, Schema,
-        SchemaFile, SchemaFetch, NoTelemetrySchema, UnknownGroup, UnknownField, MissingFields, UnknownView, InvalidView, UnknownVideoTrack, WrongFrameSize,
+        SchemaFile, NoTelemetrySchema, UnknownGroup, UnknownField, MissingFields, UnknownView, InvalidView, UnknownVideoTrack, WrongFrameSize,
         InvalidFrameDimensions, WrongRole, DtypeMismatch, RpcAfterConnect, InvalidRpc, Rpc,
         TimeSyncTimeout,
     }
@@ -569,7 +569,7 @@ pub enum RpcError {
 impl From<RpcError> for core::RpcError {
     fn from(e: RpcError) -> Self {
         match e {
-            RpcError::Error { code, message, data } => core::RpcError::new(code, message, data),
+            RpcError::Error { code, message, data } => core::RpcError { code, message, data },
         }
     }
 }

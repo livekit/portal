@@ -187,7 +187,7 @@ impl<F: FramePayload> RemoteCore<F> {
         self.announced = None;
         self.fetching = None;
         for waiting in std::mem::take(&mut self.waiting_for_robot) {
-            let result = Err(RpcError::new(RPC_RECIPIENT_DISCONNECTED, "disconnected", None));
+            let result = Err(RpcError::new(RPC_RECIPIENT_DISCONNECTED, "disconnected"));
             self.base.emit(Event::RpcResult { id: waiting.id, result });
         }
         self.base.disconnect();
@@ -216,8 +216,9 @@ impl<F: FramePayload> RemoteCore<F> {
             Input::Packet { kind, from, payload } => self.base.on_packet(kind, from, payload),
             Input::Schema { id, peer, name, result } => {
                 let reply = SchemaReply { id, peer, name, result };
-                if !self.base.on_participant_schema(reply.clone()) {
-                    self.on_schema(reply);
+                match self.base.is_participant_fetch(&reply) {
+                    true => self.base.on_participant_schema(reply),
+                    false => self.on_schema(reply),
                 }
             }
             Input::VideoFrame { peer, track, frame } => self.on_video_frame(peer, track, frame),
@@ -384,7 +385,7 @@ impl<F: FramePayload> RemoteCore<F> {
                 let call = Call { to, method, payload: waiting.payload, timeout_ms: None };
                 self.base.send_rpc(waiting.id, call);
             } else if self.base.now_us >= waiting.deadline_us {
-                let result = Err(RpcError::new(RPC_NO_ROBOT, "no robot in the room", None));
+                let result = Err(RpcError::new(RPC_NO_ROBOT, "no robot in the room"));
                 self.base.emit(Event::RpcResult { id: waiting.id, result });
             } else {
                 self.waiting_for_robot.push(waiting);
@@ -417,10 +418,7 @@ impl<F: FramePayload> RemoteCore<F> {
             return;
         }
         self.fetch_id = None;
-        match result
-            .map_err(PortalError::SchemaFetch)
-            .and_then(|yaml| self.build_live(peer, name, yaml))
-        {
+        match result.and_then(|yaml| self.build_live(FetchedSchema { peer, name, yaml })) {
             Ok(live) => {
                 let info = live.info.clone();
                 if self.base.role == Role::Operator {
@@ -440,9 +438,10 @@ impl<F: FramePayload> RemoteCore<F> {
         }
     }
 
-    fn build_live(&mut self, peer: &str, name: &str, yaml: &str) -> PortalResult<Live<F>> {
-        check_schema_name(name, yaml).map_err(PortalError::SchemaFetch)?;
-        let schema = RobotSchema::parse(yaml)?;
+    fn build_live(&mut self, fetched: FetchedSchema<'_>) -> Result<Live<F>, String> {
+        let FetchedSchema { peer, name, yaml } = fetched;
+        check_schema_name(name, yaml)?;
+        let schema = RobotSchema::parse(yaml).map_err(|e| e.to_string())?;
         let groups = schema.state.iter().map(|g| StreamSpec {
             name: g.name.as_str().into(),
             kind: StreamKind::Group { fields: g.fields.len() },
@@ -452,7 +451,7 @@ impl<F: FramePayload> RemoteCore<F> {
         });
         let cameras = schema.videos.iter().map(|v| StreamSpec {
             name: v.name.as_str().into(),
-            kind: StreamKind::Camera { size: v.resolution },
+            kind: StreamKind::Video { size: v.resolution },
             period_us: v.period_us(),
             max_age_us: v.max_age_us(),
             stall_behavior: v.stall_behavior,
@@ -635,4 +634,10 @@ fn add_view<F: FramePayload>(sync: &mut Sync<F>, view: &View) {
         include: view.include.clone(),
         tick: view.tick.clone(),
     });
+}
+
+struct FetchedSchema<'a> {
+    peer: &'a str,
+    name: &'a str,
+    yaml: &'a str,
 }

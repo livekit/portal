@@ -55,13 +55,13 @@ fn wait_budget_us(view_period_us: u64) -> u64 {
     view_period_us.saturating_mul(2).max(MIN_WAIT_BUDGET_US)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub enum StreamKind {
     Group { fields: usize },
-    Camera { size: Option<(u32, u32)> },
+    Video { size: Option<(u32, u32)> },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub struct StreamSpec {
     pub name: Arc<str>,
     pub kind: StreamKind,
@@ -70,13 +70,13 @@ pub struct StreamSpec {
     pub stall_behavior: StallBehavior,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub struct ViewSpec {
     pub name: Arc<str>,
     pub period_us: u64,
     /// Stream names.
     pub include: Vec<String>,
-    /// `None` is the first group, or else the first camera.
+    /// `None` is the first group, or else the first video.
     pub tick: Option<String>,
 }
 
@@ -89,7 +89,7 @@ pub struct SyncedGroup {
     pub source: Source,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ViewObservation<F> {
     pub view: Arc<str>,
     /// `T`: the tick this observation describes.
@@ -99,7 +99,7 @@ pub struct ViewObservation<F> {
     pub frames: Vec<(Arc<str>, F)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum SyncEvent<F> {
     Observation(ViewObservation<F>),
     /// A stream was stale and set to `drop`, or had nothing to hold yet.
@@ -260,11 +260,9 @@ impl<F: FramePayload> Sync<F> {
         Ok(())
     }
 
-    pub fn remove_view(&mut self, name: &str) -> bool {
-        let before = self.views.len();
+    pub fn remove_view(&mut self, name: &str) {
         self.views.retain(|v| &*v.spec.name != name);
         self.size_streams();
-        self.views.len() != before
     }
 
     /// A waiting tick reads the newest sample at or before it, so a stream holds what can
@@ -461,7 +459,7 @@ impl<F: FramePayload> Sync<F> {
                     };
                     observation.groups.push((name, sample));
                 }
-                (StreamKind::Camera { .. }, Some((Payload::Frame(frame), _))) => {
+                (StreamKind::Video { .. }, Some((Payload::Frame(frame), _))) => {
                     let frame = if source == Source::Omitted {
                         let placeholder = frame.placeholder(&name, stream.placeholder.as_ref());
                         stream.placeholder = Some(placeholder.clone());
@@ -474,7 +472,7 @@ impl<F: FramePayload> Sync<F> {
                     observation.frames.push((name, frame));
                 }
                 // Never heard from: the declared size shapes the placeholder.
-                (StreamKind::Camera { size: Some((width, height)) }, None)
+                (StreamKind::Video { size: Some((width, height)) }, None)
                     if source == Source::Omitted =>
                 {
                     let placeholder = match &stream.placeholder {
@@ -580,7 +578,7 @@ mod tests {
     }
 
     fn camera(name: &str, rate: u64, stall_behavior: StallBehavior) -> StreamSpec {
-        StreamSpec { kind: StreamKind::Camera { size: None }, ..group(name, rate, stall_behavior) }
+        StreamSpec { kind: StreamKind::Video { size: None }, ..group(name, rate, stall_behavior) }
     }
 
     fn view(name: &str, rate: u64, include: &[&str]) -> ViewSpec {
@@ -696,9 +694,9 @@ mod tests {
         rig.values("arm", 500_000);
         // Late by less than a second is only out of order.
         assert!(rig.values("arm", 499_500).is_empty());
-        let events = rig.values("arm", 1000);
-        assert!(matches!(events[0], SyncEvent::Restarted));
-        assert_eq!(seen(events[1..].to_vec()), [obs("v", 1000, &[("arm", 1000, Live)])]);
+        let mut events = rig.values("arm", 1000);
+        assert!(matches!(events.remove(0), SyncEvent::Restarted));
+        assert_eq!(seen(events), [obs("v", 1000, &[("arm", 1000, Live)])]);
         assert_eq!(seen(rig.values("arm", 1033)), [obs("v", 1033, &[("arm", 1033, Live)])]);
 
         // One sample stamped at the end of time does not end the view.
@@ -708,8 +706,9 @@ mod tests {
             values: vec![0.0, 0.0].into(),
             now_us: 0,
         });
-        let events = rig.values("arm", 1066);
-        assert_eq!(seen(events[1..].to_vec()), [obs("v", 1066, &[("arm", 1066, Live)])]);
+        let mut events = rig.values("arm", 1066);
+        assert!(matches!(events.remove(0), SyncEvent::Restarted));
+        assert_eq!(seen(events), [obs("v", 1066, &[("arm", 1066, Live)])]);
     }
 
     #[test]
@@ -893,7 +892,7 @@ mod tests {
     #[test]
     fn a_camera_never_heard_from_gets_a_placeholder_of_its_declared_size() {
         let sized = StreamSpec {
-            kind: StreamKind::Camera { size: Some((640, 480)) },
+            kind: StreamKind::Video { size: Some((640, 480)) },
             ..camera("front", 30, Omit)
         };
         let streams = vec![
@@ -996,7 +995,7 @@ mod tests {
             rig.sync.add_view(view("w", 10, &[])),
             Err(SyncError::EmptyView { view: "w".into() })
         );
-        assert!(rig.sync.remove_view("v"));
+        rig.sync.remove_view("v");
         assert!(rig.values("base", 1000).is_empty());
     }
 

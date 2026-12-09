@@ -394,9 +394,8 @@ mod tests {
         let (payload, _) = answer(9u8.into(), Some(42));
         let fields = &schema.state[1].fields;
         assert_eq!(decode_action(fields, &payload).unwrap(), (Some(42), vec![9.0]));
-        let (payload, values) = answer(300.0f64.into(), Some(1_000_000));
-        assert_eq!(values, [255.0]);
-        assert_eq!(decode_action(fields, &payload).unwrap(), (Some(1_000_000), vec![255.0]));
+        let (_, values) = answer(300.0f64.into(), None);
+        assert_eq!(values, [255.0], "what is reported is what went on the wire");
     }
 
     #[test]

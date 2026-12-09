@@ -20,17 +20,17 @@ mod driver;
 mod peer;
 mod remote;
 mod robot;
+pub mod rpc;
 mod sinks;
 mod video;
 
-pub use livekit_portal_core::{error, metrics, rpc, session, types, wire};
+pub use livekit_portal_core::{error, metrics, session, types, wire};
 
 pub use livekit_portal_core::error::{PortalError, PortalResult};
 pub use livekit_portal_core::keypoint::Keypoint;
 pub use livekit_portal_core::metrics::{
     PolicyMetrics, PortalMetrics, RttMetrics, SyncMetrics, TimeSyncMetrics, TransportMetrics,
 };
-pub use livekit_portal_core::rpc::{RpcError, RpcHandler, RpcInvocationData};
 pub use livekit_portal_core::types::{
     Action, ActionSubscription, GroupSample, Observation, Options, Role, Source, State, Telemetry,
     TimeSyncSource, TypedValue, Values, VideoFrameData,
@@ -43,6 +43,7 @@ pub use livekit_portal_core::{
 pub use peer::{Participant, Peer, RpcMethod};
 pub use remote::{Observer, Operator, Remote, RobotParticipant};
 pub use robot::Robot;
+pub use rpc::{RpcError, RpcHandler, RpcHandlerFuture, RpcInvocationData};
 
 /// A task that stops when its handle is dropped.
 pub(crate) struct AbortOnDrop(pub tokio::task::JoinHandle<()>);

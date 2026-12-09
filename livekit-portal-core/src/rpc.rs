@@ -12,20 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::Arc;
-use std::time::Duration;
-
 use crate::io::RPC_UNSUPPORTED_METHOD;
-
-#[derive(Debug, Clone)]
-pub struct RpcInvocationData {
-    pub request_id: String,
-    pub caller_identity: String,
-    pub payload: String,
-    pub response_timeout: Duration,
-}
 
 /// Codes 1001–1999 are LiveKit's built-in transport errors; application codes go outside that
 /// range.
@@ -37,12 +24,13 @@ pub struct RpcError {
 }
 
 impl RpcError {
-    pub fn new(code: u32, message: impl Into<String>, data: Option<String>) -> Self {
-        Self { code, message: message.into(), data }
+    /// Without `data`; set it with a struct literal.
+    pub fn new(code: u32, message: impl Into<String>) -> Self {
+        Self { code, message: message.into(), data: None }
     }
 
     pub(crate) fn unsupported_method() -> Self {
-        Self::new(RPC_UNSUPPORTED_METHOD, "Method not supported at destination", None)
+        Self::new(RPC_UNSUPPORTED_METHOD, "Method not supported at destination")
     }
 }
 
@@ -53,8 +41,3 @@ impl std::fmt::Display for RpcError {
 }
 
 impl std::error::Error for RpcError {}
-
-pub type RpcHandlerFuture =
-    Pin<Box<dyn Future<Output = Result<String, RpcError>> + Send + 'static>>;
-
-pub type RpcHandler = Arc<dyn Fn(RpcInvocationData) -> RpcHandlerFuture + Send + Sync + 'static>;

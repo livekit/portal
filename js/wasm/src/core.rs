@@ -155,9 +155,9 @@ enum JsInput {
         height: u32,
         timestamp_us: f64,
     },
+    /// A call to `set_active_operator`; a `method` field is ignored.
     RpcRequest {
         id: u64,
-        method: String,
         from: String,
         payload: String,
     },
@@ -342,9 +342,8 @@ impl Core {
                 });
                 self.inner.handle(step(Input::VideoFrame { peer: &peer, track: &track, frame }))
             }
-            JsInput::RpcRequest { id, method, from, payload } => {
-                let request =
-                    RpcRequest { id: RpcId(id), method: &method, from: &from, payload: &payload };
+            JsInput::RpcRequest { id, from, payload } => {
+                let request = RpcRequest { id: RpcId(id), from: &from, payload: &payload };
                 self.inner.handle(step(Input::RpcRequest(request)))
             }
             JsInput::RpcResponse { id, result } => {

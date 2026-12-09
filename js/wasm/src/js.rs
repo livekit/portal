@@ -110,7 +110,7 @@ impl From<Result<String, RpcError>> for RpcResult {
 impl From<RpcResult> for Result<String, RpcError> {
     fn from(result: RpcResult) -> Self {
         match result.error {
-            Some(e) => Err(RpcError::new(e.code, e.message, e.data)),
+            Some(e) => Err(RpcError { code: e.code, message: e.message, data: e.data }),
             None => Ok(result.ok.unwrap_or_default()),
         }
     }
@@ -155,7 +155,7 @@ impl From<Output<WebFrame>> for JsOutput {
                 to,
             },
             Output::SetPresence { id, presence } => JsOutput::SetAttributes {
-                id: id.map(|id| id.0),
+                id: Some(id.0),
                 attributes: presence.active_operator_attributes(),
             },
             Output::Rpc { id, to, method, payload, timeout_ms } => {
@@ -474,7 +474,7 @@ mod tests {
 
     #[test]
     fn rpc_results_round_trip() {
-        let err: Result<String, RpcError> = Err(RpcError::new(1401, "nope", None));
+        let err: Result<String, RpcError> = Err(RpcError::new(1401, "nope"));
         let back: Result<String, RpcError> = RpcResult::from(err).into();
         assert_eq!(back.unwrap_err().code, 1401);
         let back: Result<String, RpcError> = RpcResult::from(Ok("x".to_string())).into();

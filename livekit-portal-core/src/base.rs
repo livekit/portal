@@ -92,7 +92,7 @@ pub(crate) struct Base<F> {
     telemetry: Option<TelemetryLink>,
     keypoint_warned: HashSet<PeerId>,
     /// By who they went to.
-    calls: HashMap<OpId, PeerId>,
+    calls: HashSet<OpId>,
     next_op: u64,
     scheduled_wake_us: Option<u64>,
     /// Local time of the step being handled.
@@ -125,7 +125,7 @@ impl<F> Base<F> {
             subscribed: HashSet::new(),
             telemetry: None,
             keypoint_warned: HashSet::new(),
-            calls: HashMap::new(),
+            calls: HashSet::new(),
             next_op: 0,
             scheduled_wake_us: None,
             now_us: 0,
@@ -166,8 +166,8 @@ impl<F> Base<F> {
         self.subscribed.clear();
         self.telemetry = None;
         self.clock.stop_pinging();
-        for (id, _) in std::mem::take(&mut self.calls) {
-            let result = Err(RpcError::new(RPC_RECIPIENT_DISCONNECTED, "disconnected", None));
+        for id in std::mem::take(&mut self.calls) {
+            let result = Err(RpcError::new(RPC_RECIPIENT_DISCONNECTED, "disconnected"));
             self.emit(Event::RpcResult { id, result });
         }
     }
@@ -231,16 +231,20 @@ impl<F> Base<F> {
         }
     }
 
-    /// `false` when the answer is not for an operator or observer.
-    pub fn on_participant_schema(&mut self, reply: SchemaReply<'_>) -> bool {
+    /// Whether the answer is to the fetch of an operator's or observer's schema.
+    pub fn is_participant_fetch(&self, reply: &SchemaReply<'_>) -> bool {
+        self.fetches.get(reply.peer) == Some(&reply.id)
+    }
+
+    pub fn on_participant_schema(&mut self, reply: SchemaReply<'_>) {
         let SchemaReply { id, peer, name, result } = reply;
         if self.fetches.get(peer) != Some(&id) {
-            return false;
+            return;
         }
         self.fetches.remove(peer);
         // The current fetch, so the announcement it was made for still stands.
         let Some(role) = self.announced.get(peer).map(|(role, _)| *role) else {
-            return true;
+            return;
         };
         let parsed = result.and_then(|yaml| {
             check_schema_name(name, yaml)?;
@@ -261,7 +265,6 @@ impl<F> Base<F> {
             }
         };
         self.set_participant(info);
-        true
     }
 
     fn set_participant(&mut self, info: ParticipantInfo) {
@@ -550,12 +553,12 @@ impl<F> Base<F> {
 
     pub fn send_rpc(&mut self, id: OpId, call: Call) {
         let Call { to, method, payload, timeout_ms } = call;
-        self.calls.insert(id, to.clone());
+        self.calls.insert(id);
         self.out.push(Output::Rpc { id, to, method, payload, timeout_ms });
     }
 
     pub fn rpc_response(&mut self, id: OpId, result: Result<String, RpcError>) {
-        if self.calls.remove(&id).is_some() {
+        if self.calls.remove(&id) {
             self.emit(Event::RpcResult { id, result });
         }
     }
@@ -589,7 +592,6 @@ pub(crate) struct DataFrame<'a> {
 }
 
 /// Answers `Output::FetchSchema`.
-#[derive(Clone)]
 pub(crate) struct SchemaReply<'a> {
     pub id: OpId,
     pub peer: &'a str,

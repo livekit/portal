@@ -25,7 +25,7 @@ use crate::error::{PortalError, PortalResult};
 use crate::groups::{GroupSender, Pack};
 use crate::io::{
     Connect, Event, Input, OpId, Output, PEER_WAIT_US, RPC_NOT_AUTHORIZED, RPC_NOT_CONNECTED,
-    RPC_PRESENCE_FAILED, RpcId, RpcRequest, SET_ACTIVE_OPERATOR_RPC, Step,
+    RPC_PRESENCE_FAILED, RpcId, RpcRequest, Step,
 };
 use crate::metrics::{DataStream, Received};
 use crate::rpc::RpcError;
@@ -145,10 +145,6 @@ impl<F> RobotCore<F> {
         &self.yaml
     }
 
-    pub fn schema_name(&self) -> &str {
-        &self.schema_name
-    }
-
     pub fn local_presence(&self) -> Presence {
         Presence {
             active_operator: self.base.roster.active_operator.clone(),
@@ -173,7 +169,7 @@ impl<F> RobotCore<F> {
     pub fn disconnect(&mut self) -> Vec<Output<F>> {
         self.base.disconnect();
         self.latest_actions.clear();
-        let not_connected = || Err(RpcError::new(RPC_NOT_CONNECTED, "robot not connected", None));
+        let not_connected = || Err(RpcError::new(RPC_NOT_CONNECTED, "robot not connected"));
         for SetActive { id, caller, .. } in std::mem::take(&mut self.setting_active) {
             self.answer(id, caller, not_connected());
         }
@@ -298,7 +294,6 @@ impl<F> RobotCore<F> {
                 let error = RpcError::new(
                     RPC_NOT_AUTHORIZED,
                     "only operators and observers may set the active operator",
-                    None,
                 );
                 self.base.out.push(Output::RpcReply { id: waiting.id, result: Err(error) });
             } else {
@@ -385,12 +380,7 @@ impl<F> RobotCore<F> {
     }
 
     fn on_rpc_request(&mut self, request: RpcRequest<'_>) {
-        let RpcRequest { id, method, from, payload } = request;
-        if method != SET_ACTIVE_OPERATOR_RPC {
-            let result = Err(RpcError::unsupported_method());
-            self.base.out.push(Output::RpcReply { id, result });
-            return;
-        }
+        let RpcRequest { id, from, payload } = request;
         self.waiting_rpcs.push(WaitingRpc {
             id,
             from: from.to_string(),
@@ -415,7 +405,7 @@ impl<F> RobotCore<F> {
             return;
         };
         let presence = Presence { active_operator: identity.clone(), ..self.local_presence() };
-        self.base.out.push(Output::SetPresence { id: Some(*id), presence });
+        self.base.out.push(Output::SetPresence { id: *id, presence });
     }
 
     fn on_presence_set(&mut self, id: OpId, result: Result<(), String>) {
@@ -435,7 +425,7 @@ impl<F> RobotCore<F> {
             }
             Err(e) => {
                 let message = format!("presence update failed: {e}");
-                Err(RpcError::new(RPC_PRESENCE_FAILED, message, None))
+                Err(RpcError::new(RPC_PRESENCE_FAILED, message))
             }
         };
         self.answer(id, caller, reply);

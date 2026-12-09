@@ -27,12 +27,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use crate::rpc::{RpcError, RpcHandler, RpcInvocationData};
 use livekit::prelude::*;
 use livekit_portal_core::error::{PortalError, PortalResult};
 use livekit_portal_core::io::{RPC_APPLICATION_ERROR, RPC_NOT_CONNECTED};
 use livekit_portal_core::keypoint::Keypoint;
 use livekit_portal_core::metrics::{MetricsRegistry, PortalMetrics};
-use livekit_portal_core::rpc::{RpcError, RpcHandler, RpcInvocationData};
 use livekit_portal_core::types::*;
 use livekit_portal_core::{
     Connect, Event, Input, OpId, Output, Packet, ParticipantInfo, ParticipantSchema, PerformRpc,
@@ -249,7 +249,7 @@ impl Shared {
                     if let Err(e) = &result {
                         log::warn!("[presence] the active operator was not announced: {e}");
                     }
-                    if let (Some(id), Some(shared)) = (id, this.upgrade()) {
+                    if let Some(shared) = this.upgrade() {
                         shared.step(Input::PresenceSet { id, result });
                     }
                 });
@@ -282,7 +282,7 @@ impl Shared {
 
     /// Steps the core on an incoming call to one of Portal's own RPC methods.
     async fn serve_rpc(this: Weak<Self>, data: RpcInvocationData) -> RpcOutcome {
-        let not_connected = || RpcError::new(RPC_NOT_CONNECTED, "robot not connected", None);
+        let not_connected = || RpcError::new(RPC_NOT_CONNECTED, "robot not connected");
         let rx = {
             let shared = this.upgrade().ok_or_else(not_connected)?;
             let id = RpcId(shared.next_rpc.fetch_add(1, Ordering::Relaxed));
@@ -290,7 +290,6 @@ impl Shared {
             shared.rpc_waiters.lock().insert(id, tx);
             shared.step(Input::RpcRequest(RpcRequest {
                 id,
-                method: SET_ACTIVE_OPERATOR_RPC,
                 from: &data.caller_identity,
                 payload: &data.payload,
             }));
@@ -449,7 +448,7 @@ pub(crate) async fn call_peer(peer: &Weak<Shared>, call: CallPeer<'_>) -> Portal
     }
     serde_json::from_str(&reply).map_err(|e| {
         let message = format!("the reply of {method} is not JSON: {e}");
-        PortalError::Rpc(RpcError::new(RPC_APPLICATION_ERROR, message, None))
+        PortalError::Rpc(RpcError::new(RPC_APPLICATION_ERROR, message))
     })
 }
 

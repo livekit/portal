@@ -245,6 +245,16 @@ Decoded frames arrive faster than they are processed, and the oldest queued
 frame is dropped. A slow or blocking `on_video_frame` or `on_observation`
 callback is the usual cause. Queue the work or move it to another thread.
 
+### convert-failed
+
+```
+[convert-failed] '<track>' skipped N frame(s) that failed to convert to RGB
+```
+
+At `error`. Converting a decoded frame to RGB panicked; that frame is skipped
+and the video keeps going. This is a Portal bug: please report it with the
+panic message logged just before.
+
 ### missing-timestamp
 
 ```

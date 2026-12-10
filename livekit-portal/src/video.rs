@@ -167,6 +167,7 @@ impl VideoReceiver {
             name: name.clone(),
             metrics,
             untimed: Tally::default(),
+            unconverted: Tally::default(),
         };
         let process = tokio::spawn(async move {
             let mut dropped = Tally::default();
@@ -220,6 +221,7 @@ struct Drain {
     name: String,
     metrics: Arc<TrackMetrics>,
     untimed: Tally,
+    unconverted: Tally,
 }
 
 impl Drain {
@@ -235,11 +237,17 @@ impl Drain {
             // Off the tokio workers: a 1080p conversion takes milliseconds. The decoded buffer
             // goes back to the decoder's pool once converted.
             let buffer = frame.buffer;
-            let Ok((width, height, data)) =
-                tokio::task::spawn_blocking(move || to_rgb(&*buffer)).await
-            else {
-                return;
-            };
+            let (width, height, data) =
+                match tokio::task::spawn_blocking(move || to_rgb(&*buffer)).await {
+                    Ok(converted) => converted,
+                    // A frame that fails to convert is skipped, not the rest of the video.
+                    Err(e) if e.is_panic() => {
+                        self.skip_unconverted();
+                        continue;
+                    }
+                    // The runtime is shutting down.
+                    Err(_) => return,
+                };
             let frame = VideoFrameData { width, height, data, timestamp_us, source: Source::Live };
             self.metrics.record_received(timestamp_us, anchored_now_us());
             // Ahead of the core, which may be behind on callbacks, so the same check
@@ -251,6 +259,16 @@ impl Drain {
             // Fails only once the receiving task is gone.
             let _ = self.frames.send(frame);
         }
+    }
+
+    fn skip_unconverted(&mut self) {
+        let Some(total) = self.unconverted.count(1) else {
+            return;
+        };
+        let name = &self.name;
+        log::error!(
+            "[convert-failed] '{name}' skipped {total} frame(s) that failed to convert to RGB"
+        );
     }
 
     fn skip_untimed(&mut self) {

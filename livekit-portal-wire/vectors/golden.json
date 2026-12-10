@@ -1,0 +1,210 @@
+{
+  "protocol_version": "4",
+  "schema_id": {
+    "name": "portal/ce1ef5a69e116654",
+    "encoding": "portal-yaml/2"
+  },
+  "frame_encoding": "portal-packed/1",
+  "yaml_file": "robot.yaml",
+  "written_file": "robot.written.yaml",
+  "declared_rpcs": [
+    {
+      "name": "move_to",
+      "description": "Move the end effector to x, in metres.",
+      "params": {
+        "type": "object",
+        "properties": {
+          "x": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "x"
+        ]
+      },
+      "timeout": 10
+    }
+  ],
+  "samples": [
+    {
+      "kind": "state",
+      "group": "arm.left",
+      "track": "portal.state.arm.left",
+      "in_reply_to_ts_us": null,
+      "values": {
+        "j1": 0.5,
+        "j2": -1.25
+      },
+      "payload_hex": "0000003f0000a0bf"
+    },
+    {
+      "kind": "state",
+      "group": "base",
+      "track": "portal.state.base",
+      "in_reply_to_ts_us": null,
+      "values": {
+        "vx": 1.0,
+        "wz": -0.5
+      },
+      "payload_hex": "000000000000f03f000000000000e0bf"
+    },
+    {
+      "kind": "state",
+      "group": "io",
+      "track": "portal.state.io",
+      "in_reply_to_ts_us": null,
+      "values": {
+        "estop": 1.0,
+        "led": 200.0,
+        "trim": -7.0,
+        "ticks": 40000.0,
+        "offset": -70000.0,
+        "counter": 3000000000.0,
+        "temp": -128.0,
+        "volts": 2.5
+      },
+      "payload_hex": "01c8f9409c90eefeff005ed0b280ff00002040"
+    },
+    {
+      "kind": "action",
+      "group": "arm.left",
+      "track": "portal.action.arm.left",
+      "in_reply_to_ts_us": null,
+      "values": {
+        "j1_cmd": 0.25,
+        "j2_cmd": 0.75
+      },
+      "payload_hex": "00000000000000000000803e0000403f"
+    },
+    {
+      "kind": "action",
+      "group": "arm.left",
+      "track": "portal.action.arm.left",
+      "in_reply_to_ts_us": 1700000000123456,
+      "values": {
+        "j1_cmd": 0.25,
+        "j2_cmd": 0.75
+      },
+      "payload_hex": "40222018240a06000000803e0000403f"
+    }
+  ],
+  "encoded": [
+    {
+      "dtype": "u8",
+      "value": 300.0,
+      "payload_hex": "ff",
+      "clamped": true,
+      "reads_back": 255.0
+    },
+    {
+      "dtype": "u8",
+      "value": -1.0,
+      "payload_hex": "00",
+      "clamped": true,
+      "reads_back": 0.0
+    },
+    {
+      "dtype": "i16",
+      "value": "NaN",
+      "payload_hex": "0000",
+      "clamped": true,
+      "reads_back": 0.0
+    },
+    {
+      "dtype": "i32",
+      "value": "inf",
+      "payload_hex": "ffffff7f",
+      "clamped": true,
+      "reads_back": 2147483647.0
+    },
+    {
+      "dtype": "u32",
+      "value": "-inf",
+      "payload_hex": "00000000",
+      "clamped": true,
+      "reads_back": 0.0
+    },
+    {
+      "dtype": "f32",
+      "value": 1e+40,
+      "payload_hex": "0000807f",
+      "clamped": true,
+      "reads_back": "inf"
+    },
+    {
+      "dtype": "f32",
+      "value": "NaN",
+      "payload_hex": "0000c07f",
+      "clamped": false,
+      "reads_back": "NaN"
+    },
+    {
+      "dtype": "bool",
+      "value": "NaN",
+      "payload_hex": "00",
+      "clamped": true,
+      "reads_back": 0.0
+    },
+    {
+      "dtype": "bool",
+      "value": -3.0,
+      "payload_hex": "01",
+      "clamped": false,
+      "reads_back": 1.0
+    }
+  ],
+  "bools": [
+    {
+      "payload_hex": "00",
+      "value": 0.0
+    },
+    {
+      "payload_hex": "01",
+      "value": 1.0
+    },
+    {
+      "payload_hex": "02",
+      "value": null
+    },
+    {
+      "payload_hex": "ff",
+      "value": null
+    }
+  ],
+  "flat": {
+    "yaml": "version: 2\nstate:\n  - { name: j1, dtype: f32 }\n  - { name: grip, dtype: bool }\n",
+    "group": "default",
+    "track": "portal.state.default",
+    "values": {
+      "j1": 0.5,
+      "grip": 1.0
+    },
+    "payload_hex": "0000003f01"
+  },
+  "participant": {
+    "meta": {
+      "description": "A pick and place policy.",
+      "arms": 2
+    },
+    "declared_rpcs": [
+      {
+        "name": "move_to",
+        "description": "Move the end effector to x, in metres.",
+        "params": {
+          "type": "object",
+          "properties": {
+            "x": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "x"
+          ]
+        },
+        "timeout": 10
+      }
+    ],
+    "stored_yaml": "# Written by Portal\nversion: 2\nmeta: {\"description\":\"A pick and place policy.\",\"arms\":2}\nrpcs:\n  - {\"name\":\"move_to\",\"description\":\"Move the end effector to x, in metres.\",\"params\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\"}},\"required\":[\"x\"]},\"timeout\":10}\n",
+    "name": "portal/a590209c1fc40d22"
+  }
+}

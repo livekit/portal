@@ -6,62 +6,64 @@ import datetime
 import os
 import pathlib
 import time
+from dataclasses import dataclass
 from typing import Iterator
 
 import numpy as np
 import rerun as rr
 import rerun.blueprint as rrb
 from dotenv import load_dotenv
-from livekit import api
 from lerobot.utils.visualization_utils import init_rerun
-from livekit.protocol.room import RoomConfiguration
+from livekit import api
+
+HERE = pathlib.Path(__file__).parent
 
 
-def load_env() -> None:
-    """Load `.env` then `.env.local` from the script directory."""
-    d = pathlib.Path(__file__).parent
-    for name, override in ((".env", False), (".env.local", True)):
-        p = d / name
-        if p.exists():
-            load_dotenv(p, override=override)
+@dataclass(frozen=True)
+class Settings:
+    url: str
+    room: str
+    # Robot side.
+    follower_port: str
+    follower_id: str
+    camera_index: int
+    # Operator side.
+    leader_port: str
+    leader_id: str
 
+    @classmethod
+    def from_env(cls) -> Settings:
+        load_dotenv(HERE / ".env")
+        load_dotenv(HERE / ".env.local", override=True)
+        env = os.environ.get
+        return cls(
+            url=os.environ["LIVEKIT_URL"],
+            room=os.environ["LIVEKIT_ROOM"],
+            follower_port=env("SO101_FOLLOWER_PORT", ""),
+            follower_id=env("SO101_FOLLOWER_ID", "so101_follower"),
+            camera_index=int(env("SO101_CAMERA_INDEX", 0)),
+            leader_port=env("SO101_LEADER_PORT", ""),
+            leader_id=env("SO101_LEADER_ID", "so101_leader"),
+        )
 
-def required_env(name: str) -> str:
-    value = os.environ.get(name)
-    if not value:
-        raise RuntimeError(f"{name} must be set (see .env.example)")
-    return value
-
-
-def env_int(name: str, default: int) -> int:
-    raw = os.environ.get(name)
-    return int(raw) if raw else default
-
-
-def env_str(name: str, default: str) -> str:
-    return os.environ.get(name) or default
-
-
-def mint_token(identity: str, room: str) -> str:
-    """Mint a LiveKit JWT for `identity` in `room` with low-latency playout."""
-    key = required_env("LIVEKIT_API_KEY")
-    secret = required_env("LIVEKIT_API_SECRET")
-    grants = api.VideoGrants(
-        room_join=True,
-        room=room,
-        can_publish=True,
-        can_subscribe=True,
-        can_update_own_metadata=True,
-    )
-    room_cfg = RoomConfiguration(name=room, min_playout_delay=0, max_playout_delay=1)
-    return (
-        api.AccessToken(key, secret)
-        .with_identity(identity)
-        .with_grants(grants)
-        .with_room_config(room_cfg)
-        .with_ttl(datetime.timedelta(hours=6))
-        .to_jwt()
-    )
+    def token(self, identity: str) -> str:
+        grants = api.VideoGrants(
+            room_join=True,
+            room=self.room,
+            can_publish=True,
+            can_subscribe=True,
+            can_update_own_metadata=True,
+        )
+        # Zero playout delay: don't let the receiver buffer video for smoothness.
+        room_config = api.RoomConfiguration(name=self.room, min_playout_delay=0, max_playout_delay=1)
+        return (
+            api.AccessToken(os.environ["LIVEKIT_API_KEY"], os.environ["LIVEKIT_API_SECRET"])
+            .with_identity(identity)
+            .with_grants(grants)
+            .with_room_config(room_config)
+            .with_ttl(datetime.timedelta(hours=6))
+            .to_jwt()
+        )
 
 
 def pace(fps: int) -> Iterator[int]:
@@ -81,7 +83,6 @@ def pace(fps: int) -> Iterator[int]:
 
 
 def start_viewer(room: str, camera_name: str) -> None:
-    """Spawn a Rerun viewer: camera on the left; state, actions and metrics on the right."""
     init_rerun(session_name=f"so101-{room}")
     rr.send_blueprint(rrb.Blueprint(
         rrb.Horizontal(
@@ -98,10 +99,9 @@ def start_viewer(room: str, camera_name: str) -> None:
 
 
 def log_step(robot, observation: dict | None, action: dict | None) -> None:
-    """Log one tick on the robot's clock, so scrubbing shows what happened on the arm."""
     if ts_us := robot.last_observation_timestamp_us:
         rr.set_time("robot_time", timestamp=ts_us / 1e6)
-        rr.log("metrics/obs_age_ms", rr.Scalars((robot.now_us() - ts_us) / 1e3))
+        rr.log("metrics/obs_age_ms", rr.Scalars((robot.get_time_us() - ts_us) / 1e3))
     for namespace, data in (("observation", observation or {}), ("action", action or {})):
         for k, v in data.items():
             if isinstance(v, np.ndarray):
@@ -111,10 +111,9 @@ def log_step(robot, observation: dict | None, action: dict | None) -> None:
 
 
 def log_metrics(m) -> str:
-    """Plot Portal's headline metrics and return a one-line summary."""
     values_us = {
         "rtt_p95": m.rtt.rtt_us_p95,
-        "sync_delta_p95": m.sync.match_delta_us_p95,
+        "sample_age_p95": m.sync.sample_age_us_p95,
         "state_jitter": m.transport.state_jitter_us,
         "action_jitter": m.transport.action_jitter_us,
     }
@@ -123,6 +122,6 @@ def log_metrics(m) -> str:
         if us is not None:
             rr.log(f"metrics/{name}_ms", rr.Scalars(us / 1e3))
             parts.append(f"{name}={us / 1e3:.1f}ms")
-    rr.log("metrics/states_dropped", rr.Scalars(float(m.sync.states_dropped)))
-    parts.append(f"states_dropped={m.sync.states_dropped}")
+    rr.log("metrics/observations_dropped", rr.Scalars(float(m.sync.observations_dropped)))
+    parts.append(f"observations_dropped={m.sync.observations_dropped}")
     return " ".join(parts)

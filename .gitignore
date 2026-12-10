@@ -24,7 +24,7 @@ build/
 !.env.example
 
 # Built cdylib + generated UniFFI Python module (both produced by
-# scripts/build_native.sh). Match at any depth for the workspace layout.
+# scripts/build_ffi_python.sh). Match at any depth for the workspace layout.
 **/livekit/portal/liblivekit_portal_ffi.dylib
 **/livekit/portal/liblivekit_portal_ffi.so
 **/livekit/portal/livekit_portal_ffi.dll

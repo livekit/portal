@@ -12,19 +12,40 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Connect fails loudly when Portal cannot publish its role attributes."""
-import os
+from __future__ import annotations
 
 import pytest
 
-from livekit.portal import PortalError, Robot, RobotConfig
+from livekit.portal import Operator, PortalError, Robot
 
-from .conftest import URL, _make_token
+from .conftest import API_KEY, API_SECRET, BASIC, URL, wait_for
 
 
-async def test_connect_fails_without_metadata_grant():
-    room = f"connect-no-grant-{os.urandom(3).hex()}"
-    robot = Robot(RobotConfig(room))
-    token = _make_token("robot", room, can_update_own_metadata=False)
+async def test_connect_and_its_errors(pair):
+    robot = Robot(BASIC)
+    pair._peers.append(robot)
     with pytest.raises(PortalError.Room, match="canUpdateOwnMetadata"):
-        await robot.connect(URL, token)
+        await robot.connect(URL, pair.token("robot", can_update_own_metadata=False))
+    op = await pair.add(Operator(), "operator", find=False)
+    with pytest.raises(PortalError.NoRobot):
+        await op.find_robot_participant(timeout=0.5)
+
+    await robot.connect(URL, pair.token("robot"))
+    assert (robot.identity, robot.room_name) == ("robot", pair.room)
+    with pytest.raises(PortalError.AlreadyConnected):
+        await robot.connect(URL, pair.token("robot"))
+    found = await op.find_robot_participant()
+    assert found is op.get_robot_participant() and found.identity == "robot"
+    assert op.is_time_synced()
+
+
+async def test_a_peer_the_server_removes_hears_why(pair):
+    from livekit import api
+
+    robot = await pair.start_robot()
+    reasons = []
+    robot.on_disconnected(reasons.append)
+    async with api.LiveKitAPI(URL, API_KEY, API_SECRET) as lk:
+        await lk.room.remove_participant(api.RoomParticipantIdentity(room=pair.room, identity="robot"))
+    assert await wait_for(lambda: reasons)
+    assert reasons == ["PARTICIPANT_REMOVED"]

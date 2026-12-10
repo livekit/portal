@@ -12,11 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Reading an `RrdSink` archive back: its schema, keypoints, episodes and rows.
-
-Nothing here knows about an output format. A writer gets `Row`s: one per
-action, with the state and frames it answered.
-"""
 from __future__ import annotations
 
 import bisect
@@ -30,27 +25,28 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import numpy as np
 
+from .. import Keypoint
+from .. import livekit_portal_ffi as _ffi
+from .._schema import RobotSchema, View
+
 logger = logging.getLogger(__name__)
 
 _RGB = 2  # rerun.datatypes.ColorModel.RGB
+_LAYOUT = 2  # the `version` RrdSink writes into `portal/schema`
 
 
 @dataclass(frozen=True)
 class Schema:
-    """What the archive's `portal/schema` says it holds, in field order."""
+    """What a row of the archive holds, in field order: the state groups and
+    cameras of the view it is read as, and every action field."""
 
     session: str
     state: List[str]
     action: List[str]
     cameras: List[str]
-
-
-@dataclass(frozen=True)
-class Keypoint:
-    type: str
-    payload: Dict[str, Any]
-    timestamp_us: int
-    sender: str
+    view: str
+    fps: float
+    """Rows per second: the view's rate, or its tick stream's if that is lower."""
 
 
 @dataclass(frozen=True)
@@ -66,11 +62,9 @@ class Episode:
 class EpisodeRule:
     """How keypoints cut a session into episodes.
 
-    `start` opens an episode and `end` closes it; a second `start` closes the
-    open one first. `discard` closes it and throws it away, for a take that
-    went wrong. An episode still open when the archive ends is dropped, as an
-    unfinished take. An archive with no `start` keypoint at all is one
-    episode, so a recording made without an orchestrator still converts.
+    A second `start` closes the open episode first. `discard` closes it and
+    drops it. An episode still open at the end is dropped. An archive with no
+    `start` keypoint is one episode.
     """
 
     start: str = "recording"
@@ -81,46 +75,46 @@ class EpisodeRule:
 
 @dataclass(frozen=True)
 class Selection:
-    """Which actions become rows, and how stale an observation may be.
-
-    With no `sender`, the actions that drove the robot (`active`); with one,
-    that sender's actions whether or not it drove, e.g. a shadow policy.
-    """
+    """Whose actions go into the rows: `sender=None` takes the active ones,
+    a name that sender's, active or not."""
 
     sender: Optional[str] = None
-    max_stale_us: int = 200_000
 
 
 @dataclass(frozen=True)
 class Row:
     timestamp_us: int
-    """The `robot_time` the action answered: its state and frames are as of here."""
+    """The observation's `robot_time`. The state, frames and action are as
+    of here."""
     action_timestamp_us: int
+    """When the action was sent; the latest, with several action groups."""
     sender: str
     active: bool
     state: Dict[str, float]
+    """A group under `stall_behavior: omit` that had no sample reads 0."""
     action: Dict[str, float]
     frames: Dict[str, np.ndarray]
-    """`(H, W, 3)` uint8 RGB per camera."""
+    """`(H, W, 3)` uint8 RGB per camera; black under `stall_behavior: omit`."""
 
 
 @dataclass
 class _Action:
+    sender: str
     robot_us: int
+    action_us: int
     active: bool = False
     values: Dict[str, float] = field(default_factory=dict)
 
 
 class _Frames:
-    """One camera's frames, kept as the arrow columns they arrived in and
-    decoded one at a time. Copying every blob into Python up front would hold
-    the archive's video several times over."""
+    """Frames stay in their arrow columns and are decoded one at a time:
+    copying every blob up front would hold the video several times over."""
 
     def __init__(self) -> None:
         self._index: List[Tuple[int, int, int]] = []  # (ts_us, batch, row)
         self._batches: List[Any] = []
 
-    def add(self, times: List[int], batch) -> None:
+    def add(self, times: List[Optional[int]], batch) -> None:
         number = len(self._batches)
         self._batches.append(batch)
         self._index.extend((ts, number, row) for row, ts in enumerate(times) if ts is not None)
@@ -128,55 +122,47 @@ class _Frames:
     def finish(self) -> None:
         self._index.sort()
 
-    def __len__(self) -> int:
-        return len(self._index)
-
-    def at(self, ts_us: int, max_stale_us: int) -> Optional[np.ndarray]:
-        """The newest frame at or before `ts_us`, unless it is too old."""
-        i = bisect.bisect_right(self._index, (ts_us, float("inf"), 0)) - 1
-        if i < 0 or ts_us - self._index[i][0] > max_stale_us:
-            return None
-        _, number, row = self._index[i]
-        return _decode(self._batches[number], row)
+    def times(self) -> List[int]:
+        return [ts for ts, _, _ in self._index]
 
     def first(self) -> Optional[np.ndarray]:
-        if not self._index:
-            return None
-        _, number, row = self._index[0]
+        return self[0] if self._index else None
+
+    def __getitem__(self, i: int) -> np.ndarray:
+        _, number, row = self._index[i]
         return _decode(self._batches[number], row)
 
 
 class Archive:
-    """One `.rrd` written by `RrdSink`, read back."""
+    """One `.rrd` written by `RrdSink`, read back as one view."""
 
-    def __init__(self, path: Path, schema: Schema) -> None:
+    def __init__(self, path: Path, schema: Schema, robot: RobotSchema, raw_schema: str, view: View) -> None:
         self.path = path
         self.schema = schema
         self.keypoints: List[Keypoint] = []
-        self._states: List[Tuple[int, Dict[str, float]]] = []
-        self._actions: Dict[Tuple[str, int], _Action] = {}
+        self._robot = robot
+        self._raw_schema = raw_schema
+        self._view = view
+        # Ascending: state by timestamp, actions by (answered, sent).
+        self._states: Dict[str, List[Tuple[int, Dict[str, float]]]] = {g: [] for g in robot.state}
+        self._actions: Dict[str, List[_Action]] = {g: [] for g in robot.action}
         self._frames: Dict[str, _Frames] = {camera: _Frames() for camera in schema.cameras}
+        self._observations: Optional[List[_ffi.AsOfRow]] = None
 
     @property
     def senders(self) -> List[str]:
-        return sorted({sender for sender, _ in self._actions})
+        return sorted({a.sender for actions in self._actions.values() for a in actions})
 
     def frame_shape(self, camera: str) -> Optional[Tuple[int, int, int]]:
         frame = self._frames[camera].first()
         return None if frame is None else frame.shape
 
-    def state_period_us(self) -> Optional[int]:
-        """Median spacing of the robot's state samples."""
-        times = [ts for ts, _ in self._states]
-        if len(times) < 2:
-            return None
-        return int(np.median(np.diff(times)))
-
     def episodes(self, rule: EpisodeRule) -> List[Episode]:
         marks = sorted(self.keypoints, key=lambda kp: kp.timestamp_us)
         if not any(kp.type == rule.start for kp in marks):
-            span = self._span()
-            return [] if span is None else [Episode(rule.default_task, *span)]
+            times = [ts for series in self._states.values() for ts, _ in series]
+            times += [a.robot_us for series in self._actions.values() for a in series]
+            return [Episode(rule.default_task, min(times), max(times))] if times else []
 
         episodes: List[Episode] = []
         open_at: Optional[Keypoint] = None
@@ -184,58 +170,100 @@ class Archive:
             if kp.type not in (rule.start, rule.end, rule.discard):
                 continue
             if open_at is not None and kp.type != rule.discard:
-                episodes.append(Episode(_task(open_at, rule), open_at.timestamp_us, kp.timestamp_us))
+                payload = open_at.payload
+                task = payload.get("task_description", payload.get("task"))
+                task = rule.default_task if task is None else str(task)
+                episodes.append(Episode(task, open_at.timestamp_us, kp.timestamp_us))
             open_at = kp if kp.type == rule.start else None
         if open_at is not None:
             logger.warning("%s: an episode opened at %d never closed; dropped", self.path.name, open_at.timestamp_us)
         return episodes
 
     def rows(self, episode: Episode, selection: Selection) -> Iterator[Row]:
-        """One row per selected action inside `episode`, in action order.
-
-        Observations are taken as of the action's anchor: the newest state and
-        frame at or before it, no older than `max_stale_us`. A row with any of
-        them missing is skipped.
-        """
-        stale = selection.max_stale_us
-        for (sender, action_us), action in sorted(self._actions.items(), key=lambda item: item[0][1]):
-            if selection.sender is None and not action.active:
+        """One row per observation of the view inside `episode`: the ones a
+        peer would have built live, by the Rust core's sync rules. A row also
+        needs an action of every group, the newest at or before it and
+        within the group's `max_age_ms`; one without is skipped."""
+        actions = {
+            group: [a for a in series if (a.active if selection.sender is None else a.sender == selection.sender)]
+            for group, series in self._actions.items()
+        }
+        for observation in self._observe():
+            tick_us = observation.timestamp_us
+            if not episode.start_us <= tick_us <= episode.end_us:
                 continue
-            if selection.sender is not None and sender != selection.sender:
+            picked = [
+                _newest(series, tick_us, self._robot.action[group].max_age_ms)
+                for group, series in actions.items()
+            ]
+            if any(action is None for action in picked):
                 continue
-            if not episode.start_us <= action.robot_us <= episode.end_us:
-                continue
-            if len(action.values) != len(self.schema.action):
-                continue
-            state = _as_of(self._states, action.robot_us, stale)
-            if state is None:
-                continue
-            frames = {}
-            for camera, column in self._frames.items():
-                frame = column.at(action.robot_us, stale)
-                if frame is None:
-                    break
-                frames[camera] = frame
+            state: Dict[str, float] = {}
+            frames: Dict[str, np.ndarray] = {}
+            for name, sample in zip(self._view.include, observation.samples):
+                if name in self._states:
+                    group = self._robot.state[name]
+                    values = (
+                        dict.fromkeys(group.fields, 0.0) if sample.is_omitted()
+                        else self._states[name][sample.index][1]
+                    )
+                    state.update(values)
+                elif sample.is_omitted():
+                    shape = self.frame_shape(name)
+                    if shape is None:
+                        break
+                    frames[name] = np.zeros(shape, dtype=np.uint8)
+                else:
+                    frames[name] = self._frames[name][sample.index]
             else:
+                values = {name: v for action in picked for name, v in action.values.items()}
+                latest = max(picked, key=lambda a: a.action_us, default=None)
                 yield Row(
-                    timestamp_us=action.robot_us,
-                    action_timestamp_us=action_us,
-                    sender=sender,
-                    active=action.active,
-                    state=state,
-                    action={name: action.values[name] for name in self.schema.action},
+                    timestamp_us=tick_us,
+                    action_timestamp_us=tick_us if latest is None else latest.action_us,
+                    sender="" if latest is None else latest.sender,
+                    active=latest is not None and latest.active,
+                    state={name: state[name] for name in self.schema.state},
+                    action={name: values[name] for name in self.schema.action},
                     frames=frames,
                 )
 
-    def _span(self) -> Optional[Tuple[int, int]]:
-        times = [ts for ts, _ in self._states] + [a.robot_us for a in self._actions.values()]
-        return (min(times), max(times)) if times else None
+    def _observe(self) -> List[_ffi.AsOfRow]:
+        if self._observations is None:
+            timestamps = {
+                name: [ts for ts, _ in self._states[name]] if name in self._states else self._frames[name].times()
+                for name in self._view.include
+            }
+            view = _ffi.View(
+                name=self._view.name, rate=self._view.rate, include=list(self._view.include), tick=self._view.tick
+            )
+            self._observations = _ffi.as_of(
+                _ffi.AsOf(schema_yaml=self._raw_schema, view=view, timestamps=timestamps)
+            )
+        return self._observations
 
 
-def read_archive(path: "str | os.PathLike[str]") -> Archive:
-    """Parse one `.rrd`. Field order comes from its `portal/schema`, which
-    `RrdSink` always writes: Rerun entities are independent, and guessing the
-    order would build a dataset with its joints silently permuted."""
+def _newest(series: List[_Action], ts_us: int, max_age_ms: float) -> Optional[_Action]:
+    """Of several actions answering the same timestamp, the last sent."""
+    i = bisect.bisect_right(series, ts_us, key=lambda a: a.robot_us) - 1
+    if i < 0 or ts_us - series[i].robot_us > max_age_ms * 1000:
+        return None
+    return series[i]
+
+
+def _fps(robot: RobotSchema, view: View) -> float:
+    """The view's rate, or its tick stream's if that is lower."""
+    tick = view.tick or next((name for name in view.include if name in robot.state), view.include[0])
+    return min(view.rate, {**robot.state, **robot.videos}[tick].rate)
+
+
+def read_archive(path: "str | os.PathLike[str]", view: Optional[str] = None) -> Archive:
+    """Parse one `.rrd`, to be read as `view`: one of the robot's views (its
+    first by default), or a state group or camera, for every stream ticked by
+    that one.
+
+    Field order comes from the archive's `portal/schema`: Rerun entities are
+    unordered, and guessing would permute the joints."""
     try:
         from rerun.chunk import RrdReader
     except ImportError as e:  # pragma: no cover - exercised without the extra
@@ -245,16 +273,41 @@ def read_archive(path: "str | os.PathLike[str]") -> Archive:
 
     path = Path(path)
     chunks = RrdReader(path).stream().to_chunks()
-    schema = next((_schema(c) for c in chunks if c.entity_path == "/portal/schema"), None)
-    if schema is None:
+    schema_chunk = next((c for c in chunks if c.entity_path == "/portal/schema"), None)
+    if schema_chunk is None:
         raise ValueError(f"{path.name} has no portal/schema: not written by RrdSink")
+    (text,) = _texts(schema_chunk.to_record_batch(), "TextDocument:text")
+    doc = json.loads(text)
+    if doc.get("version", 1) < _LAYOUT or "robot_schema" not in doc:
+        raise ValueError(f"{path.name} uses an older recording layout than this convert reads (version {_LAYOUT}): record it again with this release")
+    raw_schema = doc["robot_schema"]
+    robot = RobotSchema.parse(raw_schema)
+    streams = {**robot.state, **robot.videos}
+    resolved = _resolve_view(path, robot, streams, view)
+    schema = Schema(
+        session=doc.get("session", ""),
+        state=[f for g in resolved.include if g in robot.state for f in robot.state[g].fields],
+        action=list(robot.action_fields()),
+        cameras=[name for name in resolved.include if name in robot.videos],
+        view=resolved.name,
+        fps=_fps(robot, resolved),
+    )
 
-    archive = Archive(path, schema)
-    states: Dict[int, Dict[str, float]] = {}
-    state_fields = set(schema.state)
+    archive = Archive(path, schema, robot, raw_schema, resolved)
+    state_group = {f: g.name for g in robot.state.values() for f in g.fields}
+    states: Dict[str, Dict[int, Dict[str, float]]] = {g: {} for g in robot.state}
     action_fields = set(schema.action)
+    actions: Dict[Tuple[str, int], _Action] = {}
+
+    def action_rows(sender: str, batch):
+        for robot_us, action_us, value in zip(
+            _times(batch, "robot_time"), _times(batch, "action_time"), _scalars(batch)
+        ):
+            if robot_us is not None and action_us is not None and value is not None:
+                yield actions.setdefault((sender, action_us), _Action(sender, robot_us, action_us)), value
+
     for chunk in chunks:
-        parts = _parts(chunk.entity_path)
+        parts = _entity_parts(chunk.entity_path)
         if chunk.is_static or len(parts) < 2:
             continue
         batch = chunk.to_record_batch()
@@ -263,70 +316,75 @@ def read_archive(path: "str | os.PathLike[str]") -> Archive:
             name = parts[1]
             if name in archive._frames:
                 archive._frames[name].add(_times(batch, "robot_time"), batch)
-            elif name in state_fields:
+            elif name in state_group:
+                series = states[state_group[name]]
                 for ts, value in zip(_times(batch, "robot_time"), _scalars(batch)):
                     if ts is not None and value is not None:
-                        states.setdefault(ts, {})[name] = value
-        elif root == "action" and len(parts) == 3:
-            sender, name = parts[1], parts[2]
-            if name != "active" and name not in action_fields:
-                continue
-            for robot_us, action_us, value in zip(
-                _times(batch, "robot_time"), _times(batch, "action_time"), _scalars(batch)
-            ):
-                if robot_us is None or action_us is None or value is None:
-                    continue
-                action = archive._actions.setdefault((sender, action_us), _Action(robot_us))
-                if name == "active":
-                    action.active = value != 0.0
-                else:
-                    action.values[name] = value
+                        series.setdefault(ts, {})[name] = value
+        elif root == "action" and len(parts) == 3 and parts[2] in action_fields:
+            for action, value in action_rows(parts[1], batch):
+                action.values[parts[2]] = value
+        elif root == "action_active" and len(parts) == 2:
+            for action, value in action_rows(parts[1], batch):
+                action.active = value != 0.0
         elif root == "keypoints" and len(parts) == 2:
             payloads = _texts(batch, "payload")
             senders = _texts(batch, "sender")
             for ts, payload, sender in zip(_times(batch, "robot_time"), payloads, senders):
                 if ts is None:
                     continue
-                archive.keypoints.append(Keypoint(parts[1], _json(payload), ts, sender or ""))
+                try:
+                    payload = json.loads(payload or "{}")
+                except ValueError:
+                    payload = {}
+                if not isinstance(payload, dict):
+                    payload = {}
+                archive.keypoints.append(Keypoint(parts[1], payload, ts, sender or ""))
 
-    archive._states = sorted(
-        (ts, {name: values[name] for name in schema.state})
-        for ts, values in states.items()
-        if len(values) == len(schema.state)
-    )
+    # A group's sample is the fields stamped together; a partial one is no sample.
+    for name, group in robot.state.items():
+        archive._states[name] = sorted(
+            (ts, {f: values[f] for f in group.fields})
+            for ts, values in states[name].items()
+            if len(values) == len(group.fields)
+        )
+    for name, group in robot.action.items():
+        archive._actions[name] = sorted(
+            (
+                _Action(a.sender, a.robot_us, a.action_us, a.active, {f: a.values[f] for f in group.fields})
+                for a in actions.values()
+                if all(f in a.values for f in group.fields)
+            ),
+            key=lambda a: (a.robot_us, a.action_us),
+        )
     for frames in archive._frames.values():
         frames.finish()
     return archive
 
 
-def _schema(chunk) -> Schema:
-    batch = chunk.to_record_batch()
-    (text,) = _texts(batch, "TextDocument:text")
-    doc = json.loads(text)
-    return Schema(
-        session=doc.get("session", ""),
-        state=[f["name"] for f in doc["state"]],
-        action=[f["name"] for f in doc["action"]],
-        cameras=[t["name"] for t in doc["video"]],
+def _resolve_view(path: Path, robot: RobotSchema, streams: Dict[str, Any], view: Optional[str]) -> View:
+    if view in robot.views:
+        return robot.views[view]
+    if view is None and robot.views:
+        return next(iter(robot.views.values()))
+    if view in streams:
+        return View(name=view, rate=streams[view].rate, include=list(streams), tick=view)
+    if not streams:
+        raise ValueError(f"{path.name}: the robot's schema has no state groups or videos to read")
+    if view is None:
+        raise ValueError(
+            f"{path.name}: the robot's schema declares no views; name a state group or camera to "
+            f"tick the rows: {list(streams)}"
+        )
+    raise ValueError(
+        f"no view, state group or camera named {view!r}; views: {list(robot.views)}, streams: {list(streams)}"
     )
 
 
-def _task(kp: Keypoint, rule: EpisodeRule) -> str:
-    task = kp.payload.get("task_description", kp.payload.get("task"))
-    return rule.default_task if task is None else str(task)
-
-
-def _as_of(series: List[Tuple[int, Any]], ts_us: int, max_stale_us: int) -> Optional[Any]:
-    i = bisect.bisect_right(series, ts_us, key=lambda pair: pair[0]) - 1
-    if i < 0 or ts_us - series[i][0] > max_stale_us:
-        return None
-    return series[i][1]
-
-
-def _parts(entity_path: str) -> List[str]:
-    """`/action/lab\\ room/a` -> `["action", "lab room", "a"]`."""
+def _entity_parts(path: str) -> List[str]:
+    """An entity path's parts, unescaped."""
     parts, current, escaped = [], [], False
-    for ch in entity_path.lstrip("/"):
+    for ch in path.lstrip("/"):
         if escaped:
             current.append(ch)
             escaped = False
@@ -361,14 +419,6 @@ def _scalars(batch) -> List[Optional[float]]:
 
 def _texts(batch, column: str) -> List[Optional[str]]:
     return _first(batch.column(column).to_pylist())
-
-
-def _json(text: Optional[str]) -> Dict[str, Any]:
-    try:
-        value = json.loads(text or "{}")
-    except ValueError:
-        return {}
-    return value if isinstance(value, dict) else {}
 
 
 def _blob(batch, column: str, row: int) -> bytes:

@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""`--output lerobotv3`: a LeRobot v3 dataset, written by the installed lerobot."""
 from __future__ import annotations
 
 import argparse
@@ -41,14 +40,10 @@ class LeRobotV3:
         group.add_argument("--private", action="store_true", help="with --push, a private repo")
         group.add_argument("--overwrite", action="store_true",
                            help="replace whatever is already at --root")
-        # Encoder threads have aborted mid-episode on macOS with `BUG IN CLIENT
-        # OF LIBDISPATCH: Semaphore object deallocated while in use`; 1 avoids it.
+        # Encoder threads have aborted on macOS with `BUG IN CLIENT OF
+        # LIBDISPATCH: Semaphore object deallocated while in use`; 1 avoids it.
         group.add_argument("--image-writer-threads", type=int, default=4,
                            help="encoder threads (default 4; use 1 after a libdispatch abort)")
-
-    @staticmethod
-    def from_args(args: argparse.Namespace) -> "LeRobotV3":
-        return LeRobotV3(args)
 
     def __init__(self, args: argparse.Namespace) -> None:
         if args.push and args.repo_id.startswith("local/"):
@@ -78,10 +73,20 @@ class LeRobotV3:
             shutil.rmtree(self.root)
         self._state = spec.schema.state
         self._action = spec.schema.action
+        features = {
+            "observation.state": {"dtype": "float32", "shape": (len(self._state),), "names": self._state},
+            "action": {"dtype": "float32", "shape": (len(self._action),), "names": self._action},
+        }
+        for camera, shape in spec.frame_shapes.items():
+            features[f"observation.images.{camera}"] = {
+                "dtype": "video",
+                "shape": shape,
+                "names": ["height", "width", "channels"],
+            }
         self._dataset = LeRobotDataset.create(
             repo_id=self.repo_id,
             fps=spec.fps,
-            features=_features(spec),
+            features=features,
             root=self.root,
             robot_type=self.robot_type,
             use_videos=True,
@@ -117,16 +122,3 @@ class LeRobotV3:
         if self.push:
             dataset.push_to_hub(private=self.private)
 
-
-def _features(spec: DatasetSpec) -> dict:
-    features = {
-        "observation.state": {"dtype": "float32", "shape": (len(spec.schema.state),), "names": spec.schema.state},
-        "action": {"dtype": "float32", "shape": (len(spec.schema.action),), "names": spec.schema.action},
-    }
-    for camera, shape in spec.frame_shapes.items():
-        features[f"observation.images.{camera}"] = {
-            "dtype": "video",
-            "shape": shape,
-            "names": ["height", "width", "channels"],
-        }
-    return features

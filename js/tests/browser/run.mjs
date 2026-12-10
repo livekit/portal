@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Browser integration tests: every scenario in scenarios.ts, in Chromium,
+// Browser integration tests: every scenario in scenarios.ts not marked skipped, in Chromium,
 // against a LiveKit server (default: `livekit-server --dev`).
 //   pnpm test:browser [name-filter]
 import { fileURLToPath } from 'node:url';
@@ -54,6 +54,8 @@ try {
   });
   await page.goto(server.resolvedUrls.local[0]);
   await page.waitForFunction(() => window.scenarios);
+  const skipped = Object.entries(await page.evaluate(() => window.skipped)).filter(([n]) => n.includes(filter));
+  for (const [name, reason] of skipped) console.log(`skip ${name}: ${reason}`);
   const names = (await page.evaluate(() => Object.keys(window.scenarios))).filter((n) => n.includes(filter));
   for (const name of names) {
     logs.length = 0;

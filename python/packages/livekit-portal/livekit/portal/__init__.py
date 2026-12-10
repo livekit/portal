@@ -12,278 +12,149 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""livekit-portal. Python bindings.
+"""LiveKit Portal: a robot, its operators and observers in one LiveKit room.
 
-Thin ergonomic wrapper over the UniFFI-generated `livekit_portal_ffi`
-module. The generated module already exposes `Portal`, `PortalConfig`, the
-record types (`Observation`, `Action`, `State`, `VideoFrame`, `PortalMetrics`
-and nested submetrics), the `PortalError` exception, and the
-`PortalCallbacks` foreign trait. This module:
-
-  * Renames `VideoFrame` to `VideoFrameData` for backwards API parity with
-    the old protobuf-based wrapper (consumers import `VideoFrameData`).
-  * Adds `Portal.on_action / on_state / on_observation / on_video_frame /
-    on_drop` convenience registrations, routed through an internal dispatcher
-    that implements `PortalCallbacks`. Callbacks run on the asyncio event
-    loop of the thread that registered them (not on the tokio worker that
-    fires the event), matching the previous wrapper's semantics.
-  * Adds frame-normalization on `send_video_frame` (accept bytes or
-    `np.ndarray(H, W, 3)` uint8 and infer W/H from the array).
-
-Frame format is RGB24 in both directions: `send_video_frame` accepts RGB,
-and received `VideoFrameData.data` is packed RGB (`W*H*3` bytes) regardless
-of transport — WebRTC frames are color-converted from I420 in Rust before
-delivery, frame-video frames are codec-decoded to RGB. Use
-`livekit.portal.frame_bytes_to_numpy_rgb` for a typed `(H, W, 3)` view.
+The protocol lives in the Rust core. This module maps its types to Python
+and hops its callbacks onto the asyncio loop.
 """
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
-import logging
 import numbers
-import os
 import threading
 import traceback
-from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
+import weakref
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Set, TypeVar, Union
 
-_log = logging.getLogger(__name__)
+import numpy as np
 
-from . import _frame
-from ._recording import ObserverMetrics, Recorder, SessionInfo, Sink, _Converters
 from . import livekit_portal_ffi as _ffi
-from ._frame import frame_bytes_to_numpy_rgb
+from . import _rpc
+from ._rpc import RpcInvocationData
+from ._frame import VideoFrameData, _array_bytes, frame_bytes_to_numpy_rgb
+from ._recording import (
+    DEFAULT_MAX_QUEUED_FRAMES,
+    DEFAULT_METRICS_INTERVAL_S,
+    ObserverMetrics,
+    Recorder,
+    SessionInfo,
+    Sink,
+)
+from ._schema import (
+    Field,
+    Group,
+    ParticipantSchema,
+    RobotSchema,
+    Rpc,
+    SchemaSource,
+    TypedValue,
+    Video,
+    View,
+    schema_text,
+)
 
-# Re-export generated types that don't carry dtype-sensitive payload. The
-# UniFFI module is the source of truth for these.
 Role = _ffi.Role
-DType = _ffi.DType
-VideoCodec = _ffi.VideoCodec
-FrameSource = _ffi.FrameSource
-StallBehavior = _ffi.StallBehavior
+Source = _ffi.Source
 ActionSubscription = _ffi.ActionSubscription
 TimeSyncSource = _ffi.TimeSyncSource
-FieldSpec = _ffi.FieldSpec
-VideoTrackSpec = _ffi.VideoTrackSpec
-# Deprecated alias. `FrameVideoSpec` was the byte-stream-only record; there is
-# now one spec type for every track, and `frame_video_tracks` returns it.
-FrameVideoSpec = VideoTrackSpec
-VideoFrameData = _ffi.VideoFrame
 PortalMetrics = _ffi.PortalMetrics
 SyncMetrics = _ffi.SyncMetrics
 TransportMetrics = _ffi.TransportMetrics
-BufferMetrics = _ffi.BufferMetrics
 RttMetrics = _ffi.RttMetrics
 TimeSyncMetrics = _ffi.TimeSyncMetrics
 PolicyMetrics = _ffi.PolicyMetrics
 PortalError = _ffi.PortalError
-ConfigFileError = _ffi.ConfigFileError
-RpcInvocationData = _ffi.RpcInvocationData
-RpcError = _ffi.RpcError
-
-# Default JPEG quality for `add_video` with `VideoCodec.MJPEG` when no
-# explicit value is given. Mirrors the Rust core's `DEFAULT_MJPEG_QUALITY`.
-DEFAULT_MJPEG_QUALITY: int = 90
-
-# A schema entry accepted by add_state_typed/add_action_typed. Either a
-# FieldSpec (record passthrough) or a (name, dtype) tuple — the latter is
-# the natural Python shape.
-SchemaEntry = Union[Tuple[str, DType], FieldSpec]
-
-# One field value after `_cast_values` reconstruction. Matches the
-# declared dtype family: `BOOL` → `bool`, integer dtypes → `int`, float
-# dtypes → `float`. Exposed at module scope so static type-checkers can
-# reason about the shape of `action.values` / `state.values` /
-# `observation.state`.
-TypedScalar = Union[bool, int, float]
 
 
-def _to_action_subscription(value: Any) -> "ActionSubscription":
-    """Accept `ActionSubscription` or its name; reject v0.2's bool loudly."""
-    if isinstance(value, bool):
-        raise TypeError(
-            "set_action_subscription no longer takes a bool; pass one of "
-            f"'none', 'active', 'all' (v0.2's {value} is now "
-            f"'{'active' if value else 'none'}')"
-        )
-    if isinstance(value, ActionSubscription):
-        return value
-    if isinstance(value, str) and value.upper() in ActionSubscription.__members__:
-        return ActionSubscription[value.upper()]
-    raise ValueError(f"action subscription must be one of 'none', 'active', 'all', got {value!r}")
+_CONSTANTS = _ffi.constants()
 
 
-def _to_field_specs(schema: Iterable[SchemaEntry]) -> List[FieldSpec]:
-    out: List[FieldSpec] = []
-    for entry in schema:
-        if isinstance(entry, FieldSpec):
-            out.append(entry)
-        else:
-            name, dtype = entry
-            out.append(FieldSpec(name=name, dtype=dtype))
-    return out
+class RpcError(_ffi.RpcError):
+    """Raise it in an RPC to answer the caller with `code` and `message`.
+    A call answered with an error raises it too."""
+
+    NOT_AUTHORIZED = _CONSTANTS.rpc_not_authorized
+    """For a caller that may not call, such as one that is not the active
+    operator."""
+
+    def __init__(self, code: int, message: str, data: Optional[str] = None) -> None:
+        super().__init__(code, message)
+        self.code = code
+        self.message = message
+        self.data = data
+
+    def __str__(self) -> str:
+        return f"rpc error {self.code}: {self.message}"
+
+PROTOCOL_VERSION = _CONSTANTS.protocol_version
 
 
-RESERVED_TELEMETRY_PREFIX = "portal/"
+@dataclass(frozen=True, slots=True)
+class GroupSample:
+    values: Dict[str, TypedValue]
+    timestamp_us: int
+    """The sample's own timestamp, at or before the observation's."""
+    source: "Source"
+    """`LIVE`, `HELD` (older than `max_age`, kept by `stall_behavior: hold`)
+    or `OMITTED` (zeros, `stall_behavior: omit`)."""
 
 
-def _to_telemetry_specs(schema: Iterable[SchemaEntry]) -> List[FieldSpec]:
-    specs = _to_field_specs(schema)
-    for f in specs:
-        if f.name.startswith(RESERVED_TELEMETRY_PREFIX):
-            raise ValueError(
-                f"telemetry field {f.name!r} uses the reserved "
-                f"{RESERVED_TELEMETRY_PREFIX!r} namespace"
-            )
-    return specs
+@dataclass(frozen=True, slots=True)
+class Observation:
+    """What a view saw at `timestamp_us`: from each of its state groups and
+    cameras, the newest sample stamped at or before that time."""
 
+    view: str
+    timestamp_us: int
+    """Pass this as `in_reply_to_ts_us` when answering with an action."""
+    groups: Dict[str, GroupSample]
+    frames: Dict[str, VideoFrameData]
 
-_INT_DTYPES = frozenset(
-    {DType.I32, DType.I16, DType.I8, DType.U32, DType.U16, DType.U8}
-)
-_FLOAT_DTYPES = frozenset({DType.F64, DType.F32})
+    @property
+    def state(self) -> Dict[str, TypedValue]:
+        """Every field of every group in one dict. Field names are unique
+        across groups."""
+        return {name: v for group in self.groups.values() for name, v in group.values.items()}
 
-# numpy is listed in pyproject.toml's runtime deps (camera frames need it).
-# Its scalar types register with `numbers.Integral` / `numbers.Real` for
-# int/float, but `np.bool_` does *not* register as `bool`/`Integral`/`Real`,
-# so accept it explicitly. Falls back cleanly if numpy is somehow absent.
-try:
-    import numpy as _np  # noqa: F401
-    _NUMPY_BOOL_TYPES: Tuple[type, ...] = (bool, _np.bool_)
-except ImportError:  # pragma: no cover
-    _NUMPY_BOOL_TYPES = (bool,)
-
-
-def _validate_send_values(
-    values: Dict[str, Any],
-    schema: List[FieldSpec],
-) -> None:
-    """Reject a send payload whose values' Python types disagree with the
-    declared dtype. Mirrors the core Rust `PortalError::DtypeMismatch`
-    check — raised before we cross the FFI boundary so the caller sees
-    the bug at the earliest point.
-
-    Rules:
-      - `DType.BOOL` → `bool` or `numpy.bool_`.
-      - integer dtypes → any `numbers.Integral` (int, numpy int kinds)
-        except booleans (Python `bool` is-a `int`; `numpy.bool_` is
-        treated the same way to match).
-      - float dtypes → any `numbers.Real` (int, float, numpy numerics)
-        except booleans.
-
-    Keys absent from the schema skip validation — they're reported
-    separately by the core publisher's unknown-key warn path.
-    """
-    # Build a quick lookup once per call. Schemas are small (typical << 32
-    # fields) so the dict overhead is negligible versus a linear scan per
-    # value.
-    declared: Dict[str, DType] = {f.name: f.dtype for f in schema}
-    for name, v in values.items():
-        dtype = declared.get(name)
-        if dtype is None:
-            continue
-        if dtype == DType.BOOL:
-            ok = isinstance(v, _NUMPY_BOOL_TYPES)
-        elif dtype in _INT_DTYPES:
-            ok = (
-                isinstance(v, numbers.Integral)
-                and not isinstance(v, _NUMPY_BOOL_TYPES)
-            )
-        else:  # float dtype
-            ok = (
-                isinstance(v, numbers.Real)
-                and not isinstance(v, _NUMPY_BOOL_TYPES)
-            )
-        if not ok:
-            # `flat_error` on the FFI side means the generated
-            # `PortalError.DtypeMismatch` class takes the formatted
-            # message as a single positional arg; the structured fields
-            # are embedded in the string, matching the error surfaced by
-            # the Rust core.
-            raise PortalError.DtypeMismatch(
-                f"field '{name}' declared as {dtype} but sent as {type(v).__name__}"
-            )
-
-
-def _cast_values(
-    values: Dict[str, float], schema: List[FieldSpec]
-) -> Dict[str, TypedScalar]:
-    """Map each value to its declared Python type: `BOOL` → `bool`, integer
-    dtypes → `int`, float dtypes → `float`. Keys missing from `schema` are
-    dropped; absent schema fields are omitted from the result.
-
-    The core pipeline widens every dtype to `f64` for carry-forward and
-    buffering; because every supported integer dtype (I32/I16/I8 and
-    U32/U16/U8) fits in the 53-bit mantissa of f64, the round trip through
-    the pipeline is lossless and this cast is exact.
-    """
-    out: Dict[str, TypedScalar] = {}
-    for field in schema:
-        if field.name not in values:
-            continue
-        v = values[field.name]
-        if field.dtype == DType.BOOL:
-            out[field.name] = bool(v)
-        elif field.dtype in _INT_DTYPES:
-            out[field.name] = int(v)
-        else:
-            out[field.name] = float(v)
-    return out
-
-
-# --- Delivery records -------------------------------------------------------
-#
-# The FFI delivers Action / State / Observation with `values` as
-# `Dict[str, float]` because the core pipeline is f64 throughout (see
-# rationale on `_cast_values`). The records below wrap the FFI payload,
-# re-cast `values` per the declared schema, and expose `raw_values` as an
-# escape hatch for callers that want the f64 dict (e.g. writing into a
-# numpy buffer without a per-field Python cast).
-#
-# These replace the FFI Observation/Action/State in the public API. They
-# are duck-compatible on the attributes user code reads (`values`,
-# `state`, `frames`, `timestamp_us`).
 
 @dataclass(frozen=True, slots=True)
 class Action:
-    """An action received from the operator.
-
-    `values` holds Python-native types per the declared action schema.
-    `raw_values` is the original `Dict[str, float]` with every dtype
-    widened to `f64`, for callers that want to skip the per-field cast.
-
-    `in_reply_to_ts_us` is the observation timestamp this action was
-    produced from, when the operator passed one. Use it to compute true
-    end-to-end policy latency (`now_us - in_reply_to_ts_us`) instead of
-    network RTT.
-    """
-
-    values: Dict[str, TypedScalar]
-    raw_values: Dict[str, float]
+    group: str
+    values: Dict[str, TypedValue]
     timestamp_us: int
     sender: str
-    """Identity of the operator that produced this action, captured at the
-    active-operator gate (or, for the local echo path, the publisher's
-    own identity). Use this rather than `Operator.active_operator()` to
-    label rows in a recording dataset — it is set at gate time and
-    cannot race with a handoff."""
     active: bool
-    """Whether `sender` was the active operator at gate time. `False` marks
-    a shadow action the robot ignored, only seen with
-    `ActionSubscription.ALL`. It means the action passed the gate, not that
-    the robot carried it out."""
+    """Whether `sender` was the active operator when it arrived. `False`
+    marks an action the robot ignored, seen only with
+    `action_subscription="all"`."""
     in_reply_to_ts_us: Optional[int] = None
+    """Timestamp of the observation this action answers, if any."""
+
+
+@dataclass(frozen=True, slots=True)
+class State:
+    group: str
+    values: Dict[str, TypedValue]
+    timestamp_us: int
+
+
+@dataclass(frozen=True, slots=True)
+class Telemetry:
+    """A telemetry sample from any peer. Never part of an observation."""
+
+    values: Dict[str, TypedValue]
+    timestamp_us: int
+    sender: str
 
 
 @dataclass(frozen=True, slots=True)
 class Keypoint:
-    """An annotation: `{type, payload}`, and that is all Portal defines.
-
-    Portal delivers keypoints but never interprets them. `timestamp_us` is
-    where the mark belongs, on the robot's clock. `sender` is the identity
-    of the participant that sent it.
-    """
+    """An annotation: `{type, payload}`, which Portal delivers and never
+    interprets. `timestamp_us` is where the mark belongs, on the robot's
+    clock."""
 
     type: str
     payload: Dict[str, Any]
@@ -291,1130 +162,328 @@ class Keypoint:
     sender: str
 
 
-@dataclass(frozen=True, slots=True)
-class State:
-    """A state sample received from the robot.
-
-    Semantics for `values` / `raw_values` match `Action`.
-    """
-
-    values: Dict[str, TypedScalar]
-    raw_values: Dict[str, float]
-    timestamp_us: int
+def _from_ffi(values: List[_ffi.FieldValue]) -> Dict[str, TypedValue]:
+    """In schema order."""
+    return {f.name: f.value.v for f in values}
 
 
-@dataclass(frozen=True, slots=True)
-class Telemetry:
-    """A telemetry sample from any peer: side-channel data such as battery,
-    temperatures or CPU load. Never part of an `Observation`.
-
-    Semantics for `values` / `raw_values` match `State`. `sender` is the
-    identity of the peer that published it.
-    """
-
-    values: Dict[str, TypedScalar]
-    raw_values: Dict[str, float]
-    timestamp_us: int
-    sender: str
+def _wrap_action(a: _ffi.Action) -> Action:
+    return Action(a.group, _from_ffi(a.values), a.timestamp_us, a.sender, a.active, a.in_reply_to_ts_us)
 
 
-@dataclass(frozen=True, slots=True)
-class Observation:
-    """A synchronized observation: matched video frames + state sample.
-
-    `state` holds Python-native types per the declared state schema;
-    `raw_state` keeps the f64 dict. `frames` is unchanged from the FFI
-    layer — one entry per registered video track.
-
-    Every registered track always has an entry, even when it went silent:
-    check `frames[name].source` to tell a real match (`FrameSource.LIVE`)
-    from a reused earlier frame (`FrameSource.STALE`) or a synthesized
-    placeholder (`FrameSource.OMITTED`). Only `LIVE` frames are
-    measurements of `timestamp_us`.
-    """
-
-    state: Dict[str, TypedScalar]
-    raw_state: Dict[str, float]
-    frames: Dict[str, VideoFrameData]
-    timestamp_us: int
+def _wrap_state(s: _ffi.State) -> State:
+    return State(s.group, _from_ffi(s.values), s.timestamp_us)
 
 
-def _wrap_action(
-    action: _ffi.Action, schema: List[FieldSpec]
-) -> Action:
-    return Action(
-        values=_cast_values(action.values, schema),
-        raw_values=action.values,
-        timestamp_us=action.timestamp_us,
-        in_reply_to_ts_us=action.in_reply_to_ts_us,
-        sender=action.sender,
-        active=action.active,
-    )
+def _wrap_telemetry(t: _ffi.Telemetry) -> Telemetry:
+    return Telemetry(_from_ffi(t.values), t.timestamp_us, t.sender)
 
 
-def _wrap_keypoint(keypoint: _ffi.Keypoint) -> Keypoint:
-    return Keypoint(
-        type=keypoint.kind,
-        payload=json.loads(keypoint.payload_json),
-        timestamp_us=keypoint.timestamp_us,
-        sender=keypoint.sender,
-    )
+def _wrap_keypoint(k: _ffi.Keypoint) -> Keypoint:
+    return Keypoint(k.kind, json.loads(k.payload_json), k.timestamp_us, k.sender)
 
 
-def _wrap_state(
-    state: _ffi.State, schema: List[FieldSpec]
-) -> State:
-    return State(
-        values=_cast_values(state.values, schema),
-        raw_values=state.values,
-        timestamp_us=state.timestamp_us,
-    )
+def _wrap_observation(o: _ffi.Observation) -> Observation:
+    groups = {name: GroupSample(_from_ffi(g.values), g.timestamp_us, g.source) for name, g in o.groups.items()}
+    frames = {name: VideoFrameData._wrap(f) for name, f in o.frames.items()}
+    return Observation(o.view, o.timestamp_us, groups, frames)
 
 
-def _wrap_telemetry(
-    telemetry: _ffi.Telemetry, schema: List[FieldSpec]
-) -> Telemetry:
-    return Telemetry(
-        values=_cast_values(telemetry.values, schema),
-        raw_values=telemetry.values,
-        timestamp_us=telemetry.timestamp_us,
-        sender=telemetry.sender,
-    )
+def _wrap_actions(raw: Dict[str, _ffi.Action]) -> Dict[str, Action]:
+    return {group: _wrap_action(a) for group, a in raw.items()}
 
 
-def _wrap_observation(
-    obs: _ffi.Observation, state_schema: List[FieldSpec]
-) -> Observation:
-    return Observation(
-        state=_cast_values(obs.state, state_schema),
-        raw_state=obs.state,
-        frames=obs.frames,
-        timestamp_us=obs.timestamp_us,
-    )
+# What the dispatcher and the recorder build from each kind of FFI record.
+_WRAP: Dict[str, Callable[[Any], Any]] = {
+    "action": _wrap_action,
+    "state": _wrap_state,
+    "telemetry": _wrap_telemetry,
+    "keypoint": _wrap_keypoint,
+}
 
 
-# --- Dispatcher -------------------------------------------------------------
+def _to_enum(enum: Any, value: Any) -> Any:
+    if isinstance(value, enum):
+        return value
+    try:
+        return enum[str(value).upper()]
+    except KeyError:
+        names = ", ".join(repr(m.name.lower()) for m in enum)
+        raise ValueError(f"{value!r} is not one of {names}") from None
+
+
+def _to_ffi(values: Mapping[str, Any]) -> Dict[str, _ffi.Value]:
+    """Each value as it is, so the core can refuse a bool for a number field
+    or a fraction for an integer one."""
+    out: Dict[str, _ffi.Value] = {}
+    for name, v in values.items():
+        if type(v).__name__ in ("bool", "bool_"):
+            out[name] = _ffi.Value.BOOL(bool(v))
+        elif isinstance(v, numbers.Integral) and -(2**63) <= v < 2**63:
+            out[name] = _ffi.Value.INT(int(v))
+        else:
+            out[name] = _ffi.Value.FLOAT(float(v))
+    return out
+
 
 class _Dispatcher(_ffi.PortalCallbacks):
-    """Sits behind a Portal as its `PortalCallbacks` implementation.
+    """Rust calls these on its own threads. User code never runs there: it
+    would stall the receive path, and calling back in could deadlock."""
 
-    The foreign-trait methods run on the tokio worker thread that fired the
-    event — we must *not* execute user code there (long work would block the
-    video/state receive path, and reentering the FFI from there would
-    deadlock). Everything is hopped onto the registered asyncio loop via
-    `call_soon_threadsafe`.
-    """
-
-    def __init__(
-        self,
-        action_schema: List[FieldSpec],
-        state_schema: List[FieldSpec],
-        telemetry_schema: List[FieldSpec],
-    ) -> None:
-        self._lock = threading.Lock()
-        self._loop: Optional[asyncio.AbstractEventLoop] = None
-        self._action_cb: Optional[Callable[[Action], Any]] = None
-        self._state_cb: Optional[Callable[[State], Any]] = None
-        self._observation_cb: Optional[Callable[[Observation], Any]] = None
-        self._drop_cb: Optional[Callable[[List[Dict[str, Any]]], Any]] = None
-        # Per-track video callback: track_name → callable(track_name, frame).
-        self._video_cbs: Dict[str, Callable[[str, VideoFrameData], Any]] = {}
-        # Multi-controller callbacks (v0.2). All three are optional; nothing
-        # fires when unset.
-        self._operator_joined_cb: Optional[Callable[[str], Any]] = None
-        self._operator_left_cb: Optional[Callable[[str], Any]] = None
-        self._active_operator_changed_cb: Optional[Callable[[Optional[str]], Any]] = None
-        self._time_synced_cb: Optional[Callable[[], Any]] = None
-        self._keypoint_cb: Optional[Callable[[Keypoint], Any]] = None
-        self._telemetry_cb: Optional[Callable[[Telemetry], Any]] = None
-        # Recording tap: sees every raw record on the delivering thread,
-        # ahead of (and independent of) the user callbacks.
-        self._tap: Optional[Callable[[str, Any], None]] = None
-        # Schemas are frozen at Portal construction and read by the wrap
-        # helpers below on every delivery.
-        self._action_schema = action_schema
-        self._state_schema = state_schema
-        self._telemetry_schema = telemetry_schema
-
-    def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
-        with self._lock:
-            self._loop = loop
+    def __init__(self) -> None:
+        self.loop: Optional[asyncio.AbstractEventLoop] = None
+        # Tasks of async callbacks: the loop holds them only weakly.
+        self.tasks: Set["asyncio.Future[Any]"] = set()
+        self.callbacks: Dict[str, Callable[..., Any]] = {}
+        self.view_callbacks: Dict[str, Callable[[Observation], Any]] = {}
+        self.video_callbacks: Dict[str, Callable[[str, VideoFrameData], Any]] = {}
+        # Recording tap: sees every raw record on the delivering thread.
+        self.tap: Optional[Callable[[str, Any], None]] = None
+        # Runs first on a robot change, on the delivering thread.
+        self.robot_hook: Optional[Callable[[Optional[_ffi.RobotParticipantInfo]], Any]] = None
+        # Runs on the loop when the server ends the connection, before the callback.
+        self.disconnect_hook: Optional[Callable[[], Any]] = None
 
     def _schedule(self, cb: Callable[..., Any], *args: Any) -> None:
-        loop = self._loop
+        loop = self.loop
         if loop is None:
-            _safely_call(cb, *args)
-            return
-        loop.call_soon_threadsafe(_safely_call, cb, *args)
+            self._call(cb, *args)
+        else:
+            loop.call_soon_threadsafe(self._call, cb, *args)
 
-    # --- PortalCallbacks trait impls (called from Rust/tokio thread) --------
+    def _call(self, cb: Callable[..., Any], *args: Any) -> None:
+        """A callback that raises, or a coroutine one whose task does, is
+        reported and the next one still runs."""
+        try:
+            result = cb(*args)
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+            return
+        if inspect.isawaitable(result):
+            task = asyncio.ensure_future(result)
+            self.tasks.add(task)
+            task.add_done_callback(self._task_done)
+
+    def _task_done(self, task: "asyncio.Future[Any]") -> None:
+        self.tasks.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            traceback.print_exception(task.exception())
+
+    def _fire(self, name: str, *args: Any) -> None:
+        cb = self.callbacks.get(name)
+        if cb is not None:
+            self._schedule(cb, *args)
+
+    def _deliver(self, kind: str, raw: Any) -> None:
+        tap = self.tap
+        if tap is not None:
+            tap(kind, raw)
+        cb = self.callbacks.get(kind)
+        if cb is not None:
+            self._schedule(cb, _WRAP[kind](raw))
 
     def on_action(self, action: _ffi.Action) -> None:
-        tap = self._tap
-        if tap is not None:
-            tap("action", action)
-        cb = self._action_cb
-        if cb is not None:
-            self._schedule(cb, _wrap_action(action, self._action_schema))
+        self._deliver("action", action)
 
     def on_state(self, state: _ffi.State) -> None:
-        tap = self._tap
-        if tap is not None:
-            tap("state", state)
-        cb = self._state_cb
-        if cb is not None:
-            self._schedule(cb, _wrap_state(state, self._state_schema))
-
-    def on_observation(self, observation: _ffi.Observation) -> None:
-        cb = self._observation_cb
-        if cb is not None:
-            self._schedule(
-                cb, _wrap_observation(observation, self._state_schema)
-            )
-
-    def on_video_frame(self, track_name: str, frame: VideoFrameData) -> None:
-        tap = self._tap
-        if tap is not None:
-            tap("frame", (track_name, frame))
-        cb = self._video_cbs.get(track_name)
-        if cb is not None:
-            self._schedule(cb, track_name, frame)
-
-    def on_drop(self, dropped: List[Dict[str, float]]) -> None:
-        cb = self._drop_cb
-        if cb is not None:
-            # Drops are the state values that couldn't be matched to a
-            # frame. Cast each to typed values so the callback sees the
-            # same shape it gets from `on_state` / `on_observation`.
-            typed = [_cast_values(d, self._state_schema) for d in dropped]
-            self._schedule(cb, typed)
-
-    def on_operator_joined(self, identity: str) -> None:
-        cb = self._operator_joined_cb
-        if cb is not None:
-            self._schedule(cb, identity)
-
-    def on_operator_left(self, identity: str) -> None:
-        cb = self._operator_left_cb
-        if cb is not None:
-            self._schedule(cb, identity)
-
-    def on_active_operator_changed(self, identity: Optional[str]) -> None:
-        cb = self._active_operator_changed_cb
-        if cb is not None:
-            self._schedule(cb, identity)
-
-    def on_time_synced(self) -> None:
-        cb = self._time_synced_cb
-        if cb is not None:
-            self._schedule(cb)
-
-    def on_keypoint(self, keypoint: _ffi.Keypoint) -> None:
-        tap = self._tap
-        if tap is not None:
-            tap("keypoint", keypoint)
-        cb = self._keypoint_cb
-        if cb is not None:
-            self._schedule(cb, _wrap_keypoint(keypoint))
+        self._deliver("state", state)
 
     def on_telemetry(self, telemetry: _ffi.Telemetry) -> None:
-        tap = self._tap
-        if tap is not None:
-            tap("telemetry", telemetry)
-        cb = self._telemetry_cb
-        if cb is not None:
-            self._schedule(cb, _wrap_telemetry(telemetry, self._telemetry_schema))
+        self._deliver("telemetry", telemetry)
 
-    # --- Registration (from Python user thread) -----------------------------
+    def on_keypoint(self, keypoint: _ffi.Keypoint) -> None:
+        self._deliver("keypoint", keypoint)
 
-    def set_action(self, cb: Callable[[Action], Any]) -> None:
-        self._action_cb = cb
-
-    def set_state(self, cb: Callable[[State], Any]) -> None:
-        self._state_cb = cb
-
-    def set_observation(self, cb: Callable[[Observation], Any]) -> None:
-        self._observation_cb = cb
-
-    def set_drop(self, cb: Callable[[List[Dict[str, Any]]], Any]) -> None:
-        self._drop_cb = cb
-
-    def set_video(self, track_name: str, cb: Callable[[str, VideoFrameData], Any]) -> None:
-        self._video_cbs[track_name] = cb
-
-    def set_operator_joined(self, cb: Callable[[str], Any]) -> None:
-        self._operator_joined_cb = cb
-
-    def set_operator_left(self, cb: Callable[[str], Any]) -> None:
-        self._operator_left_cb = cb
-
-    def set_active_operator_changed(self, cb: Callable[[Optional[str]], Any]) -> None:
-        self._active_operator_changed_cb = cb
-
-    def set_time_synced(self, cb: Callable[[], Any]) -> None:
-        self._time_synced_cb = cb
-
-    def set_tap(self, tap: Optional[Callable[[str, Any], None]]) -> None:
-        self._tap = tap
-
-    def set_keypoint(self, cb: Callable[[Keypoint], Any]) -> None:
-        self._keypoint_cb = cb
-
-    def set_telemetry(self, cb: Callable[[Telemetry], Any]) -> None:
-        self._telemetry_cb = cb
-
-
-_uniffi_bound_loop: Optional[asyncio.AbstractEventLoop] = None
-_uniffi_bound_loop_lock = threading.Lock()
-
-
-def _set_uniffi_event_loop(loop: asyncio.AbstractEventLoop) -> None:
-    """Point UniFFI's global async-trait dispatch at `loop`.
-
-    The underlying `uniffi_set_default_event_loop` is a process-global — multiple
-    Portals on different asyncio loops in the same process will collide.
-    Warn on mismatch so the misuse is at least visible rather than a silent
-    cross-loop dispatch. The normal single-loop case is a no-op on the
-    second call.
-    """
-    global _uniffi_bound_loop
-    with _uniffi_bound_loop_lock:
-        if _uniffi_bound_loop is loop:
+    def on_observation(self, observation: _ffi.Observation) -> None:
+        every = self.callbacks.get("observation")
+        one = self.view_callbacks.get(observation.view)
+        if every is None and one is None:
             return
-        if _uniffi_bound_loop is not None and _uniffi_bound_loop.is_running():
-            _log.warning(
-                "livekit-portal: multiple Portals bound to different asyncio "
-                "loops in the same process; RPC handler dispatch will run on "
-                "the most-recently-connected loop. This is a UniFFI "
-                "limitation (uniffi_set_default_event_loop is process-global)."
-            )
-        _uniffi_bound_loop = loop
-        _ffi.uniffi_set_default_event_loop(loop)
+        wrapped = _wrap_observation(observation)
+        for cb in (one, every):
+            if cb is not None:
+                self._schedule(cb, wrapped)
+
+    def on_video_frame(self, video: str, handle: _ffi.VideoFrame) -> None:
+        tap = self.tap
+        cb = self.video_callbacks.get(video)
+        if tap is None and cb is None:
+            return
+        frame = VideoFrameData._wrap(handle)
+        if tap is not None:
+            tap("frame", (video, frame))
+        if cb is not None:
+            self._schedule(cb, video, frame)
+
+    def on_participants_changed(self, participants: List[_ffi.ParticipantInfo]) -> None:
+        self._fire("participants_changed", participants)
+
+    def on_active_operator_changed(self, identity: Optional[str]) -> None:
+        self._fire("active_operator_changed", identity)
+
+    def on_robot_changed(self, robot: Optional[_ffi.RobotParticipantInfo]) -> None:
+        hook = self.robot_hook
+        if hook is not None:
+            hook(robot)
+
+    def on_disconnected(self, reason: str) -> None:
+        hook = self.disconnect_hook
+        if hook is not None:
+            self._schedule(hook)
+        self._fire("disconnected", reason)
 
 
-def _safely_call(cb: Callable[..., Any], *args: Any) -> None:
+_T = TypeVar("_T")
+
+
+async def _rpc_errors(call: Awaitable[_T]) -> _T:
+    """An error a call is answered with, as `RpcError`."""
     try:
-        result = cb(*args)
-        # If the user registered `async def`, schedule the coroutine on the
-        # current event loop. `call_soon_threadsafe` runs the outer callable
-        # inside the loop thread, so `get_event_loop` here is safe.
-        if asyncio.iscoroutine(result):
-            asyncio.ensure_future(result)
-    except BaseException:  # noqa: BLE001
-        traceback.print_exc()
+        return await call
+    except _ffi.PortalError.Rpc as e:
+        raise RpcError(e.code, e.message, e.data) from None
 
 
-# --- RPC handler adapter ----------------------------------------------------
+_ffi_loop: Optional[asyncio.AbstractEventLoop] = None
+_ffi_loop_lock = threading.Lock()
+
+
+def _start_ffi_loop() -> None:
+    """UniFFI runs an RPC handler on one process-wide loop. This one only
+    passes each call on to the loop of the peer it is for."""
+    global _ffi_loop
+    with _ffi_loop_lock:
+        if _ffi_loop is not None:
+            return
+        loop = asyncio.new_event_loop()
+        threading.Thread(target=loop.run_forever, name="livekit-portal-rpc", daemon=True).start()
+        _ffi.uniffi_set_default_event_loop(loop)
+        _ffi_loop = loop
+
+
+_RPC_APPLICATION_ERROR = _CONSTANTS.rpc_application_error
+
+
+def _application_error(message: str) -> _ffi.RpcError:
+    return _ffi.RpcError.Error(code=_RPC_APPLICATION_ERROR, message=message, data=None)
 
 
 class _RpcHandlerAdapter(_ffi.RpcHandler):
-    """Wrap a user callable so it satisfies the UniFFI async trait.
+    """Calls the function with the payload's arguments and answers with its
+    return value as JSON. `RpcError` reaches the caller as raised; anything
+    else that goes wrong is an application error."""
 
-    Accepts either `async def handle(data) -> str` or sync `def handle(data) -> str`.
-    Sync callables run inline on the asyncio loop, so handlers doing blocking
-    work should use `async def` and `await asyncio.to_thread(...)` themselves.
-    Raising `RpcError.Error` propagates to the caller; any other exception
-    becomes a generic application error (code 1500).
-    """
-
-    def __init__(self, callback: Callable[[RpcInvocationData], Any]) -> None:
+    def __init__(self, declared: _rpc.Declared, dispatcher: _Dispatcher) -> None:
         super().__init__()
-        self._callback = callback
+        self._declared = declared
+        self._dispatcher = dispatcher
 
-    async def handle(self, data: RpcInvocationData) -> str:
+    async def handle(self, data: _ffi.RpcInvocationData) -> str:
+        loop = self._dispatcher.loop
+        if loop is None:
+            raise _application_error("the peer is not connected")
+        answer = asyncio.run_coroutine_threadsafe(self._answer(RpcInvocationData._from_ffi(data)), loop)
+        return await asyncio.wrap_future(answer)
+
+    async def _answer(self, data: RpcInvocationData) -> str:
+        declared = self._declared
         try:
-            result = self._callback(data)
-            if asyncio.iscoroutine(result):
-                return await result
-            return result  # type: ignore[return-value]
-        except (_ffi.RpcError, asyncio.CancelledError):
-            # RpcError: user-signalled application error, propagate verbatim.
-            # CancelledError: the Rust side dropped the future (timeout or
-            # caller cancellation); let asyncio unwind the task cleanly
-            # instead of writing a bogus result on a torn-down handle.
+            kwargs = declared.arguments(data)
+        except _rpc.InvalidArguments as e:
+            raise _application_error(f"invalid arguments for {declared.name}: {e}") from None
+        try:
+            result = declared.fn(**kwargs)
+            if inspect.isawaitable(result):
+                result = await result
+        except RpcError as e:
+            raise _ffi.RpcError.Error(code=e.code, message=e.message, data=e.data) from e
+        except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
-            raise _ffi.RpcError.Error(
-                code=1500,
-                message=f"handler raised {type(e).__name__}: {e}",
-                data=None,
-            ) from e
+            raise _application_error(f"handler raised {type(e).__name__}: {e}") from e
+        try:
+            return _rpc.to_json(result)
+        except (TypeError, ValueError) as e:
+            raise _application_error(f"{declared.name} returned a value JSON cannot hold: {e}") from None
 
 
-# --- PortalConfig -----------------------------------------------------------
+class _Peer:
+    _role: "Role"
 
-class PortalConfig:
-    """Builder for a Portal session.
-
-    State (`video_track_specs`, `state_schema`, `action_schema`) is mirrored
-    in Python for fast lookup — the Rust side owns the authoritative copy.
-    Use `add_state_typed` / `add_action_typed` with `(name, DType)` pairs to
-    declare fields.
-    """
-
-    __slots__ = (
-        "_inner",
-        "_session",
-        "_role",
-        "_video_track_specs",
-        "_state_schema",
-        "_action_schema",
-        "_telemetry_schema",
-    )
-
-    def __init__(self, session: str, role: Role) -> None:
-        self._inner = _ffi.PortalConfig(session, role)
-        self._session = session
-        self._role = role
-        self._video_track_specs: List[VideoTrackSpec] = []
-        self._state_schema: List[FieldSpec] = []
-        self._action_schema: List[FieldSpec] = []
-        self._telemetry_schema: List[FieldSpec] = []
-
-    @classmethod
-    def from_yaml_str(
-        cls,
-        yaml: str,
-        session: str,
-        role: Role,
-    ) -> "PortalConfig":
-        """Build a `PortalConfig` from a YAML string.
-
-        The YAML describes the shareable wire contract — schemas, video
-        tracks, sync knobs. `session` and `role` are supplied at the call
-        site since they're per-process identity, so the same file is
-        reusable across robot and operator processes. The shared E2EE
-        key, when used, must be applied with `set_e2ee_key` after loading.
-
-        Raises `ConfigFileError` for parse errors, unknown versions, and
-        invalid configs (duplicate tracks, bad dtypes, out-of-range
-        values).
-        """
-        inner = _ffi.PortalConfig.from_yaml_str(yaml, session, role)
-        return cls._from_inner(inner, session, role)
-
-    @classmethod
-    def from_yaml_file(
-        cls,
-        path: Union[str, os.PathLike],
-        session: str,
-        role: Role,
-    ) -> "PortalConfig":
-        """Convenience wrapper around `from_yaml_str` that reads `path`
-        from disk first.
-        """
-        with open(path, "r", encoding="utf-8") as f:
-            return cls.from_yaml_str(f.read(), session, role)
-
-    @classmethod
-    def _from_inner(
-        cls,
-        inner: _ffi.PortalConfig,
-        session: str,
-        role: Role,
-    ) -> "PortalConfig":
-        # Bypass __init__ — `inner` is already a fully built FFI config.
-        # Mirror the schemas back into Python-side state by reading the
-        # FFI accessors so downstream consumers (`Portal.__init__`,
-        # introspection properties) see the same shape they would on a
-        # programmatic build.
-        instance = cls.__new__(cls)
-        instance._inner = inner
-        instance._session = session
-        instance._role = role
-        instance._video_track_specs = list(inner.video_track_specs())
-        instance._state_schema = list(inner.state_schema())
-        instance._action_schema = list(inner.action_schema())
-        instance._telemetry_schema = list(inner.telemetry_schema())
-        return instance
-
-    @property
-    def session(self) -> str:
-        return self._session
-
-    @property
-    def role(self) -> Role:
-        return self._role
-
-    @property
-    def video_tracks(self) -> List[str]:
-        """Names of every declared video track, in declaration order.
-
-        Every name passed to `add_video` is here, whatever codec it was
-        given — the codec picks the wire transport, not whether the track
-        counts as declared. For the codecs and encoder options too, see
-        `video_track_specs`.
-        """
-        return [s.name for s in self._video_track_specs]
-
-    @property
-    def video_track_specs(self) -> List[VideoTrackSpec]:
-        """Every declared video track with its codec and options, in
-        declaration order. The full readback of what `add_video` was given.
-        """
-        return list(self._video_track_specs)
-
-    @property
-    def frame_video_tracks(self) -> List[VideoTrackSpec]:
-        """The byte-stream subset of `video_track_specs` — the tracks whose
-        codec (`RAW` / `PNG` / `MJPEG`) rides a per-frame byte stream rather
-        than the WebRTC media path.
-
-        A filtered view, not a second list: everything here is also in
-        `video_tracks`. Callers that only want to know what was declared
-        want `video_tracks`.
-        """
-        return list(self._inner.frame_video_tracks())
-
-    @property
-    def state_fields(self) -> List[str]:
-        return [f.name for f in self._state_schema]
-
-    @property
-    def action_fields(self) -> List[str]:
-        return [f.name for f in self._action_schema]
-
-    @property
-    def state_schema(self) -> List[FieldSpec]:
-        return list(self._state_schema)
-
-    @property
-    def action_schema(self) -> List[FieldSpec]:
-        return list(self._action_schema)
-
-    @property
-    def telemetry_fields(self) -> List[str]:
-        return [f.name for f in self._telemetry_schema]
-
-    @property
-    def telemetry_schema(self) -> List[FieldSpec]:
-        return list(self._telemetry_schema)
-
-    # Sync / transport knobs are not mirrored Python-side — read them back
-    # from the FFI config, which owns the authoritative value.
-
-    @property
-    def fps(self) -> int:
-        """Unified observation rate in Hz. Defaults to 30."""
-        return self._inner.fps()
-
-    @property
-    def slack(self) -> int:
-        """Ticks of pipeline headroom. Defaults to 5."""
-        return self._inner.slack()
-
-    @property
-    def tolerance(self) -> float:
-        """Frame-match window, in tick intervals at `fps`. Defaults to 1.5."""
-        return self._inner.tolerance()
-
-    @property
-    def state_reliable(self) -> bool:
-        """Whether state packets go out on the reliable channel."""
-        return self._inner.state_reliable()
-
-    @property
-    def action_reliable(self) -> bool:
-        """Whether action packets go out on the reliable channel."""
-        return self._inner.action_reliable()
-
-    @property
-    def action_max_age_ms(self) -> Optional[int]:
-        """Lossy actions older than this on arrival are dropped. `None` keeps all."""
-        return self._inner.action_max_age_ms()
-
-    @property
-    def reuse_stale_frames(self) -> bool:
-        """Whether a state past its video match window reuses the last
-        emitted frame instead of being dropped.
-        """
-        return self._inner.reuse_stale_frames()
-
-    @property
-    def action_subscription(self) -> "ActionSubscription":
-        """Which received actions reach `on_action`. Operator-side only —
-        the robot always processes the active operator's actions.
-        """
-        return self._inner.action_subscription()
-
-    @property
-    def has_e2ee_key(self) -> bool:
-        """Whether a shared E2EE key has been set. The key bytes are not
-        readable back — this only reports presence.
-        """
-        return self._inner.has_e2ee_key()
-
-    def add_video(
+    def __init__(
         self,
-        name: str,
-        codec: VideoCodec = VideoCodec.H264,
-        quality: int = DEFAULT_MJPEG_QUALITY,
-        max_bitrate_kbps: Optional[int] = None,
+        robot_schema: Optional[str],
         *,
-        simulcast: Optional[bool] = None,
-        screencast: Optional[bool] = None,
-        stall_behavior: Optional["StallBehavior"] = None,
-        max_lag_ms: Optional[int] = None,
-        width: Optional[int] = None,
-        height: Optional[int] = None,
+        meta: Optional[Mapping[str, Any]] = None,
+        e2ee_key: Optional[bytes] = None,
+        time_sync_source: Union["TimeSyncSource", str] = "portal",
+        action_subscription: Union["ActionSubscription", str] = "none",
+        _clock_skew_us: int = 0,
     ) -> None:
-        """Declare a video track.
-
-        Every declared track — whatever its codec — comes back from
-        `video_tracks`, `video_track_specs`, and `on_video_frame`.
-
-        `codec` picks both the encoding and the wire transport. The
-        user-facing send/receive API is identical regardless of codec —
-        `send_video_frame` accepts RGB and `on_video_frame` /
-        `get_video_frame` deliver RGB.
-
-          * `VideoCodec.H264` (default), `VideoCodec.VP8`, `VideoCodec.VP9`,
-            `VideoCodec.AV1`, `VideoCodec.H265` — WebRTC media path.
-            Real-time RTP/SRTP, lossy, best-effort. Lowest end-to-end latency
-            at scale. `quality` is ignored. `max_bitrate_kbps` caps the
-            encoder's peak rate (a ceiling, not a target); `None` uses the
-            default 10 Mbps. AV1/H265 support is platform- and peer-dependent;
-            confirm both ends negotiate the codec before relying on it.
-          * `VideoCodec.RAW` — byte-stream RGB24, deflated on the wire
-            (~2x on camera frames, costing more sender CPU than PNG's
-            encode). `quality` is ignored.
-          * `VideoCodec.PNG` — byte-stream, lossless. ~1.6-3x compression on
-            camera frames. `quality` is ignored.
-          * `VideoCodec.MJPEG` — byte-stream, lossy per-frame JPEG. ~8-17x
-            compression at quality 90, sub-millisecond decode. Use for
-            inference where frame independence matters but bit-exactness
-            doesn't.
-
-        `quality` is in 1..=100 and is honored for `VideoCodec.MJPEG`. It is
-        ignored for every other codec. `max_bitrate_kbps` is honored for the
-        WebRTC codecs (H264/VP8/VP9/AV1/H265) and ignored otherwise. Track
-        names must be unique across all `add_video` calls; a duplicate raises.
-
-        `simulcast` and `screencast` are keyword-only, apply to the WebRTC
-        codecs only, and both default to `False`.
-
-        `stall_behavior` and `max_lag_ms` are keyword-only per-track overrides
-        of `set_stall_behavior` / `set_max_lag_ms`, given here so a track's
-        whole configuration reads in one place. `None` on either inherits the
-        config-wide default. Both are read on the receiving side, so they have
-        no effect in a `RobotConfig`.
-
-          * `simulcast=True` publishes several spatial layers at once so the
-            SFU can hand each subscriber the layer their link can carry. Costs
-            encode CPU per extra layer. Worth it only when several operators
-            subscribe over links of differing quality. A single-operator
-            teleop session gains nothing.
-          * `screencast=True` marks the source as screen content. libwebrtc
-            picks its degradation preference from this flag. Camera content
-            (the default) uses MAINTAIN_FRAMERATE, which holds the frame rate
-            and **rescales the frame** whenever CPU or bandwidth gets tight,
-            so subscribers see the resolution shift mid-session. Screen
-            content uses MAINTAIN_RESOLUTION, which pins the frame geometry
-            and drops frames under the same pressure. Turn this on when a
-            policy needs a fixed frame shape more than it needs smooth motion.
-
-        `width` and `height` are keyword-only and give the frame size you will
-        pass to `send_video_frame` on a WebRTC track. libwebrtc sets up the
-        encoder for this size when the track is published, before any frame
-        exists. Leave both out and it is set up for 640x480: larger frames
-        still go out, but with added latency, tens of milliseconds with H264
-        at 720p and above. Give both or neither; both must be even. Ignored
-        for the byte-stream codecs.
-
-        **Byte-stream latency** (RAW, PNG, MJPEG): every byte-stream track
-        shares one SCTP data channel, about 5 MB/s on localhost, so latency
-        and the fps ceiling follow from encoded size. A 640x480 MJPEG q90
-        camera frame (~60-85 KB) arrives in ~40 ms on localhost; PNG or RAW
-        at that size takes ~70-105 ms. See docs/07-frame-video.md.
-        """
-        if (width is None) != (height is None):
-            raise ValueError("width and height must be given together")
-        self._inner.add_video(
-            name,
-            codec,
-            quality,
-            max_bitrate_kbps,
-            simulcast,
-            screencast,
-            stall_behavior,
-            max_lag_ms,
-            width,
-            height,
+        self._time_sync_source = _to_enum(TimeSyncSource, time_sync_source)
+        options = _ffi.Options(
+            e2ee_key=e2ee_key,
+            time_sync_source=self._time_sync_source,
+            action_subscription=_to_enum(ActionSubscription, action_subscription),
+            meta_json=json.dumps({} if meta is None else meta),
+            clock_skew_us=_clock_skew_us,
         )
-        self._video_track_specs = list(self._inner.video_track_specs())
-
-    def add_state_typed(self, schema: Iterable[SchemaEntry]) -> None:
-        """Declare state fields with per-field dtype.
-
-        Accepts an iterable of `(name, DType)` tuples or `FieldSpec` records.
-        Order is significant and must match on both peers.
-        """
-        specs = _to_field_specs(schema)
-        self._inner.add_state_typed(specs)
-        self._state_schema.extend(specs)
-
-    def add_action_typed(self, schema: Iterable[SchemaEntry]) -> None:
-        """Declare action fields with per-field dtype.
-
-        Accepts an iterable of `(name, DType)` tuples or `FieldSpec` records.
-        Order is significant and must match on both peers.
-        """
-        specs = _to_field_specs(schema)
-        self._inner.add_action_typed(specs)
-        self._action_schema.extend(specs)
-
-    def add_telemetry_typed(self, schema: Iterable[SchemaEntry]) -> None:
-        """Declare telemetry fields with per-field dtype.
-
-        Telemetry is side-channel data any peer may publish with
-        `send_telemetry`: lossy, and never bundled into observations.
-        Names may be namespaced with `/` (`"power/battery_v"`); the
-        `portal/` namespace is reserved and raises `ValueError`. Order is
-        significant and must match on every peer.
-        """
-        specs = _to_telemetry_specs(schema)
-        self._inner.add_telemetry_typed(specs)
-        self._telemetry_schema.extend(specs)
-
-    def set_fps(self, fps: int) -> None:
-        self._inner.set_fps(fps)
-
-    def set_slack(self, ticks: int) -> None:
-        self._inner.set_slack(ticks)
-
-    def set_tolerance(self, ticks: float) -> None:
-        self._inner.set_tolerance(ticks)
-
-    def set_state_reliable(self, reliable: bool) -> None:
-        self._inner.set_state_reliable(reliable)
-
-    def set_action_reliable(self, reliable: bool) -> None:
-        self._inner.set_action_reliable(reliable)
-
-    def set_action_max_age_ms(self, ms: Optional[int]) -> None:
-        self._inner.set_action_max_age_ms(ms)
-
-    def _set_clock_skew_us(self, skew_us: int) -> None:
-        """Test hook: shift this peer's local clock by `skew_us`."""
-        self._inner.set_clock_skew_us(skew_us)
-
-    def set_observation_sync(self, enable: bool) -> None:
-        """Bundle state and frames into observations. On by default for
-        operators. Only a peer that consumes bundles live needs it, in
-        practice a policy: a teleoperator flies on the newest frame and a
-        recorder stores raw streams for offline alignment.
-
-        Off means the sync buffer never runs: `on_observation` and
-        `get_observation` raise `PortalError.ObservationSyncDisabled`,
-        `on_drop` never fires, `metrics().sync` stays empty, and `slack`,
-        `tolerance`, `stall_behavior` and `max_lag_ms` do nothing (Portal
-        warns once if you set them). Frames and states still arrive through
-        `on_video_frame` and `on_state`.
-        """
-        self._inner.set_observation_sync(enable)
-
-    @property
-    def observation_sync(self) -> bool:
-        return self._inner.observation_sync()
-
-    def set_time_sync_source(self, source: "TimeSyncSource") -> None:
-        """Where `now_us()` comes from. `TimeSyncSource.PORTAL` (default)
-        syncs to the robot's clock. `TimeSyncSource.SYSTEM` trusts the host
-        clock, for hosts already kept in step by PTP or GPS.
-        """
-        self._inner.set_time_sync_source(source)
-
-    @property
-    def time_sync_source(self) -> "TimeSyncSource":
-        return self._inner.time_sync_source()
-
-    def set_e2ee_key(self, key: bytes) -> None:
-        """Set a shared E2EE key. Both peers must call this with the same key
-        before connecting. The key is used as a GCM-AES shared secret for all
-        media tracks and data channels.
-        """
-        self._inner.set_e2ee_key(bytes(key))
-
-    def set_reuse_stale_frames(self, enable: bool) -> None:
-        """Reuse the most recent already-emitted frame on a track when the
-        current state has no in-range match. Video "freezes" on the last good
-        frame during loss, but state keeps flowing — every state becomes an
-        observation once every track has emitted at least once.
-
-        Off by default (strict drop-on-horizon). Turn on for data collection
-        or logging where losing state is worse than a transient video freeze.
-        Leave off for real-time control where a stale frame would misalign
-        the perception/action loop.
-
-        .. deprecated::
-            Use ``set_stall_behavior(StallBehavior.FREEZE)``, which is this plus
-            ``set_max_lag_ms(0)``.
-        """
-        self._inner.set_reuse_stale_frames(enable)
-
-    def set_stall_behavior(self, policy: "StallBehavior") -> None:
-        """How a moment is resolved when a video track goes silent for longer
-        than its `max_lag`. Applies to every track without a per-track
-        override; see `set_track_stall_behavior`.
-
-        **Receiving side only.** Observations are assembled where they are
-        consumed, so this is read on the `Operator` and is a no-op on
-        `RobotConfig`. Nothing about a stall crosses the wire: a silent track
-        is by definition sending nothing, so the substitute frame is
-        synthesized locally by the subscriber that noticed the gap.
-
-        `StallBehavior.DROP` (the default) emits no observation — the state
-        still reaches the drop callback, but the healthy tracks in that
-        moment go with it, so an operator screen stays dark while one camera
-        is down. `StallBehavior.FREEZE` holds the silent track's last good
-        frame. `StallBehavior.OMIT` substitutes a visible placeholder, so the
-        healthy tracks keep flowing.
-
-        Whichever fires, the frame carries a `FrameSource` saying which it
-        was. Check `frames[name].source` before feeding an observation to a
-        policy or writing it to a dataset.
-        """
-        self._inner.set_stall_behavior(policy)
-
-    def set_max_lag_ms(self, ms: int) -> None:
-        """How far the fastest-advancing stream may run past a moment before
-        that moment resolves without a silent track — in milliseconds of
-        **sender-clock time**, not wall-clock.
-
-        This is a statement about stream position, not a stopwatch. It is
-        evaluated when a packet arrives, so a burst of buffered frames can
-        cross it in far less real time, and if every stream goes quiet
-        nothing fires at all (nothing is being emitted either). Staying on
-        sender clocks is what keeps sync decisions reproducible.
-
-        Defaults to `slack / fps` — where state-buffer capacity would have
-        evicted the moment anyway — so the default timing is unchanged from
-        earlier versions. `0` resolves immediately, without waiting.
-
-        **Receiving side only**, like `set_stall_behavior`.
-        """
-        self._inner.set_max_lag_ms(ms)
-
-    def set_track_stall_behavior(self, track: str, policy: "StallBehavior") -> None:
-        """Per-track override for `set_stall_behavior`.
-
-        Use it when tracks differ in how load-bearing they are: a wrist
-        camera a policy depends on may warrant `DROP` (no observation beats
-        a wrong one), while a scene camera warrants `OMIT` so its failure
-        does not take the rest of the frame set down with it.
-        """
-        self._inner.set_track_stall_behavior(track, policy)
-
-    def set_track_max_lag_ms(self, track: str, ms: int) -> None:
-        """Per-track override for `set_max_lag_ms`."""
-        self._inner.set_track_max_lag_ms(track, ms)
-
-    def set_action_subscription(self, subscription: "ActionSubscription | str") -> None:
-        """Operator-side: which received actions reach `on_action` /
-        `get_action`. Pass an `ActionSubscription` or its name:
-
-        - `"none"` (default): nothing.
-        - `"active"`: the active operator's actions, what the robot executes.
-        - `"all"`: every operator's actions. `Action.active` is `False` for
-          the ones the gate dropped, e.g. to record a shadow policy.
-
-        A local filter: actions are broadcast either way. The operator also
-        sees its own sends, echoed locally, whenever the subscription would
-        have delivered them. No-op on the Robot side.
-        """
-        self._inner.set_action_subscription(_to_action_subscription(subscription))
-
-    def close(self) -> None:
-        """No-op: UniFFI releases the Rust-side handle when Python GC drops
-        the last reference. Kept for backwards compatibility with callers
-        that explicitly `close()`.
-        """
-        # Drop our reference so the underlying Arc can be released.
-        self._inner = None  # type: ignore[assignment]
-
-
-# --- Portal -----------------------------------------------------------------
-
-class Portal:
-    """Main session object.
-
-    Construct with a `PortalConfig`, then `await connect(url, token)`.
-    Register push callbacks with `on_action / on_state / on_observation /
-    on_video_frame / on_drop`.
-    """
-
-    __slots__ = (
-        "_inner",
-        "_dispatcher",
-        "_state_fields",
-        "_action_fields",
-        "_state_schema",
-        "_action_schema",
-        "_telemetry_schema",
-        "_video_tracks",
-    )
-
-    def __init__(self, config: PortalConfig) -> None:
-        # Wrap the unified FFI Portal. The `Robot` / `Operator` role facades
-        # reuse `_over` to wrap an `_ffi.Robot` / `_ffi.Operator` instead —
-        # the ergonomic layer below is identical regardless of which FFI
-        # object backs it, since all three expose the same method names.
-        self._init(
-            lambda dispatcher: _ffi.Portal(config._inner, dispatcher),
-            config.state_schema,
-            config.action_schema,
-            config.telemetry_schema,
-        )
-
-    @classmethod
-    def _over(
-        cls,
-        inner_factory: Callable[["_Dispatcher"], Any],
-        state_schema: List[FieldSpec],
-        action_schema: List[FieldSpec],
-        telemetry_schema: List[FieldSpec],
-    ) -> "Portal":
-        """Build a Portal over a prebuilt FFI object. `inner_factory`
-        receives the dispatcher and must return the FFI object constructed
-        with it as its callbacks (e.g. `_ffi.Robot(cfg, dispatcher)`). Used
-        by the `Robot` / `Operator` facades so the role split lives in Rust
-        while this ergonomic layer stays shared.
-        """
-        self = cls.__new__(cls)
-        self._init(inner_factory, state_schema, action_schema, telemetry_schema)
-        return self
-
-    def _init(
-        self,
-        inner_factory: Callable[["_Dispatcher"], Any],
-        state_schema: List[FieldSpec],
-        action_schema: List[FieldSpec],
-        telemetry_schema: List[FieldSpec],
-    ) -> None:
-        # Schema snapshots let delivery records reconstruct Python types
-        # per declared dtype — the FFI boundary delivers everything as
-        # `Dict[str, float]` (the core pipeline is f64 throughout).
-        self._state_schema: List[FieldSpec] = list(state_schema)
-        self._action_schema: List[FieldSpec] = list(action_schema)
-        self._telemetry_schema: List[FieldSpec] = list(telemetry_schema)
-        self._dispatcher = _Dispatcher(
-            self._action_schema, self._state_schema, self._telemetry_schema
-        )
-        self._inner = inner_factory(self._dispatcher)
-        # Snapshot what the Rust side confirmed it was built with.
-        self._state_fields: List[str] = list(self._inner.state_fields())
-        self._action_fields: List[str] = list(self._inner.action_fields())
-        self._video_tracks: List[str] = list(self._inner.video_tracks())
-
-    # -- async lifecycle -----------------------------------------------------
+        self._dispatcher = _Dispatcher()
+        init = _ffi.PortalInit(role=self._role, robot_schema_yaml=robot_schema, options=options)
+        self._inner = _ffi.Portal(init, self._dispatcher)
 
     async def connect(self, url: str, token: str) -> None:
-        # Callbacks fire on tokio workers; hop them onto this loop. The
-        # UniFFI-generated RPC handler dispatch also needs to know which
-        # loop to run async foreign-trait methods on, since it's invoked
-        # from a tokio worker with no asyncio loop of its own.
-        loop = asyncio.get_running_loop()
-        self._dispatcher.bind_loop(loop)
-        _set_uniffi_event_loop(loop)
+        """Join the room. The token needs `canUpdateOwnMetadata`: a peer
+        announces its role as participant attributes."""
+        # Callbacks and RPC handlers run on this loop.
+        self._dispatcher.loop = asyncio.get_running_loop()
+        _start_ffi_loop()
         await self._inner.connect(url, token)
 
     async def disconnect(self) -> None:
         await self._inner.disconnect()
 
-    # -- send (sync, fire-and-forget) ----------------------------------------
+    def on_disconnected(self, callback: Callable[[str], Any]) -> None:
+        """Fires when the server or the network ends the connection, with
+        LiveKit's name for the reason, such as `PARTICIPANT_REMOVED`. The
+        peer can `connect` again. `disconnect` does not fire it."""
+        self._dispatcher.callbacks["disconnected"] = callback
 
-    def send_video_frame(
-        self,
-        track_name: str,
-        frame: Any,
-        width: Optional[int] = None,
-        height: Optional[int] = None,
-        timestamp_us: Optional[int] = None,
-    ) -> None:
-        rgb, w, h = _frame.normalize_rgb(frame, width, height)
-        self._inner.send_video_frame(track_name, rgb, w, h, timestamp_us)
+    @property
+    def role(self) -> "Role":
+        return self._role
 
-    def send_state(
-        self,
-        values: Dict[str, Any],
-        timestamp_us: Optional[int] = None,
-    ) -> None:
-        """Publish a state sample (robot role only). Each value's Python
-        type must match the field's declared dtype: `True` / `False` for
-        `DType.BOOL`, `int` for integer dtypes, `int` or `float` for
-        float dtypes. A mismatch raises `PortalError.DtypeMismatch`
-        before any packet is sent.
-        """
-        _validate_send_values(values, self._state_schema)
-        self._inner.send_state(values, timestamp_us)
+    @property
+    def identity(self) -> Optional[str]:
+        """`None` until connected."""
+        return self._inner.identity()
 
-    def send_action(
-        self,
-        values: Dict[str, Any],
-        timestamp_us: Optional[int] = None,
-        in_reply_to_ts_us: Optional[int] = None,
-    ) -> None:
-        """Publish an action (operator role only). Same validation rules
-        as `send_state`.
+    @property
+    def room_name(self) -> Optional[str]:
+        """`None` until connected."""
+        return self._inner.room_name()
 
-        Pass `in_reply_to_ts_us=obs.timestamp_us` to give the receiver
-        the data needed to compute true end-to-end policy latency
-        (`metrics.policy.e2e_us_*`). Leave it `None` for unsolicited
-        publishes (teleop, idle commands).
-        """
-        _validate_send_values(values, self._action_schema)
-        self._inner.send_action(values, timestamp_us, in_reply_to_ts_us)
+    def get_time_us(self) -> int:
+        """Now, in microseconds on the robot's clock. Before the first sync
+        it is local time. After it, it goes backwards only when the robot's
+        clock turns out more than 1 s behind, as after a robot restart."""
+        return self._inner.get_time_us()
 
-    def send_telemetry(
-        self,
-        values: Dict[str, Any],
-        timestamp_us: Optional[int] = None,
-    ) -> None:
-        """Publish a telemetry sample (any role). Call it at whatever rate
-        suits you; Portal never sends telemetry on its own. Fields left out
-        carry forward their last sent value. Same validation rules as
-        `send_state`. Raises `PortalError.NoTelemetrySchema` when no
-        telemetry fields were declared.
-        """
-        _validate_send_values(values, self._telemetry_schema)
-        self._inner.send_telemetry(values, timestamp_us)
+    def is_time_synced(self) -> bool:
+        return self._inner.is_time_synced()
 
-    # -- pull (sync, latest-wins) --------------------------------------------
-
-    def get_observation(self) -> Optional[Observation]:
-        raw = self._inner.get_observation()
-        return None if raw is None else _wrap_observation(raw, self._state_schema)
-
-    def get_action(self) -> Optional[Action]:
-        raw = self._inner.get_action()
-        return None if raw is None else _wrap_action(raw, self._action_schema)
-
-    def get_state(self) -> Optional[State]:
-        raw = self._inner.get_state()
-        return None if raw is None else _wrap_state(raw, self._state_schema)
+    def send_telemetry(self, values: Mapping[str, Any], timestamp_us: Optional[int] = None) -> None:
+        """Send the schema's `telemetry:` fields. A field left out carries
+        forward its last sent value."""
+        self._inner.send_telemetry(_ffi.SendTelemetry(values=_to_ffi(values), timestamp_us=timestamp_us))
 
     def get_telemetry(self, sender: str) -> Optional[Telemetry]:
-        """Latest telemetry received from `sender`, or `None`."""
         raw = self._inner.get_telemetry(sender)
-        return None if raw is None else _wrap_telemetry(raw, self._telemetry_schema)
+        return None if raw is None else _wrap_telemetry(raw)
 
-    def get_video_frame(self, track_name: str) -> Optional[VideoFrameData]:
-        return self._inner.get_video_frame(track_name)
-
-    # -- push callbacks ------------------------------------------------------
-
-    def on_action(self, callback: Callable[[Action], Any]) -> None:
-        self._dispatcher.set_action(callback)
-
-    def on_state(self, callback: Callable[[State], Any]) -> None:
-        self._dispatcher.set_state(callback)
-
-    def on_observation(self, callback: Callable[[Observation], Any]) -> None:
-        if not self._inner.observation_sync():
-            raise PortalError.ObservationSyncDisabled(
-                "observation sync is off on this peer; turn it on with "
-                "set_observation_sync(True), or use on_state and on_video_frame"
-            )
-        self._dispatcher.set_observation(callback)
-
-    def on_video_frame(
-        self,
-        track_name: str,
-        callback: Callable[[str, VideoFrameData], Any],
-    ) -> None:
-        self._dispatcher.set_video(track_name, callback)
-
-    def on_drop(
-        self,
-        callback: Callable[[List[Dict[str, Any]]], Any],
-    ) -> None:
-        """`callback(dropped)` receives a list of typed state dicts that
-        couldn't be matched to a video frame. Each dict mirrors
-        `observation.state` — Python-native types per the declared schema.
-        """
-        self._dispatcher.set_drop(callback)
-
-    # -- multi-controller ----------------------------------------------------
-
-    def local_identity(self) -> Optional[str]:
-        """Own LiveKit identity once connected. `None` before `connect()`."""
-        return self._inner.local_identity()
-
-    def active_operator(self) -> Optional[str]:
-        """Identity of the operator the robot is currently listening to,
-        or `None` if no operator is selected.
-
-        On Robot side this is the local pointer (also broadcast as the
-        `lk.portal.active_operator` attribute). On Operator side this is a
-        mirror of the robot's attribute, kept in sync via attribute change
-        events.
-        """
-        return self._inner.active_operator()
-
-    async def set_active_operator(self, identity: Optional[str]) -> None:
-        """Set the active operator.
-
-        On Robot side this updates the local pointer and broadcasts via
-        the robot's own attributes. On Operator side this dispatches a
-        `portal.set_active_operator` RPC to the robot. Pass `None` to
-        clear and drop all incoming actions.
-        """
-        await self._inner.set_active_operator(identity)
-
-    def operators(self) -> List[str]:
-        """Identities of currently-connected operators (excluding self)."""
-        return list(self._inner.operators())
-
-    def observers(self) -> List[str]:
-        """Connected observers (excluding self). Listed apart from
-        `operators()`, since observers never drive."""
-        return self._inner.observers()
-
-    def robot_identity(self) -> Optional[str]:
-        """Identity of the robot in the room, or `None`. Operator-side
-        helper, derived from the robot's `lk.portal.role` attribute.
-        """
-        return self._inner.robot_identity()
-
-    def on_operator_joined(self, callback: Callable[[str], Any]) -> None:
-        """Fire when an operator joins the room."""
-        self._dispatcher.set_operator_joined(callback)
-
-    def on_operator_left(self, callback: Callable[[str], Any]) -> None:
-        """Fire when an operator leaves the room. Note: the robot's
-        `active_operator` pointer is **not** auto-cleared on disconnect
-        — it stays pinned so a same-identity reconnect resumes control.
-        """
-        self._dispatcher.set_operator_left(callback)
-
-    def on_active_operator_changed(
-        self,
-        callback: Callable[[Optional[str]], Any],
-    ) -> None:
-        """Fire when the robot's `active_operator` attribute changes (or,
-        on Robot side, when the local pointer is updated). Argument is
-        the new identity, or `None` if cleared.
-        """
-        self._dispatcher.set_active_operator_changed(callback)
-
-    # -- time sync -----------------------------------------------------------
-
-    def now_us(self) -> int:
-        """Now, in microseconds on the robot's clock. On the robot this is its
-        own clock; before the first sync it is local time. At the first sync it
-        switches to the robot's clock in one step, possibly backwards; after
-        that it never repeats and never goes backwards.
-        """
-        return self._inner.now_us()
-
-    def on_time_synced(self, callback: Callable[[], Any]) -> None:
-        """Fire on the first sync with the robot's clock, and after each
-        resync. Runs on this Portal's asyncio loop.
-        """
-        self._dispatcher.set_time_synced(callback)
-
-    # -- keypoints -----------------------------------------------------------
+    def on_telemetry(self, callback: Callable[[Telemetry], Any]) -> None:
+        self._dispatcher.callbacks["telemetry"] = callback
 
     async def send_keypoint(
         self,
@@ -1423,772 +492,541 @@ class Portal:
         timestamp_us: Optional[int] = None,
     ) -> List[str]:
         """Send an annotation to everyone in the room, this peer included.
+        `timestamp_us` defaults to `get_time_us()`.
 
-        A keypoint is `{type, payload}`: `type` is any string and `payload`
-        any JSON object (default `{}`). Portal never interprets either.
-        `timestamp_us` is where the mark belongs and defaults to `now_us()`;
-        a teleoperator passes the timestamp of the frame on screen.
-
-        Returns the observers that were present. An empty list means no one
-        recorded the mark.
-
-        The encoded keypoint must fit in one data packet, about 64 KB on a
-        default LiveKit server. A larger one raises `PortalError.Room` with the
-        server's limit; put bulky data elsewhere and reference it.
-        """
-        if not isinstance(type, str):
-            raise TypeError(f"keypoint type must be a str, got {type.__class__.__name__}")
+        Returns the observers present: an empty list means no one recorded
+        it. Must fit in one data packet, about 64 KB on a default server."""
         if payload is None:
             payload = {}
-        if not isinstance(payload, dict):
+        elif not isinstance(payload, dict):
             raise TypeError(f"keypoint payload must be a dict, got {payload.__class__.__name__}")
-        return list(await self._inner.send_keypoint(type, json.dumps(payload), timestamp_us))
+        keypoint = _ffi.SendKeypoint(kind=type, payload_json=json.dumps(payload), timestamp_us=timestamp_us)
+        return list(await self._inner.send_keypoint(keypoint))
 
     def on_keypoint(self, callback: Callable[[Keypoint], Any]) -> None:
-        """Fire on every keypoint in the room, this peer's own included."""
-        self._dispatcher.set_keypoint(callback)
-
-    def on_telemetry(self, callback: Callable[[Telemetry], Any]) -> None:
-        """Fire on every telemetry sample from another peer. Check
-        `telemetry.sender` to tell peers apart."""
-        self._dispatcher.set_telemetry(callback)
-
-    def register_rpc_method(
-        self,
-        method: str,
-        handler: Callable[[RpcInvocationData], Any],
-    ) -> None:
-        """Register a handler for `method`. The handler is invoked on this
-        Portal's asyncio loop whenever a peer calls `perform_rpc(method, ...)`.
-
-        `handler` may be a regular `def` returning `str`, or an `async def`
-        returning `str`. To signal an application error, `raise
-        RpcError.Error(code=..., message=..., data=...)` — that will be
-        serialized back to the caller.
-        """
-        wrapper = _RpcHandlerAdapter(handler)
-        self._inner.register_rpc_method(method, wrapper)
-
-    def unregister_rpc_method(self, method: str) -> None:
-        self._inner.unregister_rpc_method(method)
-
-    async def perform_rpc(
-        self,
-        method: str,
-        payload: str = "",
-        destination: Optional[str] = None,
-        response_timeout_ms: Optional[int] = None,
-    ) -> str:
-        """Invoke `method` on the peer. When `destination` is omitted,
-        Portal routes to the obvious counterpart — robot for an Operator,
-        the active operator for a Robot — falling back to the single
-        remote participant if no pointer is set. Returns the handler's
-        string payload.
-        """
-        return await self._inner.perform_rpc(
-            destination,
-            method,
-            payload,
-            response_timeout_ms,
-        )
-
-    # -- metrics -------------------------------------------------------------
-
-    def metrics(self) -> PortalMetrics:
-        return self._inner.metrics()
-
-    def reset_metrics(self) -> None:
-        self._inner.reset_metrics()
-
-    # -- cleanup -------------------------------------------------------------
-
-    def close(self) -> None:
-        """No-op: UniFFI releases the Rust-side handle when Python GC drops
-        the last reference. Kept for backwards compatibility."""
-        self._inner = None  # type: ignore[assignment]
-
-
-# ---------------------------------------------------------------------------
-# v0.2 role-specific config + classes.
-#
-# These are thin wrappers around the unified `Portal` / `PortalConfig` that
-# hide the wrong-role methods and split the config types. The Rust core stays
-# unified; both `Robot` and `Operator` instantiate the same `Portal` class
-# under the hood. `Portal` / `PortalConfig` / `Role` remain exported for v0.1
-# compatibility.
-# ---------------------------------------------------------------------------
-
-
-class _RoleConfigBase:
-    """Shared declaration surface for `RobotConfig` and `OperatorConfig`.
-
-    Wraps the role-specific FFI config (`_ffi.RobotConfig` /
-    `_ffi.OperatorConfig`), which pins the role in Rust — the role split
-    lives in the bindings rather than being reconstructed here. Declarative
-    methods forward through after the Python-side ergonomic conversion
-    (codec defaults, `(name, DType)` tuple sugar). Schemas are read back
-    from the FFI config, not mirrored in Python.
-    """
-
-    __slots__ = ("_inner", "_session", "_role")
-
-    def __init__(self, inner: Any, session: str, role: Role) -> None:
-        # `inner` is a prebuilt `_ffi.RobotConfig` / `_ffi.OperatorConfig`.
-        # `session` / `role` are kept Python-side for the properties since
-        # the FFI config doesn't expose them back.
-        self._inner = inner
-        self._session = session
-        self._role = role
-
-    @property
-    def session(self) -> str:
-        return self._session
-
-    @property
-    def role(self) -> Role:
-        return self._role
-
-    @property
-    def video_tracks(self) -> List[str]:
-        """Names of every declared video track, in declaration order.
-
-        Every name passed to `add_video` is here, whatever codec it was
-        given — the codec picks the wire transport, not whether the track
-        counts as declared. For the codecs and encoder options too, see
-        `video_track_specs`.
-        """
-        return list(self._inner.video_tracks())
-
-    @property
-    def video_track_specs(self) -> List[VideoTrackSpec]:
-        """Every declared video track with its codec and options, in
-        declaration order. The full readback of what `add_video` was given.
-        """
-        return list(self._inner.video_track_specs())
-
-    @property
-    def frame_video_tracks(self) -> List[VideoTrackSpec]:
-        """The byte-stream subset of `video_track_specs` — the tracks whose
-        codec (`RAW` / `PNG` / `MJPEG`) rides a per-frame byte stream rather
-        than the WebRTC media path.
-
-        A filtered view, not a second list: everything here is also in
-        `video_tracks`. Callers that only want to know what was declared
-        want `video_tracks`.
-        """
-        return list(self._inner.frame_video_tracks())
-
-    @property
-    def state_schema(self) -> List[FieldSpec]:
-        return list(self._inner.state_schema())
-
-    @property
-    def action_schema(self) -> List[FieldSpec]:
-        return list(self._inner.action_schema())
-
-    @property
-    def telemetry_schema(self) -> List[FieldSpec]:
-        return list(self._inner.telemetry_schema())
-
-    @property
-    def fps(self) -> int:
-        """Unified observation rate in Hz. Defaults to 30."""
-        return self._inner.fps()
-
-    @property
-    def slack(self) -> int:
-        """Ticks of pipeline headroom. Defaults to 5."""
-        return self._inner.slack()
-
-    @property
-    def tolerance(self) -> float:
-        """Frame-match window, in tick intervals at `fps`. Defaults to 1.5."""
-        return self._inner.tolerance()
-
-    @property
-    def state_reliable(self) -> bool:
-        """Whether state packets go out on the reliable channel."""
-        return self._inner.state_reliable()
-
-    @property
-    def action_reliable(self) -> bool:
-        """Whether action packets go out on the reliable channel."""
-        return self._inner.action_reliable()
-
-    @property
-    def action_max_age_ms(self) -> Optional[int]:
-        """Lossy actions older than this on arrival are dropped. `None` keeps all."""
-        return self._inner.action_max_age_ms()
-
-    @property
-    def reuse_stale_frames(self) -> bool:
-        """Whether a state past its video match window reuses the last
-        emitted frame instead of being dropped.
-        """
-        return self._inner.reuse_stale_frames()
-
-    @property
-    def action_subscription(self) -> "ActionSubscription":
-        """Which received actions reach `on_action`. Reports what was set;
-        on `RobotConfig` it has no effect.
-        """
-        return self._inner.action_subscription()
-
-    @property
-    def has_e2ee_key(self) -> bool:
-        """Whether a shared E2EE key has been set. The key bytes are not
-        readable back — this only reports presence.
-        """
-        return self._inner.has_e2ee_key()
-
-    def add_video(
-        self,
-        name: str,
-        codec: VideoCodec = VideoCodec.H264,
-        quality: int = DEFAULT_MJPEG_QUALITY,
-        max_bitrate_kbps: Optional[int] = None,
-        *,
-        simulcast: Optional[bool] = None,
-        screencast: Optional[bool] = None,
-        stall_behavior: Optional["StallBehavior"] = None,
-        max_lag_ms: Optional[int] = None,
-        width: Optional[int] = None,
-        height: Optional[int] = None,
-    ) -> None:
-        """Declare a video track. See `PortalConfig.add_video`."""
-        if (width is None) != (height is None):
-            raise ValueError("width and height must be given together")
-        self._inner.add_video(
-            name,
-            codec,
-            quality,
-            max_bitrate_kbps,
-            simulcast,
-            screencast,
-            stall_behavior,
-            max_lag_ms,
-            width,
-            height,
-        )
-
-    def add_state_typed(self, schema: Iterable[SchemaEntry]) -> None:
-        self._inner.add_state_typed(_to_field_specs(schema))
-
-    def add_action_typed(self, schema: Iterable[SchemaEntry]) -> None:
-        self._inner.add_action_typed(_to_field_specs(schema))
-
-    def add_telemetry_typed(self, schema: Iterable[SchemaEntry]) -> None:
-        """Declare telemetry fields. See `PortalConfig.add_telemetry_typed`."""
-        self._inner.add_telemetry_typed(_to_telemetry_specs(schema))
-
-    def set_fps(self, fps: int) -> None:
-        self._inner.set_fps(fps)
-
-    def set_slack(self, ticks: int) -> None:
-        self._inner.set_slack(ticks)
-
-    def set_tolerance(self, ticks: float) -> None:
-        self._inner.set_tolerance(ticks)
-
-    def set_state_reliable(self, reliable: bool) -> None:
-        self._inner.set_state_reliable(reliable)
-
-    def set_action_reliable(self, reliable: bool) -> None:
-        self._inner.set_action_reliable(reliable)
-
-    def set_action_max_age_ms(self, ms: Optional[int]) -> None:
-        self._inner.set_action_max_age_ms(ms)
-
-    def _set_clock_skew_us(self, skew_us: int) -> None:
-        """Test hook: shift this peer's local clock by `skew_us`."""
-        self._inner.set_clock_skew_us(skew_us)
-
-    def set_time_sync_source(self, source: "TimeSyncSource") -> None:
-        """Where `now_us()` comes from. `TimeSyncSource.PORTAL` (default)
-        syncs to the robot's clock. `TimeSyncSource.SYSTEM` trusts the host
-        clock, for hosts already kept in step by PTP or GPS.
-        """
-        self._inner.set_time_sync_source(source)
-
-    @property
-    def time_sync_source(self) -> "TimeSyncSource":
-        return self._inner.time_sync_source()
-
-    def set_e2ee_key(self, key: bytes) -> None:
-        self._inner.set_e2ee_key(bytes(key))
-
-    def set_reuse_stale_frames(self, enable: bool) -> None:
-        self._inner.set_reuse_stale_frames(enable)
-
-    def set_stall_behavior(self, policy: "StallBehavior") -> None:
-        self._inner.set_stall_behavior(policy)
-
-    def set_max_lag_ms(self, ms: int) -> None:
-        self._inner.set_max_lag_ms(ms)
-
-    def set_track_stall_behavior(self, track: str, policy: "StallBehavior") -> None:
-        self._inner.set_track_stall_behavior(track, policy)
-
-    def set_track_max_lag_ms(self, track: str, ms: int) -> None:
-        self._inner.set_track_max_lag_ms(track, ms)
-
-    def set_action_subscription(self, subscription: "ActionSubscription | str") -> None:
-        """Which received actions reach `on_action`: `"none"` (default),
-        `"active"` or `"all"`. See `PortalConfig.set_action_subscription`.
-        No-op on `RobotConfig`.
-        """
-        self._inner.set_action_subscription(_to_action_subscription(subscription))
-
-
-class RobotConfig(_RoleConfigBase):
-    """Robot-side session config. Same declarative surface as
-    `OperatorConfig`; the Role is pinned to `Role.ROBOT` internally by the
-    underlying `_ffi.RobotConfig`.
-    """
-
-    def __init__(self, session: str) -> None:
-        super().__init__(_ffi.RobotConfig(session), session, Role.ROBOT)
-
-    @classmethod
-    def from_yaml_str(cls, yaml: str, session: str) -> "RobotConfig":
-        """Build a `RobotConfig` from a YAML string. See
-        `PortalConfig.from_yaml_str` for the schema and semantics.
-        """
-        inner = _ffi.RobotConfig.from_yaml_str(yaml, session)
-        obj = cls.__new__(cls)
-        _RoleConfigBase.__init__(obj, inner, session, Role.ROBOT)
-        return obj
-
-    @classmethod
-    def from_yaml_file(
-        cls,
-        path: Union[str, os.PathLike],
-        session: str,
-    ) -> "RobotConfig":
-        with open(path, "r", encoding="utf-8") as f:
-            return cls.from_yaml_str(f.read(), session)
-
-
-class _ReceivingRoleConfigBase(_RoleConfigBase):
-    """Observation-sync knobs, on the configs of roles that receive state."""
-
-    __slots__ = ()
-
-    def set_observation_sync(self, enable: bool) -> None:
-        """Bundle state and frames into observations. On by default for
-        operators, off for observers. Only a peer that consumes bundles live needs it, in
-        practice a policy: a teleoperator flies on the newest frame and a
-        recorder stores raw streams for offline alignment.
-
-        Off means the sync buffer never runs: `on_observation` and
-        `get_observation` raise `PortalError.ObservationSyncDisabled`,
-        `on_drop` never fires, `metrics().sync` stays empty, and `slack`,
-        `tolerance`, `stall_behavior` and `max_lag_ms` do nothing (Portal
-        warns once if you set them). Frames and states still arrive through
-        `on_video_frame` and `on_state`.
-        """
-        self._inner.set_observation_sync(enable)
-
-    @property
-    def observation_sync(self) -> bool:
-        return self._inner.observation_sync()
-
-
-class OperatorConfig(_ReceivingRoleConfigBase):
-    """Operator-side session config. Same declarative surface as
-    `RobotConfig`; the Role is pinned to `Role.OPERATOR` by the underlying
-    `_ffi.OperatorConfig`.
-
-    Identity is set on the LiveKit access token (`with_identity(...)` at
-    mint time) and read back via `Operator.local_identity()` after
-    `connect()`. There is no config-level identity field — the token is
-    the only source of truth, and accepting one here would only let the
-    two disagree.
-    """
-
-    def __init__(self, session: str) -> None:
-        super().__init__(_ffi.OperatorConfig(session), session, Role.OPERATOR)
-
-    @classmethod
-    def from_yaml_str(cls, yaml: str, session: str) -> "OperatorConfig":
-        """Build an `OperatorConfig` from a YAML string. See
-        `PortalConfig.from_yaml_str` for the schema and semantics.
-        """
-        inner = _ffi.OperatorConfig.from_yaml_str(yaml, session)
-        obj = cls.__new__(cls)
-        _RoleConfigBase.__init__(obj, inner, session, Role.OPERATOR)
-        return obj
-
-    @classmethod
-    def from_yaml_file(
-        cls,
-        path: Union[str, os.PathLike],
-        session: str,
-    ) -> "OperatorConfig":
-        with open(path, "r", encoding="utf-8") as f:
-            return cls.from_yaml_str(f.read(), session)
-
-
-
-class ObserverConfig(_ReceivingRoleConfigBase):
-    """Observer-side session config. Same declarative surface as
-    `OperatorConfig`, but defaults to `action_subscription="active"` and
-    observation sync off: an observer records raw streams and the actions
-    the robot executes. Declare the same schemas and tracks as the robot.
-    """
-
-    def __init__(self, session: str) -> None:
-        super().__init__(_ffi.ObserverConfig(session), session, Role.OBSERVER)
-
-    @classmethod
-    def from_yaml_str(cls, yaml: str, session: str) -> "ObserverConfig":
-        """Build an `ObserverConfig` from a YAML string. See
-        `PortalConfig.from_yaml_str` for the schema and semantics.
-        """
-        inner = _ffi.ObserverConfig.from_yaml_str(yaml, session)
-        obj = cls.__new__(cls)
-        _RoleConfigBase.__init__(obj, inner, session, Role.OBSERVER)
-        return obj
-
-    @classmethod
-    def from_yaml_file(
-        cls,
-        path: Union[str, os.PathLike],
-        session: str,
-    ) -> "ObserverConfig":
-        with open(path, "r", encoding="utf-8") as f:
-            return cls.from_yaml_str(f.read(), session)
-
-
-
-class _RoleBase:
-    """What every role facade shares: lifecycle, actions received, the
-    control plane, keypoints, telemetry, RPC and metrics. Each facade backs
-    itself with a `Portal` built over its role's FFI object.
-    """
-
-    __slots__ = ("_portal",)
-
-    async def connect(self, url: str, token: str) -> None:
-        await self._portal.connect(url, token)
-
-    async def disconnect(self) -> None:
-        await self._portal.disconnect()
-
-    def close(self) -> None:
-        self._portal.close()
-
-    def metrics(self) -> PortalMetrics:
-        return self._portal.metrics()
-
-    def on_action(self, callback: Callable[[Action], Any]) -> None:
-        """Fire on each action this peer receives. The robot gets the active
-        operator's. An operator or observer gets what its action subscription
-        lets through (`"active"` or `"all"`); operators default to `"none"`,
-        observers to `"active"`. `action.sender` and `action.active` are
-        stamped at gate time; use them for dataset row labels rather than
-        `active_operator()` to avoid handoff races.
-        """
-        self._portal.on_action(callback)
-
-    def get_action(self) -> Optional[Action]:
-        """Latest delivered action, or `None` if none received."""
-        return self._portal.get_action()
-
-    def local_identity(self) -> Optional[str]:
-        return self._portal.local_identity()
-
-    def active_operator(self) -> Optional[str]:
-        return self._portal.active_operator()
+        self._dispatcher.callbacks["keypoint"] = callback
+
+    def get_participants(self) -> List["Participant"]:
+        """Every operator and observer in the room, sorted by identity, each
+        listed once its schema has arrived. This peer and the robot
+        excluded."""
+        return [Participant(info, self) for info in self._inner.get_participants()]
+
+    async def find_participant(self, identity: str, timeout: float = 10.0) -> "Participant":
+        """Wait for the operator or observer `identity` to join, and for its
+        schema. Raises `PortalError.NoParticipant` after `timeout` seconds."""
+        info = await self._inner.find_participant(identity, int(timeout * 1000))
+        return Participant(info, self)
+
+    def on_participants_changed(self, callback: Callable[[List["Participant"]], Any]) -> None:
+        """Fires with `get_participants()` when an operator or observer joins
+        (once its schema has arrived), leaves, or comes back with another
+        schema."""
+        # Weak: Rust holds the dispatcher, so a strong reference back to this
+        # peer would keep it, and its connection, alive after it is dropped.
+        owner = weakref.ref(self)
+
+        def wrap(infos: List[_ffi.ParticipantInfo]) -> Any:
+            peer = owner()
+            if peer is not None:
+                return callback([Participant(info, peer) for info in infos])
+
+        self._dispatcher.callbacks["participants_changed"] = wrap
+
+    def get_active_operator(self) -> Optional[str]:
+        """The operator whose actions the robot executes, if any."""
+        return self._inner.get_active_operator()
 
     async def set_active_operator(self, identity: Optional[str]) -> None:
-        await self._portal.set_active_operator(identity)
+        """Choose whose actions the robot executes. `None` makes it drop
+        every action. On an operator or observer this asks the robot, and
+        a refusal raises `RpcError`."""
+        await _rpc_errors(self._inner.set_active_operator(identity))
 
-    def operators(self) -> List[str]:
-        return self._portal.operators()
+    def on_active_operator_changed(self, callback: Callable[[Optional[str]], Any]) -> None:
+        """The active operator is not cleared when it leaves, so the same
+        identity resumes control when it comes back."""
+        self._dispatcher.callbacks["active_operator_changed"] = callback
 
-    def observers(self) -> List[str]:
-        return self._portal.observers()
-
-    def on_operator_joined(self, callback: Callable[[str], Any]) -> None:
-        self._portal.on_operator_joined(callback)
-
-    def on_operator_left(self, callback: Callable[[str], Any]) -> None:
-        self._portal.on_operator_left(callback)
-
-    def on_active_operator_changed(
+    def rpc(
         self,
-        callback: Callable[[Optional[str]], Any],
-    ) -> None:
-        self._portal.on_active_operator_changed(callback)
+        fn: Optional[Callable[..., Any]] = None,
+        *,
+        name: Optional[str] = None,
+        description: Optional[str] = None,
+        timeout: float = 10.0,
+        hidden: bool = False,
+    ) -> Any:
+        """Declare an RPC, before `connect`: `@peer.rpc` or `@peer.rpc(...)`
+        on a `def` or `async def`, run on this peer's asyncio loop.
 
-    def now_us(self) -> int:
-        """Now, in microseconds on the robot's clock."""
-        return self._portal.now_us()
+        Its name is the function's, its description the docstring, and its
+        parameters the type hints: `bool`, `int`, `float`, `str`, `list[T]`,
+        `dict`, `Optional[T]`, `Literal[...]`, or a dataclass or `TypedDict`
+        for an object. `Annotated[T, "text"]` describes one; a default makes
+        it optional. A parameter typed `RpcInvocationData` gets the call
+        itself. A call's arguments are checked against the hints, and the
+        return value is sent back as JSON. `raise RpcError(code, message)`
+        answers with that code; a handler checks `call.caller_identity`
+        itself to refuse a caller.
 
-    def on_time_synced(self, callback: Callable[[], Any]) -> None:
-        """Fire on the first sync with the robot's clock, and after each resync."""
-        self._portal.on_time_synced(callback)
+        `timeout` is how many seconds a caller waits. The RPC is listed in
+        the schema this peer stores, so every other peer and agent can call
+        it. A `hidden` one is left out: it still answers a call by name, but
+        no peer or agent sees it, so a caller waits the default timeout."""
 
-    async def send_keypoint(
-        self,
-        type: str,
-        payload: Optional[Dict[str, Any]] = None,
-        timestamp_us: Optional[int] = None,
-    ) -> List[str]:
-        """Send an annotation to the room. See `Portal.send_keypoint`."""
-        return await self._portal.send_keypoint(type, payload, timestamp_us)
+        def declare(fn: Callable[..., Any]) -> Callable[..., Any]:
+            declared = _rpc.Declared.from_function(fn, name, description)
+            method = _ffi.RpcMethod(
+                name=declared.name,
+                description=declared.description,
+                params_json=json.dumps(declared.params),
+                timeout_ms=max(0, round(timeout * 1000)),
+                hidden=hidden,
+            )
+            self._inner.register_rpc(method, _RpcHandlerAdapter(declared, self._dispatcher))
+            return fn
 
-    def on_keypoint(self, callback: Callable[[Keypoint], Any]) -> None:
-        """Fire on every keypoint in the room, this peer's own included."""
-        self._portal.on_keypoint(callback)
+        return declare if fn is None else declare(fn)
 
-    def send_telemetry(
-        self,
-        values: Dict[str, Any],
-        timestamp_us: Optional[int] = None,
-    ) -> None:
-        """Publish a telemetry sample. See `Portal.send_telemetry`."""
-        self._portal.send_telemetry(values, timestamp_us)
-
-    def on_telemetry(self, callback: Callable[[Telemetry], Any]) -> None:
-        """Fire on every telemetry sample from another peer."""
-        self._portal.on_telemetry(callback)
-
-    def get_telemetry(self, sender: str) -> Optional[Telemetry]:
-        """Latest telemetry received from `sender`, or `None`."""
-        return self._portal.get_telemetry(sender)
-
-    def register_rpc_method(
-        self,
-        method: str,
-        handler: Callable[[RpcInvocationData], Any],
-    ) -> None:
-        self._portal.register_rpc_method(method, handler)
-
-    def unregister_rpc_method(self, method: str) -> None:
-        self._portal.unregister_rpc_method(method)
+    def get_rpcs(self) -> List[Rpc]:
+        """The RPCs this peer declared, hidden ones included."""
+        return [Rpc(**r) for r in json.loads(self._inner.get_rpcs_json())]
 
     async def perform_rpc(
         self,
         method: str,
         payload: str = "",
+        *,
         destination: Optional[str] = None,
-        response_timeout_ms: Optional[int] = None,
+        timeout: Optional[float] = None,
     ) -> str:
-        return await self._portal.perform_rpc(
-            method, payload, destination, response_timeout_ms
+        """Call `method` on a peer. Without `destination` the call goes to
+        the robot (from an operator or observer) or the active operator
+        (from the robot). Without `timeout`, in seconds, it waits the
+        timeout the peer declared for `method`. An error the RPC answers
+        with raises `RpcError`."""
+        timeout_ms = None if timeout is None else max(0, round(timeout * 1000))
+        call = _ffi.PerformRpc(method=method, payload=payload, destination=destination, timeout_ms=timeout_ms)
+        return await _rpc_errors(self._inner.perform_rpc(call))
+
+    def get_raw_schema(self) -> str:
+        """This peer's own schema as Portal stores it: as written, comments
+        included, with the RPCs declared so far appended."""
+        return self._inner.get_raw_schema()
+
+    def on_action(self, callback: Callable[[Action], Any]) -> None:
+        self._dispatcher.callbacks["action"] = callback
+
+    def get_metrics(self) -> PortalMetrics:
+        """Since construction."""
+        return self._inner.get_metrics()
+
+
+class Robot(_Peer):
+    """The robot. `schema` is the path of its yaml, the yaml text, or a dict
+    of the same shape; it is stored in the room at connect."""
+
+    _role = Role.ROBOT
+
+    def __init__(
+        self,
+        schema: SchemaSource,
+        *,
+        e2ee_key: Optional[bytes] = None,
+        time_sync_source: Union["TimeSyncSource", str] = "portal",
+        _clock_skew_us: int = 0,
+    ) -> None:
+        super().__init__(
+            schema_text(schema),
+            e2ee_key=e2ee_key,
+            time_sync_source=time_sync_source,
+            _clock_skew_us=_clock_skew_us,
         )
 
-    def reset_metrics(self) -> None:
-        self._portal.reset_metrics()
+    def get_schema(self) -> RobotSchema:
+        """With the RPCs declared so far."""
+        return RobotSchema._from_json(self._inner.get_schema_json())
 
-
-class _ReceivingRoleBase(_RoleBase):
-    """The receive side the operator and observer share: state, video and
-    observations, which the robot only publishes.
-    """
-
-    __slots__ = ()
-
-    async def connect(self, url: str, token: str) -> None:
-        """Join the room. Returns once synced to the robot's clock; raises
-        `PortalError.TimeSyncTimeout` if no robot answers within 10 s."""
-        await self._portal.connect(url, token)
-
-    def on_state(self, callback: Callable[[State], Any]) -> None:
-        self._portal.on_state(callback)
-
-    def on_observation(self, callback: Callable[[Observation], Any]) -> None:
-        self._portal.on_observation(callback)
-
-    def on_video_frame(
+    def send_state(
         self,
-        track_name: str,
-        callback: Callable[[str, VideoFrameData], Any],
+        values: Mapping[str, Any],
+        *,
+        group: Optional[str] = None,
+        timestamp_us: Optional[int] = None,
     ) -> None:
-        self._portal.on_video_frame(track_name, callback)
-
-    def on_drop(
-        self,
-        callback: Callable[[List[Dict[str, Any]]], Any],
-    ) -> None:
-        self._portal.on_drop(callback)
-
-    def get_state(self) -> Optional[State]:
-        return self._portal.get_state()
-
-    def get_observation(self) -> Optional[Observation]:
-        return self._portal.get_observation()
-
-    def get_video_frame(self, track_name: str) -> Optional[VideoFrameData]:
-        return self._portal.get_video_frame(track_name)
-
-    def robot_identity(self) -> Optional[str]:
-        return self._portal.robot_identity()
-
-
-class Robot(_RoleBase):
-    """Robot-side Portal facade.
-
-    Wraps a `Portal` instance constructed with `Role.ROBOT` and exposes only
-    the methods that make sense on the robot side (publish state and video,
-    receive actions, control plane). Callers who want the
-    unified surface can keep using `Portal` directly.
-    """
-
-    __slots__ = ()
-
-    def __init__(self, config: RobotConfig) -> None:
-        # Back the facade with `_ffi.Robot` — the role-split surface defined
-        # in Rust. `Portal._over` layers the shared ergonomics (typed values,
-        # numpy, asyncio callback hopping) on top.
-        self._portal = Portal._over(
-            lambda dispatcher: _ffi.Robot(config._inner, dispatcher),
-            config.state_schema,
-            config.action_schema,
-            config.telemetry_schema,
-        )
-
-    # -- publish (robot-side) ------------------------------------------------
+        """Send state. `values` may span several groups: each group whose
+        fields are all there is sent, at most at its declared rate, so one
+        call per control tick is enough. With `group`, only that group."""
+        self._inner.send_state(_ffi.SendState(values=_to_ffi(values), group=group, timestamp_us=timestamp_us))
 
     def send_video_frame(
         self,
-        track_name: str,
+        video: str,
         frame: Any,
         width: Optional[int] = None,
         height: Optional[int] = None,
         timestamp_us: Optional[int] = None,
     ) -> None:
-        self._portal.send_video_frame(track_name, frame, width, height, timestamp_us)
+        """Send one RGB frame of a camera: an `(H, W, 3)` uint8 array, or
+        raw bytes with `width` and `height`. Frames beyond the camera's
+        declared rate are skipped. `bytes`, `bytearray` and an array over a
+        whole one (`np.frombuffer`) are read in place; any other array is
+        copied once."""
+        if isinstance(frame, np.ndarray):
+            if frame.dtype != np.uint8 or frame.ndim != 3 or frame.shape[2] != 3:
+                raise ValueError(
+                    f"numpy RGB frame must be uint8 with shape (H, W, 3); got {frame.dtype} {frame.shape}"
+                )
+            h, w, _ = frame.shape
+            if width not in (None, w) or height not in (None, h):
+                raise ValueError(f"{width}x{height} does not match the array's {w}x{h}")
+            rgb = _array_bytes(frame)
+        elif isinstance(frame, (bytes, bytearray, memoryview)):
+            if width is None or height is None:
+                raise ValueError("width and height are required when frame is raw bytes")
+            w, h = width, height
+            rgb = frame if isinstance(frame, (bytes, bytearray)) else bytes(frame)
+            if len(rgb) != w * h * 3:
+                raise ValueError(f"raw RGB frame size mismatch: {w}x{h} needs {w * h * 3} bytes, got {len(rgb)}")
+        else:
+            raise TypeError(f"a frame is bytes or an (H, W, 3) uint8 np.ndarray, not {type(frame).__name__}")
+        info = _ffi.SendVideoFrame(video=video, width=w, height=h, timestamp_us=timestamp_us)
+        self._inner.send_video_frame(info, rgb)
 
-    def send_state(
-        self,
-        values: Dict[str, Any],
-        timestamp_us: Optional[int] = None,
-    ) -> None:
-        self._portal.send_state(values, timestamp_us)
+    def get_action(self, group: str) -> Optional[Action]:
+        """The newest action of `group` from the active operator. `None`
+        once it is older than its `max_age`: stop."""
+        raw = self._inner.get_action(group)
+        return None if raw is None else _wrap_action(raw)
+
+    def get_actions(self) -> Dict[str, Action]:
+        """The newest action of each group from the active operator. A group
+        older than its `max_age` is left out: a missing key means stop."""
+        return _wrap_actions(self._inner.get_actions())
 
 
-class Operator(_ReceivingRoleBase):
-    """Operator-side Portal facade.
+class _Callee:
+    """A peer whose RPCs can be called: with keyword arguments, or as agent
+    tools. Each call waits the RPC's declared `timeout`."""
 
-    Wraps a `Portal` instance constructed with `Role.OPERATOR` and exposes
-    only the methods that make sense on the operator side (publish actions,
-    receive observations and video, control plane). Callers who
-    want the unified surface can keep using `Portal` directly.
+    def __init__(self, info: Any, owner: "_Peer") -> None:
+        self._info = info
+        self._owner = owner
+
+    @property
+    def identity(self) -> str:
+        return self._info.identity
+
+    def get_raw_schema(self) -> str:
+        """The schema as Portal stored it: as written, comments included,
+        with its RPCs appended. What to hand a model as context."""
+        return self._info.yaml
+
+    async def _call(self, method: str, arguments: Dict[str, Any]) -> str:
+        """The reply parsed from JSON, as JSON text."""
+        call = _ffi.CallPeer(identity=self.identity, method=method, arguments_json=json.dumps(arguments))
+        return await _rpc_errors(self._owner._inner.call_peer(call))
+
+    async def call(self, method: str, /, **arguments: Any) -> Any:
+        """Call one of its RPCs with keyword arguments; returns the reply
+        parsed from JSON. An error the RPC answers with raises
+        `RpcError`."""
+        return json.loads(await self._call(method, arguments))
+
+    def get_rpc_tool_schemas(self, prefix: str = "") -> List[Dict[str, Any]]:
+        """Every RPC it declared, as `{name, description, parameters}` tool
+        definitions, each name after `prefix`. Empty if it declared none."""
+        return [{**spec, "name": prefix + spec["name"]} for spec in json.loads(self._info.rpc_tools_json)]
+
+    def get_rpc_tools(self, prefix: str = "") -> List[Any]:
+        """One LiveKit Agents function tool per RPC it declared, named after
+        `prefix`, which keeps two peers' tools apart. Calling a tool calls
+        the RPC with its arguments and returns the reply: a string as is,
+        anything else as JSON. Needs `livekit-agents`."""
+        try:
+            from livekit.agents import function_tool
+        except ImportError as e:
+            raise ImportError(
+                "this builds LiveKit Agents tools: install `livekit-agents`, or use "
+                "get_rpc_tool_schemas() with another framework"
+            ) from e
+
+        def tool(method: str) -> Any:
+            async def run(raw_arguments: Dict[str, Any]) -> str:
+                reply = await self._call(method, raw_arguments)
+                parsed = json.loads(reply)
+                return parsed if isinstance(parsed, str) else reply
+
+            return run
+
+        specs = self.get_rpc_tool_schemas(prefix)
+        return [function_tool(tool(spec["name"][len(prefix):]), raw_schema=spec) for spec in specs]
+
+
+class Participant(_Callee):
+    """An operator or observer, as any other peer sees it. The robot is a
+    `RobotParticipant`."""
+
+    _info: _ffi.ParticipantInfo
+
+    def __repr__(self) -> str:
+        return f"Participant({self.identity!r}, {self.role.name.lower()})"
+
+    @property
+    def role(self) -> "Role":
+        return self._info.role
+
+    def get_schema(self) -> ParticipantSchema:
+        """Its `meta` and the RPCs it declared. Empty if its schema could not
+        be read."""
+        return ParticipantSchema._from_json(self._info.schema_json)
+
+
+class RobotParticipant(_Callee):
+    """The robot, as an operator or observer sees it."""
+
+    _info: _ffi.RobotParticipantInfo
+    _schema: Optional[RobotSchema] = None
+
+    def __repr__(self) -> str:
+        return f"RobotParticipant({self.identity!r})"
+
+    @property
+    def role(self) -> "Role":
+        return Role.ROBOT
+
+    def get_schema(self) -> RobotSchema:
+        if self._schema is None:
+            self._schema = RobotSchema._from_json(self._info.schema_json)
+        return self._schema
+
+
+class _Remote(_Peer):
+    """`meta` describes this peer: a dict, stored in the room at connect as
+    its schema with the RPCs declared with `@peer.rpc`, for every other peer
+    to read. It takes any robot.
+
+    `action_subscription` picks which actions reach `on_action` and
+    `get_action`: `"none"`, `"active"` (what the robot executes) or `"all"`.
     """
 
-    __slots__ = ()
-
-    def __init__(self, config: OperatorConfig) -> None:
-        # Back the facade with `_ffi.Operator` — the role-split surface
-        # defined in Rust. `Portal._over` layers the shared ergonomics on top.
-        self._portal = Portal._over(
-            lambda dispatcher: _ffi.Operator(config._inner, dispatcher),
-            config.state_schema,
-            config.action_schema,
-            config.telemetry_schema,
+    def __init__(
+        self,
+        *,
+        meta: Optional[Mapping[str, Any]] = None,
+        e2ee_key: Optional[bytes] = None,
+        time_sync_source: Union["TimeSyncSource", str] = "portal",
+        action_subscription: Union["ActionSubscription", str] = "none",
+        _clock_skew_us: int = 0,
+    ) -> None:
+        super().__init__(
+            None,
+            meta=meta,
+            e2ee_key=e2ee_key,
+            time_sync_source=time_sync_source,
+            action_subscription=action_subscription,
+            _clock_skew_us=_clock_skew_us,
         )
+        self._robot: Optional[RobotParticipant] = None
+        self._raw_state = False
+        # Weak: Rust holds the dispatcher, so a strong reference back to this
+        # peer would keep it, and its connection, alive after it is dropped.
+        hook = weakref.WeakMethod(self._on_robot_changed)
+        self._dispatcher.robot_hook = lambda robot: (method := hook()) and method(robot)
 
-    # -- publish (operator-side) ---------------------------------------------
+    def get_schema(self) -> ParticipantSchema:
+        """This peer's own schema: its `meta` and the RPCs declared so far."""
+        return ParticipantSchema._from_json(self._inner.get_schema_json())
+
+    def _set_robot(self, info: Optional[_ffi.RobotParticipantInfo]) -> Optional[RobotParticipant]:
+        robot = None if info is None else RobotParticipant(info, self)
+        self._robot = robot
+        return robot
+
+    def _on_robot_changed(self, info: Optional[_ffi.RobotParticipantInfo]) -> None:
+        self._dispatcher._fire("robot_changed", self._set_robot(info))
+
+    def get_robot_participant(self) -> Optional[RobotParticipant]:
+        """The robot, if it is in the room and its schema has arrived."""
+        return self._robot
+
+    async def find_robot_participant(self, timeout: float = 10.0) -> RobotParticipant:
+        """Wait for the robot, its schema and the first sync with its clock.
+
+        After `timeout` seconds raises `PortalError.NoRobot` if no robot
+        showed up (one on another protocol version, or whose schema cannot be
+        used, counts as absent), and `PortalError.TimeSyncTimeout` if one did
+        but its clock never answered."""
+        info = await self._inner.find_robot_participant(int(timeout * 1000))
+        # The change callback may not have run yet on its own thread.
+        robot = self._robot
+        if robot is None or robot._info != info:
+            robot = self._set_robot(info)
+        return robot  # type: ignore[return-value]
+
+    def on_robot_changed(self, callback: Callable[[Optional[RobotParticipant]], Any]) -> None:
+        """Fire when the robot's schema arrives or changes, and when the
+        robot leaves (`None`)."""
+        self._dispatcher.callbacks["robot_changed"] = callback
+
+    def get_views(self) -> List[View]:
+        """The views observations are built for: the robot's, with this
+        peer's own added or replacing them."""
+        return [View(v.name, v.rate, list(v.include), v.tick) for v in self._inner.get_views()]
+
+    def add_view(
+        self, name: str, rate: float, include: List[str], *, tick: Optional[str] = None
+    ) -> None:
+        """Add a view of this peer's own, replacing one of the same name.
+        `tick` names the entry of `include` that times the observations: by
+        default the first state group, or the first camera.
+
+        Raises `NoRobot` before `find_robot_participant`, and `InvalidView`
+        if the view does not fit the robot's schema."""
+        self._inner.add_view(_ffi.View(name=name, rate=float(rate), include=list(include), tick=tick))
+
+    def remove_view(self, name: str) -> None:
+        self._inner.remove_view(name)
+
+    def get_observation(self, view: Optional[str] = None) -> Optional[Observation]:
+        """The latest observation of a view. Without a name, the first
+        view: the default one, unless the robot's schema declares views."""
+        raw = self._inner.get_observation(view)
+        return None if raw is None else _wrap_observation(raw)
+
+    def on_observation(
+        self, callback: Callable[[Observation], Any], *, view: Optional[str] = None
+    ) -> None:
+        if view is None:
+            self._dispatcher.callbacks["observation"] = callback
+        else:
+            self._dispatcher.view_callbacks[view] = callback
+        self._inner.watch_observations()
+
+    def get_state(self, group: str) -> Optional[State]:
+        raw = self._inner.get_state(group)
+        return None if raw is None else _wrap_state(raw)
+
+    def set_raw_state(self, raw_state: bool) -> None:
+        """Receive every state group, not only the groups a view reads."""
+        self._inner.set_raw_state(raw_state)
+        self._raw_state = raw_state
+
+    def on_state(self, callback: Callable[[State], Any]) -> None:
+        """Fires for each state group a view reads, or for every group after
+        `set_raw_state(True)`."""
+        self._dispatcher.callbacks["state"] = callback
+
+    def get_action(self, group: str) -> Optional[Action]:
+        """The latest action of `group`."""
+        raw = self._inner.get_action(group)
+        return None if raw is None else _wrap_action(raw)
+
+    def get_actions(self) -> Dict[str, Action]:
+        """The latest action of every group."""
+        return _wrap_actions(self._inner.get_actions())
+
+    def get_video_frame(self, video: str) -> Optional[VideoFrameData]:
+        raw = self._inner.get_video_frame(video)
+        return None if raw is None else VideoFrameData._wrap(raw)
+
+    def on_video_frame(self, video: str, callback: Callable[[str, VideoFrameData], Any]) -> None:
+        self._dispatcher.video_callbacks[video] = callback
+        self._inner.watch_video(video)
+
+
+class Operator(_Remote):
+    _role = Role.OPERATOR
 
     def send_action(
         self,
-        values: Dict[str, Any],
+        values: Mapping[str, Any],
+        *,
+        group: Optional[str] = None,
         timestamp_us: Optional[int] = None,
         in_reply_to_ts_us: Optional[int] = None,
     ) -> None:
-        self._portal.send_action(values, timestamp_us, in_reply_to_ts_us)
+        """`values` may span several groups: each group whose fields are all
+        there is sent, at most at its declared `rate`.
 
-
-class Observer(_ReceivingRoleBase):
-    """Observer-side Portal facade.
-
-    An observer sees everything in the room but never sends state or
-    actions. Use it to record, or to orchestrate by handing control between
-    operators with `set_active_operator`. The robot accepts that call from
-    operators and observers alike.
-    """
-
-    __slots__ = ("_config", "_recorder")
-
-    def __init__(self, config: ObserverConfig) -> None:
-        # Back the facade with `_ffi.Observer` — the role-split surface
-        # defined in Rust. `Portal._over` layers the shared ergonomics on top.
-        self._portal = Portal._over(
-            lambda dispatcher: _ffi.Observer(config._inner, dispatcher),
-            config.state_schema,
-            config.action_schema,
-            config.telemetry_schema,
+        With `in_reply_to_ts_us=obs.timestamp_us` the robot measures policy
+        latency, and the action is spaced by the observation's timestamp, so
+        one answer per observation always goes out."""
+        action = _ffi.SendAction(
+            values=_to_ffi(values), group=group, timestamp_us=timestamp_us, in_reply_to_ts_us=in_reply_to_ts_us
         )
-        self._config = config
-        self._recorder: Optional[Recorder] = None
+        self._inner.send_action(action)
 
-    # -- lifecycle -----------------------------------------------------------
+
+class Observer(_Remote):
+    """Sees everything in the room and never drives. Use it to record, or to
+    hand control between operators with `set_active_operator`."""
+
+    _role = Role.OBSERVER
+    _recorder: Optional[Recorder] = None
+    _recorded_videos: List[str] = []
 
     async def disconnect(self) -> None:
         """Disconnect, then finish any recording: queued records are written
-        and the sink is closed."""
-        await self._portal.disconnect()
-        await asyncio.to_thread(self.stop_recording)
-
-    def close(self) -> None:
-        self.stop_recording()
-        self._portal.close()
-
-    # -- recording -----------------------------------------------------------
+        and the sink is closed. A connection the server ends finishes it
+        too."""
+        try:
+            await super().disconnect()
+        finally:
+            await asyncio.to_thread(self.stop_recording)
 
     def record_to(
         self,
         sink: Sink,
         *,
-        max_queued_frames: int = 64,
-        metrics_interval_s: Optional[float] = 1.0,
+        max_queued_frames: int = DEFAULT_MAX_QUEUED_FRAMES,
+        metrics_interval_s: Optional[float] = DEFAULT_METRICS_INTERVAL_S,
     ) -> None:
-        """Write everything this observer hears to `sink`: state, video
-        frames, actions (per the action subscription), keypoints and
-        telemetry (to sinks that define `write_telemetry`), in the order
-        they arrive, plus `metrics()` every `metrics_interval_s`
-        seconds (`None` turns that off).
+        """Write everything this observer hears to `sink`, plus `get_metrics()`
+        every `metrics_interval_s` seconds (`None` turns that off).
 
-        Calls `sink.open` right away and raises what it raises. The sink is
-        then fed from a writer thread behind a queue. When more than
-        `max_queued_frames` video frames are waiting, new frames are dropped
-        and counted in `metrics().observer.frames_dropped`; state, actions
-        and keypoints are never dropped. A write that raises is logged and
-        skipped. Recording to a second sink before `stop_recording` raises.
-        """
+        The robot must have been found first: a recording opens with its
+        schema. Raises what `sink.open` raises. Past `max_queued_frames`
+        waiting frames, new frames are dropped and counted in
+        `get_metrics().observer.frames_dropped`; nothing else is dropped. A
+        write that raises is logged and skipped."""
         if self._recorder is not None:
             raise RuntimeError("already recording; call stop_recording() first")
-        portal = self._portal
+        robot = self._robot
+        if robot is None:
+            raise RuntimeError(
+                "no robot yet: await find_robot_participant() before record_to()"
+            )
         recorder = Recorder(
             sink,
-            _Converters(
-                state=lambda raw: _wrap_state(raw, portal._state_schema),
-                action=lambda raw: _wrap_action(raw, portal._action_schema),
-                telemetry=lambda raw: _wrap_telemetry(raw, portal._telemetry_schema),
-                keypoint=_wrap_keypoint,
-                metrics=portal.metrics,
-            ),
+            _WRAP,
+            self.get_metrics,
             max_queued_frames=max_queued_frames,
             metrics_interval_s=metrics_interval_s,
         )
+        schema = robot.get_schema()
         recorder.start(
             SessionInfo(
-                session=self._config.session,
-                local_identity=portal.local_identity(),
-                state_schema=list(self._config.state_schema),
-                action_schema=list(self._config.action_schema),
-                telemetry_schema=list(self._config.telemetry_schema),
-                video_tracks=list(self._config.video_track_specs),
-                time_sync_source=self._config.time_sync_source,
-                started_at_us=portal.now_us(),
-                now_us=portal.now_us,
+                session=self._inner.room_name() or "portal",
+                identity=self.identity,
+                schema=schema,
+                raw_schema=robot.get_raw_schema(),
+                time_sync_source=self._time_sync_source,
+                started_at_us=self.get_time_us(),
+                get_time_us=self.get_time_us,
             )
         )
         self._recorder = recorder
-        portal._dispatcher.set_tap(recorder.enqueue)
+        self._dispatcher.tap = recorder.enqueue
+        # A connection the server ends finishes the recording, as `disconnect` does.
+        owner = weakref.ref(self)
+        self._dispatcher.disconnect_hook = lambda: (peer := owner()) and asyncio.to_thread(peer.stop_recording)
+        # Not `set_raw_state`: `stop_recording` puts back what the user chose.
+        self._inner.set_raw_state(True)
+        self._recorded_videos = list(schema.videos)
+        for video in self._recorded_videos:
+            self._inner.watch_video(video)
 
     def stop_recording(self) -> None:
         """Stop feeding the sink, write what is already queued, and close it.
@@ -2196,57 +1034,49 @@ class Observer(_ReceivingRoleBase):
         recorder = self._recorder
         if recorder is None:
             return
-        self._portal._dispatcher.set_tap(None)
+        self._dispatcher.tap = None
+        self._dispatcher.disconnect_hook = None
         self._recorder = None
+        self._inner.set_raw_state(self._raw_state)
+        for video in self._recorded_videos:
+            if video not in self._dispatcher.video_callbacks:
+                self._inner.unwatch_video(video)
         recorder.stop()
 
-    # -- no publishing ------------------------------------------------------
-
-    def send_action(self, *args: Any, **kwargs: Any) -> None:
-        """Observers never drive: always raises `PortalError.WrongRole`."""
-        raise PortalError.WrongRole("an observer cannot send actions")
-
-    def send_state(self, *args: Any, **kwargs: Any) -> None:
-        """Observers never publish state: always raises `PortalError.WrongRole`."""
-        raise PortalError.WrongRole("an observer cannot send state")
-
-    def send_video_frame(self, *args: Any, **kwargs: Any) -> None:
-        """Observers never publish video: always raises `PortalError.WrongRole`."""
-        raise PortalError.WrongRole("an observer cannot send video")
-
-    # -- metrics -------------------------------------------------------------
-
-    def metrics(self) -> PortalMetrics:
+    def get_metrics(self) -> PortalMetrics:
         """Portal metrics plus `.observer`, the recording counters."""
-        m = self._portal.metrics()
+        m = super().get_metrics()
         recorder = self._recorder
-        m.observer = recorder.metrics() if recorder is not None else ObserverMetrics()
+        m.observer = recorder.get_metrics() if recorder is not None else ObserverMetrics()
         return m
 
 
+from ._code_environment import CodeEnvironment, Output, RunResult  # noqa: E402
 
 __all__ = [
+    "CodeEnvironment",
+    "Output",
+    "RunResult",
+    "PROTOCOL_VERSION",
     "Role",
-    "DType",
-    "VideoCodec",
-    "FrameSource",
-    "StallBehavior",
+    "Source",
     "ActionSubscription",
-    "FieldSpec",
-    "VideoTrackSpec",
-    "FrameVideoSpec",
-    "TypedScalar",
-    "DEFAULT_MJPEG_QUALITY",
-    "RESERVED_TELEMETRY_PREFIX",
-    "PortalConfig",
-    "Portal",
-    "RobotConfig",
-    "OperatorConfig",
-    "ObserverConfig",
+    "TimeSyncSource",
+    "TypedValue",
     "Robot",
     "Operator",
     "Observer",
+    "RobotParticipant",
+    "Participant",
+    "RobotSchema",
+    "ParticipantSchema",
+    "Group",
+    "Field",
+    "Video",
+    "View",
+    "Rpc",
     "Observation",
+    "GroupSample",
     "Action",
     "State",
     "Telemetry",
@@ -2255,13 +1085,10 @@ __all__ = [
     "PortalMetrics",
     "SyncMetrics",
     "TransportMetrics",
-    "BufferMetrics",
     "RttMetrics",
     "TimeSyncMetrics",
-    "TimeSyncSource",
     "PolicyMetrics",
     "PortalError",
-    "ConfigFileError",
     "RpcInvocationData",
     "RpcError",
     "frame_bytes_to_numpy_rgb",

@@ -1,38 +1,40 @@
-"""The robot: streams a camera and its state, and executes actions from the
-operator in control."""
+"""The robot: owns the schema, streams a camera and its state, and executes
+actions from the operator in control."""
 import asyncio
 
-from livekit.portal import Robot, RobotConfig, RpcInvocationData
-from _common import CONFIG, Settings, arm_state, camera_frame, print_metrics, ticks
-
-
-def say(data: RpcInvocationData) -> str:
-    print(f"[robot] {data.caller_identity} says: {data.payload}")
-    return "ok"
+from livekit.portal import Robot, RpcInvocationData
+from _common import HERE, Settings, arm_state, camera_frame, print_metrics, ticks
 
 
 async def main() -> None:
     settings = Settings.from_env()
-    config = RobotConfig.from_yaml_file(CONFIG, settings.room)
-    robot = Robot(config)
+    robot = Robot(HERE / "portal.yaml")
+    cam = robot.get_schema().videos["cam1"]
 
     robot.on_active_operator_changed(lambda who: print(f"[robot] in control: {who}"))
-    robot.register_rpc_method("say", say)
+
+    # Declared before connecting; Portal adds it to the schema the others fetch.
+    @robot.rpc
+    def say(text: str, call: RpcInvocationData) -> str:
+        """Print a message on the robot."""
+        print(f"[robot] {call.caller_identity} says: {text}")
+        return "ok"
 
     await robot.connect(settings.url, settings.token("robot"))
 
-    fps = config.fps
-    async for i in ticks(fps, settings.duration):
-        # One timestamp for the frame and the state, so they fuse into one observation.
-        ts = robot.now_us()
-        robot.send_video_frame("cam1", camera_frame(i / fps), timestamp_us=ts)
-        robot.send_state(arm_state(i / fps), timestamp_us=ts)
+    rate = int(cam.rate)
+    async for i in ticks(rate, settings.duration):
+        # One call per tick with every field. Portal sends each group at its own rate.
+        ts = robot.get_time_us()
+        robot.send_video_frame("cam1", camera_frame(i / rate, cam.width, cam.height), timestamp_us=ts)
+        robot.send_state(arm_state(i / rate), timestamp_us=ts)
 
-        # Latest action from the operator in control. Hand it to your motors.
-        action = robot.get_action()
-        if action and i % fps == 0:
+        # Latest arm action from the operator in control. Hand it to your motors.
+        # It is None once it is older than its max_age: stop.
+        action = robot.get_action("arm")
+        if action and i % rate == 0:
             print(f"[robot] action from {action.sender}: {action.values}")
-            print_metrics("robot", robot.metrics())
+            print_metrics("robot", robot.get_metrics())
 
     await robot.disconnect()
 

@@ -12,13 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""LiveKit Portal robot plugin for lerobot.
-
-Deployed on the **operator side**. Makes a remote physical robot appear as a
-local ``Robot`` to any lerobot workflow (teleoperation, data recording,
-policy evaluation). Importing this module registers ``LiveKitRobot`` as
-``--robot.type=livekit``.
-"""
+"""Runs on the operator side. Importing this registers ``LiveKitRobot`` as
+``--robot.type=livekit``."""
 from __future__ import annotations
 
 from .robot import LiveKitRobot, LiveKitRobotConfig

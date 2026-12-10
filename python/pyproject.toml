@@ -1,6 +1,6 @@
 [project]
 name = "livekit-portal-workspace"
-version = "0.3.1"
+version = "0.4.0"
 description = "Workspace root for livekit-portal Python packages"
 requires-python = ">=3.12"
 # The root is a meta-project that pulls in all workspace members so a single
@@ -22,10 +22,11 @@ members = ["packages/*"]
 
 [dependency-groups]
 dev = [
-    "livekit>=1.0",
     "livekit-api>=1.1.0",
+    "livekit-agents>=1.3",
     "pytest>=8",
     "pytest-asyncio>=0.23",
-    "rerun-sdk>=0.24",
+    "rerun-sdk>=0.38",
     "pillow>=10",
+    "pytest-xdist>=3.8.0",
 ]

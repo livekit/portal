@@ -12,24 +12,38 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-/** A field value: `boolean` for `bool` fields, `number` for every other dtype. */
-export type FieldValue = number | boolean;
+import type { RpcInvocationData } from 'livekit-client';
 
-/** Field name to value, per the declared schema. */
-export type Values = Record<string, FieldValue>;
+export type { RpcInvocationData };
+
+/** `boolean` for `bool` fields, `number` for every other dtype. */
+export type TypedValue = number | boolean;
+
+/** Field name to value, per the robot's schema. */
+export type Values = Record<string, TypedValue>;
 
 export type Role = 'robot' | 'operator' | 'observer';
 
-export type DType = 'f64' | 'f32' | 'i32' | 'i16' | 'i8' | 'u32' | 'u16' | 'u8' | 'bool';
-
-export type Codec = 'h264' | 'vp8' | 'vp9' | 'av1' | 'h265' | 'raw' | 'png' | 'mjpeg';
+export interface Options {
+  /** Encrypt every stream end to end with a key shared by all peers. */
+  e2eeKey?: Uint8Array | string;
+  /** `system` trusts the host clock (PTP, GPS) instead of syncing to the robot's. */
+  timeSyncSource?: 'portal' | 'system';
+  /** Which operators' actions an operator or observer receives. Defaults to `none`. */
+  actionSubscription?: 'none' | 'active' | 'all';
+  /**
+   * Operator and observer only: free-form, stored at connect as this peer's
+   * schema with the RPCs it registered. A robot's `meta` is in its schema.
+   */
+  meta?: Record<string, unknown>;
+}
 
 /**
- * Where an observation's frame came from: a live match, a reused earlier
- * frame, or a placeholder for a silent track. Always `live` outside of
+ * Where a sample came from: live, held past its `max_age` (`stall_behavior:
+ * hold`), or a stand-in (`stall_behavior: omit`). Always `live` outside of
  * observations.
  */
-export type FrameSource = 'live' | 'stale' | 'omitted';
+export type Source = 'live' | 'held' | 'omitted';
 
 /**
  * One received video frame, stamped with the robot's capture time.
@@ -39,21 +53,20 @@ export type FrameSource = 'live' | 'stale' | 'omitted';
  * track, then Portal closes it. Call `frame.clone()` to keep it longer, and
  * close the clone yourself.
  *
- * RAW, PNG and MJPEG tracks, and placeholders, deliver RGB24 pixels in `data`.
+ * Placeholders deliver RGB24 pixels in `data`.
  */
 export interface VideoFrameData {
   width: number;
   height: number;
   timestampUs: number;
-  source: FrameSource;
+  source: Source;
   frame?: VideoFrame;
   data?: Uint8Array;
 }
 
 export interface Action {
+  group: string;
   values: Values;
-  /** The same payload as plain numbers. */
-  rawValues: Record<string, number>;
   timestampUs: number;
   /** Timestamp of the observation the sender produced this action from. */
   inReplyToTsUs: number | null;
@@ -63,27 +76,42 @@ export interface Action {
 }
 
 export interface State {
+  group: string;
   values: Values;
-  rawValues: Record<string, number>;
   timestampUs: number;
 }
 
 export interface Telemetry {
   values: Values;
-  rawValues: Record<string, number>;
   timestampUs: number;
   sender: string;
 }
 
-/** A state matched with the frame of every video track captured with it. */
-export interface Observation {
-  state: Values;
-  rawState: Record<string, number>;
-  frames: Record<string, VideoFrameData>;
+export interface GroupSample {
+  values: Values;
+  /** The sample's own timestamp. 0 if the group was never heard from. */
   timestampUs: number;
+  source: Source;
 }
 
-/** An annotation. Portal doesn't interpret `type` or `payload`. */
+/** One tick of a view: each group and camera it includes, matched in time. */
+export interface Observation {
+  view: string;
+  /** Pass this as `inReplyToTsUs` when answering with an action. */
+  timestampUs: number;
+  groups: Record<string, GroupSample>;
+  frames: Record<string, VideoFrameData>;
+}
+
+export interface View {
+  name: string;
+  rate: number;
+  include: string[];
+  /** Defaults to the first state group, or the first camera in a view of cameras. */
+  tick?: string | null;
+}
+
+/** A marker in the session, such as the start of an episode. Portal doesn't interpret `type` or `payload`. */
 export interface Keypoint {
   type: string;
   payload: Record<string, unknown>;
@@ -91,31 +119,70 @@ export interface Keypoint {
   sender: string;
 }
 
-export interface RpcInvocationData {
-  requestId: string;
-  callerIdentity: string;
-  payload: string;
-  responseTimeout: number;
+/**
+ * The robot's parsed schema with its defaults filled in, spelled as in YAML
+ * (`max_age_ms`, `stall_behavior`, ...).
+ */
+export type SchemaJson = { version: number; meta: Record<string, unknown>; rpcs: Rpc[] } & Record<string, unknown>;
+
+/** An operator's or observer's schema: its `meta` and the RPCs it registered. */
+export type ParticipantSchemaJson = { version: number; meta: Record<string, unknown>; rpcs: Rpc[] };
+
+/** A raw RPC handler: it gets the payload as sent and returns the reply text. */
+export type RpcHandler = (data: RpcInvocationData) => Promise<string>;
+
+/** An RPC this peer offers, declared before `connect`. */
+export interface RpcMethod {
+  /** Letters, digits, `_` and `-`, at most 64. */
+  name: string;
+  /** What an agent reads. */
+  description: string;
+  /** JSON Schema of the payload, a JSON object of the arguments. */
+  params: Record<string, unknown>;
+  /** How long a caller waits. Defaults to 10 s. */
+  timeoutMs?: number;
+  /**
+   * Left out of the stored schema: it still answers a call by name, but no
+   * peer or agent sees it, so a caller waits the default timeout.
+   */
+  hidden?: boolean;
+  /** Gets the payload as sent, and `callerIdentity` to check who may call. Reply with JSON for `call()`. */
+  handler: RpcHandler;
 }
 
-export type RpcHandler = (data: RpcInvocationData) => Promise<string>;
+/** A declared RPC, as a stored schema lists it under `rpcs` (where its timeout is in seconds). */
+export interface Rpc {
+  name: string;
+  description: string;
+  params: Record<string, unknown>;
+  timeoutMs: number;
+  /** Only in this peer's own `getRpcs()`: a stored schema never lists a hidden one. */
+  hidden?: true;
+}
+
+/** An RPC as an LLM tool definition. */
+export interface RpcToolSchema {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
 
 export interface PortalMetrics {
   sync: {
     observationsEmitted: number;
-    staleObservationsEmitted: number;
-    statesDropped: number;
+    heldObservationsEmitted: number;
+    observationsDropped: number;
     framesOmitted: Record<string, number>;
-    matchDeltaUsP50: number | null;
-    matchDeltaUsP95: number | null;
-    lastBlockerTrack: string | null;
+    /** Per video: frames dropped to keep its buffer under the core's byte budget. */
+    framesEvicted: Record<string, number>;
+    /** Streams restarted after a clock step. */
+    streamsRestarted: number;
+    sampleAgeUsP50: number | null;
+    sampleAgeUsP95: number | null;
   };
   transport: {
     framesSent: Record<string, number>;
     framesReceived: Record<string, number>;
-    framesDroppedPublisherFull: Record<string, number>;
-    bytesSent: Record<string, number>;
-    bytesReceived: Record<string, number>;
     statesSent: number;
     statesReceived: number;
     actionsSent: number;
@@ -126,11 +193,6 @@ export interface PortalMetrics {
     frameJitterUs: Record<string, number>;
     stateJitterUs: number;
     actionJitterUs: number;
-  };
-  buffers: {
-    videoFill: Record<string, number>;
-    stateFill: number;
-    evictions: Record<string, number>;
   };
   rtt: {
     rttUsLast: number | null;

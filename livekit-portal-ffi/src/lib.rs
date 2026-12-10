@@ -12,38 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! UniFFI wrapper around `livekit-portal`.
+//! This crate only maps types:
 //!
-//! The core `livekit_portal::Portal` stays free of binding concerns; this
-//! crate re-exposes it as a proc-macro-annotated UniFFI surface that
-//! generates Python (and, later, Swift/Kotlin) bindings directly from Rust.
-//!
-//! Shape:
-//!   * `PortalConfig` and `Portal` are `#[uniffi::Object]`s. Constructors and
-//!     methods run through UniFFI's Arc-based lifecycle.
-//!   * `RobotConfig` / `OperatorConfig` and `Robot` / `Operator` are thin
-//!     role-split wrappers over those, so every binding inherits the split
-//!     from UniFFI instead of hand-reimplementing it per host language.
-//!   * Records (`VideoFrame`, `Observation`, `Action`, `State`, metrics)
-//!     cross the boundary by value. Callbacks always own their payload.
-//!   * `PortalCallbacks` is a foreign trait (`rust, foreign`). The foreign
-//!     side implements it once; the five closures registered into
-//!     `core::Portal` fan out into its methods.
-//!   * `connect`/`disconnect` are native `async` — no more request/async_id
-//!     correlation.
-
-#![recursion_limit = "256"]
+//!   * `Portal` is one object for all three roles; the host language splits
+//!     it into `Robot`, `Operator` and `Observer`.
+//!   * Values cross as a `Value` (bool, int or float) by field name, and are
+//!     typed from the schema in the core.
+//!   * A schema crosses as text: the yaml, and its parsed form as JSON.
 
 use std::collections::HashMap;
 use std::sync::Arc;
-
-use parking_lot::Mutex;
+use std::time::Duration;
 
 use livekit_portal as core;
 
 uniffi::setup_scaffolding!();
 
-/// Initialize `env_logger` when the cdylib is loaded to allow outputting logs via `RUST_LOG`.
 #[ctor::ctor(unsafe)]
 fn init_logging() {
     let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
@@ -51,396 +35,300 @@ fn init_logging() {
         .try_init();
 }
 
-// ---------------------------------------------------------------------------
-// Enums & records
-// ---------------------------------------------------------------------------
+macro_rules! mirror_enum {
+    ($(#[$meta:meta])* $name:ident => $core:path { $($variant:ident),+ $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+        pub enum $name { $($variant),+ }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
-pub enum Role {
-    Robot,
-    Operator,
-    Observer,
-}
-
-impl From<Role> for core::Role {
-    fn from(r: Role) -> Self {
-        match r {
-            Role::Robot => core::Role::Robot,
-            Role::Operator => core::Role::Operator,
-            Role::Observer => core::Role::Observer,
+        impl From<$name> for $core {
+            fn from(value: $name) -> Self {
+                match value { $($name::$variant => <$core>::$variant),+ }
+            }
         }
-    }
-}
 
-impl From<core::Role> for Role {
-    fn from(r: core::Role) -> Self {
-        match r {
-            core::Role::Robot => Role::Robot,
-            core::Role::Operator => Role::Operator,
-            core::Role::Observer => Role::Observer,
+        impl From<$core> for $name {
+            fn from(value: $core) -> Self {
+                match value { $(<$core>::$variant => $name::$variant),+ }
+            }
         }
-    }
+    };
 }
 
-/// Video codec. Selected per-track at config time via
-/// `PortalConfig::add_video`. Codec choice picks both the encoding and the
-/// wire transport: the WebRTC codecs (`H264` / `Vp8` / `Vp9` / `Av1` /
-/// `H265`) ride the WebRTC media path; the rest ride a reliable per-frame
-/// byte-stream channel. Mirrors `livekit_portal::Codec`.
-///
-/// **Foreign binding casing**: UniFFI emits enum variants in the host
-/// language's idiomatic case. Python code uses `VideoCodec.H264` /
-/// `VideoCodec.VP8` / `VideoCodec.RAW` / `VideoCodec.MJPEG` (UPPER), not
-/// the Rust spelling.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
-pub enum VideoCodec {
-    /// WebRTC H.264. Real-time RTP/SRTP transport, lossy, best-effort.
-    /// `quality` is ignored — libwebrtc picks the operating bitrate.
-    H264,
-    /// WebRTC VP8. Same media path and trade-offs as `H264`.
-    Vp8,
-    /// WebRTC VP9. Same media path as `H264`, better compression, higher CPU.
-    Vp9,
-    /// WebRTC AV1. Same media path as `H264`, best compression, highest CPU.
-    Av1,
-    /// WebRTC H.265 / HEVC. Same media path as `H264`. Support is platform-
-    /// and build-dependent in libwebrtc.
-    H265,
-    /// RGB24, deflated by the byte stream (~2x on camera frames, at a
-    /// sender CPU cost above PNG's encode). Byte-stream transport.
-    Raw,
-    /// PNG, lossless. ~1.6-3x compression on camera frames. Byte-stream
-    /// transport.
-    Png,
-    /// Motion JPEG, lossy. ~8-17x compression at quality 90. Each frame is
-    /// an independent JPEG so frame loss is contained. Byte-stream
-    /// transport.
-    Mjpeg,
-}
+/// A record with the same fields as its core type, each converted with `From` both ways.
+macro_rules! mirror_record {
+    ($(#[$meta:meta])* $name:ident <= $core:path {
+        $($(#[$fmeta:meta])* $field:ident: $ty:ty),+ $(,)?
+    }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, uniffi::Record)]
+        pub struct $name { $($(#[$fmeta])* pub $field: $ty),+ }
 
-impl From<VideoCodec> for core::Codec {
-    fn from(c: VideoCodec) -> Self {
-        match c {
-            VideoCodec::H264 => core::Codec::H264,
-            VideoCodec::Vp8 => core::Codec::Vp8,
-            VideoCodec::Vp9 => core::Codec::Vp9,
-            VideoCodec::Av1 => core::Codec::Av1,
-            VideoCodec::H265 => core::Codec::H265,
-            VideoCodec::Raw => core::Codec::Raw,
-            VideoCodec::Png => core::Codec::Png,
-            VideoCodec::Mjpeg => core::Codec::Mjpeg,
+        impl From<$core> for $name {
+            fn from(value: $core) -> Self {
+                let $core { $($field),+ } = value;
+                Self { $($field: $field.into()),+ }
+            }
         }
-    }
-}
 
-impl From<core::Codec> for VideoCodec {
-    fn from(c: core::Codec) -> Self {
-        match c {
-            core::Codec::H264 => VideoCodec::H264,
-            core::Codec::Vp8 => VideoCodec::Vp8,
-            core::Codec::Vp9 => VideoCodec::Vp9,
-            core::Codec::Av1 => VideoCodec::Av1,
-            core::Codec::H265 => VideoCodec::H265,
-            core::Codec::Raw => VideoCodec::Raw,
-            core::Codec::Png => VideoCodec::Png,
-            core::Codec::Mjpeg => VideoCodec::Mjpeg,
+        impl From<$name> for $core {
+            fn from(value: $name) -> Self {
+                let $name { $($field),+ } = value;
+                Self { $($field: $field.into()),+ }
+            }
         }
-    }
+    };
 }
 
-/// Per-field dtype declared in state/action schemas. Mirrors
-/// `livekit_portal::DType`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
-pub enum DType {
-    F64,
-    F32,
-    I32,
-    I16,
-    I8,
-    U32,
-    U16,
-    U8,
-    Bool,
-}
+mirror_enum!(Role => core::Role { Robot, Operator, Observer });
 
-impl From<DType> for core::DType {
-    fn from(d: DType) -> Self {
-        match d {
-            DType::F64 => core::DType::F64,
-            DType::F32 => core::DType::F32,
-            DType::I32 => core::DType::I32,
-            DType::I16 => core::DType::I16,
-            DType::I8 => core::DType::I8,
-            DType::U32 => core::DType::U32,
-            DType::U16 => core::DType::U16,
-            DType::U8 => core::DType::U8,
-            DType::Bool => core::DType::Bool,
-        }
-    }
-}
+mirror_enum!(
+    /// Where a sample inside an observation came from: `LIVE` (within
+    /// `max_age`), `HELD` (older, `stall_behavior: hold`) or `OMITTED` (a
+    /// stand-in, `stall_behavior: omit`). Always `LIVE` outside of one.
+    Source => core::Source { Live, Held, Omitted }
+);
 
-impl From<core::DType> for DType {
-    fn from(d: core::DType) -> Self {
-        match d {
-            core::DType::F64 => DType::F64,
-            core::DType::F32 => DType::F32,
-            core::DType::I32 => DType::I32,
-            core::DType::I16 => DType::I16,
-            core::DType::I8 => DType::I8,
-            core::DType::U32 => DType::U32,
-            core::DType::U16 => DType::U16,
-            core::DType::U8 => DType::U8,
-            core::DType::Bool => DType::Bool,
-        }
-    }
-}
+mirror_enum!(
+    /// Which actions an operator or observer hears: `NONE`, `ACTIVE` (the
+    /// active operator's) or `ALL` (`Action.active` tells them apart).
+    ActionSubscription => core::ActionSubscription { None, Active, All }
+);
 
-/// One declared field: name + dtype. Crosses the FFI boundary as a record so
-/// bindings can pass a list of these to `add_state_typed` / `add_action_typed`.
+mirror_enum!(
+    /// `PORTAL` syncs to the robot's clock; `SYSTEM` trusts the host clock,
+    /// for hosts kept in step by PTP or GPS.
+    TimeSyncSource => core::TimeSyncSource { Portal, System }
+);
+
+/// What one participant chooses for itself; none of it is in the schema.
 #[derive(Debug, Clone, uniffi::Record)]
-pub struct FieldSpec {
-    pub name: String,
-    pub dtype: DType,
-}
-
-/// One declared video track: name, codec, and the per-codec options.
-///
-/// One record for every track regardless of transport, mirroring the core
-/// `VideoTrackSpec` — `codec` says which transport it rides and therefore
-/// which options apply. `quality` is meaningful for `VideoCodec.Mjpeg`
-/// (1..=100); `max_bitrate_kbps`, `simulcast`, `screencast`, `width` and
-/// `height` are meaningful for the WebRTC codecs. Each is ignored by the other transport
-/// — the YAML loader rejects a mismatched option outright, while `add_video`
-/// accepts and ignores it, so a spec may carry a value its codec never
-/// reads. `quality` is the exception: it reads back as `0` on every codec
-/// but `Mjpeg`.
-#[derive(Debug, Clone, uniffi::Record)]
-pub struct VideoTrackSpec {
-    pub name: String,
-    pub codec: VideoCodec,
-    pub quality: u8,
-    pub max_bitrate_kbps: Option<u32>,
-    pub simulcast: bool,
-    pub screencast: bool,
-    /// Frame size the encoder is set up for. Both are set or neither is;
-    /// neither means 640x480.
+pub struct Options {
     #[uniffi(default = None)]
-    pub width: Option<u32>,
-    #[uniffi(default = None)]
-    pub height: Option<u32>,
+    pub e2ee_key: Option<Vec<u8>>,
+    pub time_sync_source: TimeSyncSource,
+    pub action_subscription: ActionSubscription,
+    /// Operator and observer only: a JSON object, stored at connect as this peer's schema with
+    /// the RPCs it declared.
+    #[uniffi(default = "{}")]
+    pub meta_json: String,
+    /// Shifts this peer's raw clock, to test clock sync on one host.
+    #[uniffi(default = 0)]
+    pub clock_skew_us: i64,
 }
 
-fn videotrackspec_from_core(s: &core::VideoTrackSpec) -> VideoTrackSpec {
-    VideoTrackSpec {
-        name: s.name.clone(),
-        codec: s.codec.into(),
-        quality: s.quality,
-        max_bitrate_kbps: s.max_bitrate_kbps,
-        simulcast: s.simulcast,
-        screencast: s.screencast,
-        width: s.resolution.map(|r| r.width),
-        height: s.resolution.map(|r| r.height),
+impl TryFrom<Options> for core::Options {
+    type Error = PortalError;
+
+    fn try_from(o: Options) -> PortalResult<Self> {
+        let meta = match serde_json::from_str(&o.meta_json) {
+            Ok(serde_json::Value::Object(meta)) => meta,
+            _ => {
+                let message = "`meta` must be a JSON object".into();
+                return Err(PortalError::Schema { message });
+            }
+        };
+        Ok(Self {
+            e2ee_key: o.e2ee_key,
+            time_sync_source: o.time_sync_source.into(),
+            action_subscription: o.action_subscription.into(),
+            meta,
+            clock_skew_us: o.clock_skew_us,
+        })
     }
 }
 
-/// Where the pixels in a delivered frame came from. Mirrors
-/// `livekit_portal::FrameSource`.
-///
-/// Frames delivered on the raw video callbacks are always `Live`. The other
-/// variants appear only on frames inside an `Observation`, when the sync
-/// buffer had to resolve a track that went silent past its `max_lag`.
-/// Check it before feeding an observation to a policy or a dataset — `Stale`
-/// and `Omitted` frames are not measurements of the moment they hang off.
-///
-/// **Foreign binding casing**: UniFFI emits enum variants in the host
-/// language's idiomatic case. Python code uses `FrameSource.LIVE` /
-/// `FrameSource.STALE` / `FrameSource.OMITTED` (UPPER), not the Rust
-/// spelling.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
-pub enum FrameSource {
-    /// A real frame matched to this state within the tolerance window.
-    Live,
-    /// A real frame from an earlier moment, reused because nothing in range
-    /// arrived (`stall_behavior: freeze`). Age is
-    /// `observation.timestamp_us - frame.timestamp_us`.
-    Stale,
-    /// A synthesized placeholder standing in for a silent track
-    /// (`stall_behavior: omit`). Not camera output.
-    Omitted,
+/// A received frame, passed by handle. Its packed RGB24 stays in Rust, read in place.
+#[derive(Debug, uniffi::Object)]
+pub struct VideoFrame(core::VideoFrameData);
+
+fn video_frame(frame: &core::VideoFrameData) -> Arc<VideoFrame> {
+    Arc::new(VideoFrame(frame.clone()))
 }
 
-impl From<core::FrameSource> for FrameSource {
-    fn from(s: core::FrameSource) -> Self {
-        match s {
-            core::FrameSource::Live => FrameSource::Live,
-            core::FrameSource::Stale => FrameSource::Stale,
-            core::FrameSource::Omitted => FrameSource::Omitted,
+#[uniffi::export]
+impl VideoFrame {
+    pub fn width(&self) -> u32 {
+        self.0.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.0.height
+    }
+
+    pub fn timestamp_us(&self) -> u64 {
+        self.0.timestamp_us
+    }
+
+    pub fn source(&self) -> Source {
+        self.0.source.into()
+    }
+
+    /// Address of the packed RGB24, `rgb_len` bytes. Valid for as long as this object lives;
+    /// never written.
+    pub fn rgb_address(&self) -> u64 {
+        self.0.data.as_ptr() as u64
+    }
+
+    /// `width * height * 3`.
+    pub fn rgb_len(&self) -> u64 {
+        self.0.data.len() as u64
+    }
+}
+
+/// A field's value: a bool for a bool field, a number for any other. An integer field takes a
+/// whole number, and the core clamps one out of range and says so.
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Enum)]
+pub enum Value {
+    Bool { v: bool },
+    Int { v: i64 },
+    Float { v: f64 },
+}
+
+impl From<core::TypedValue> for Value {
+    fn from(value: core::TypedValue) -> Self {
+        use core::TypedValue as T;
+        match value {
+            T::Bool(v) => Value::Bool { v },
+            T::F64(v) => Value::Float { v },
+            T::F32(v) => Value::Float { v: v.into() },
+            // Integer fields are at most 32 bits wide.
+            _ => Value::Int { v: value.as_f64() as i64 },
         }
     }
 }
 
-/// How a moment is resolved when a video track goes silent past its
-/// `max_lag`. Mirrors `livekit_portal::StallBehavior`.
-///
-/// **Foreign binding casing**: UniFFI emits enum variants in the host
-/// language's idiomatic case. Python code uses `StallBehavior.DROP` /
-/// `StallBehavior.FREEZE` / `StallBehavior.OMIT` (UPPER).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
-pub enum StallBehavior {
-    /// Emit no observation. The state still reaches the drop callback, but
-    /// the healthy tracks in that moment are discarded with it.
-    Drop,
-    /// Emit with the track's last good frame, tagged `FrameSource.STALE`.
-    Freeze,
-    /// Emit with a visible placeholder for the silent track, tagged
-    /// `FrameSource.OMITTED`. The map key is still present.
-    Omit,
-}
-
-impl From<StallBehavior> for core::StallBehavior {
-    fn from(p: StallBehavior) -> Self {
-        match p {
-            StallBehavior::Drop => core::StallBehavior::Drop,
-            StallBehavior::Freeze => core::StallBehavior::Freeze,
-            StallBehavior::Omit => core::StallBehavior::Omit,
+impl From<Value> for core::TypedValue {
+    fn from(value: Value) -> Self {
+        match value {
+            Value::Bool { v } => core::TypedValue::Bool(v),
+            // Exact: an integer field is at most 32 bits wide, and a wider one is clamped anyway.
+            Value::Int { v } => core::TypedValue::F64(v as f64),
+            Value::Float { v } => core::TypedValue::F64(v),
         }
     }
 }
 
-/// Which received actions reach `on_action` / `get_action` on an operator:
-/// `NONE` (default), `ACTIVE` (the active operator's), or `ALL` (every
-/// operator's, with `Action.active` marking the ones the gate dropped).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, uniffi::Enum)]
-pub enum ActionSubscription {
-    #[default]
-    None,
-    Active,
-    All,
-}
-
-impl From<ActionSubscription> for core::ActionSubscription {
-    fn from(s: ActionSubscription) -> Self {
-        match s {
-            ActionSubscription::None => core::ActionSubscription::None,
-            ActionSubscription::Active => core::ActionSubscription::Active,
-            ActionSubscription::All => core::ActionSubscription::All,
-        }
-    }
-}
-
-impl From<core::ActionSubscription> for ActionSubscription {
-    fn from(s: core::ActionSubscription) -> Self {
-        match s {
-            core::ActionSubscription::None => ActionSubscription::None,
-            core::ActionSubscription::Active => ActionSubscription::Active,
-            core::ActionSubscription::All => ActionSubscription::All,
-        }
-    }
-}
-
-/// Where `now_us()` comes from. `PORTAL` syncs to the robot's clock;
-/// `SYSTEM` trusts the host clock, for hosts kept in step by PTP or GPS.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, uniffi::Enum)]
-pub enum TimeSyncSource {
-    #[default]
-    Portal,
-    System,
-}
-
-impl From<TimeSyncSource> for core::TimeSyncSource {
-    fn from(s: TimeSyncSource) -> Self {
-        match s {
-            TimeSyncSource::Portal => core::TimeSyncSource::Portal,
-            TimeSyncSource::System => core::TimeSyncSource::System,
-        }
-    }
-}
-
-impl From<core::TimeSyncSource> for TimeSyncSource {
-    fn from(s: core::TimeSyncSource) -> Self {
-        match s {
-            core::TimeSyncSource::Portal => TimeSyncSource::Portal,
-            core::TimeSyncSource::System => TimeSyncSource::System,
-        }
-    }
-}
-
-/// Decoded video frame. `data` is packed RGB24 (R,G,B byte order, `W*H*3`
-/// bytes) on both sides — `send_video_frame` accepts RGB, and receive-side
-/// frames are color-converted from I420 (WebRTC) or codec-decoded (frame
-/// video) back to RGB before delivery.
+/// One field and its value. A list of them is in schema order.
 #[derive(Debug, Clone, uniffi::Record)]
-pub struct VideoFrame {
-    pub width: u32,
-    pub height: u32,
-    pub data: FrameBytes,
+pub struct FieldValue {
+    pub name: String,
+    pub value: Value,
+}
+
+fn field_values(values: &core::Values) -> Vec<FieldValue> {
+    let field = |(name, value): (&String, &core::TypedValue)| FieldValue {
+        name: name.clone(),
+        value: (*value).into(),
+    };
+    values.iter().map(field).collect()
+}
+
+fn core_values(values: HashMap<String, Value>) -> core::Values {
+    values.into_iter().map(|(name, v)| (name, v.into())).collect()
+}
+
+/// A state group inside an observation.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct GroupSample {
+    pub values: Vec<FieldValue>,
+    /// The sample's own timestamp. 0 if the group was never heard from.
     pub timestamp_us: u64,
-    /// Whether these pixels are a live match, a reused earlier frame, or a
-    /// synthesized placeholder. Always `Live` outside of `Observation`.
-    pub source: FrameSource,
+    pub source: Source,
 }
 
-/// Frame pixels. Crosses the FFI exactly like `Vec<u8>` (foreign bindings see
-/// `bytes`), but uniffi writes a `Vec<u8>` one element at a time: about 3 ms
-/// per 1080p frame. This writes it with one copy, straight from the core's
-/// shared buffer.
-#[derive(Debug, Clone)]
-pub struct FrameBytes(bytes::Bytes);
-
-// SAFETY: the FFI type, the serialized layout (a big-endian `i32` length,
-// then the bytes) and the type metadata are all `Vec<u8>`'s, so foreign code
-// reads and writes it as `bytes`.
-unsafe impl uniffi::FfiConverter<crate::UniFfiTag> for FrameBytes {
-    uniffi::ffi_converter_rust_buffer_lift_and_lower!(crate::UniFfiTag);
-
-    fn write(obj: Self, buf: &mut Vec<u8>) {
-        let len = i32::try_from(obj.0.len()).expect("frame larger than 2 GiB");
-        buf.reserve(4 + obj.0.len());
-        buf.extend_from_slice(&len.to_be_bytes());
-        buf.extend_from_slice(&obj.0);
-    }
-
-    fn try_read(buf: &mut &[u8]) -> uniffi::Result<Self> {
-        uniffi::check_remaining(buf, 4)?;
-        let (len, rest) = buf.split_at(4);
-        let len = usize::try_from(i32::from_be_bytes(len.try_into()?))?;
-        uniffi::check_remaining(rest, len)?;
-        let (data, rest) = rest.split_at(len);
-        *buf = rest;
-        Ok(Self(bytes::Bytes::copy_from_slice(data)))
-    }
-
-    const TYPE_ID_META: uniffi::MetadataBuffer =
-        <Vec<u8> as uniffi::TypeId<crate::UniFfiTag>>::TYPE_ID_META;
-}
-
-uniffi::derive_ffi_traits!(local FrameBytes);
-
+/// From each state group and camera of a view, the newest sample stamped at
+/// or before `timestamp_us`.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct Observation {
+    pub view: String,
     pub timestamp_us: u64,
-    pub state: HashMap<String, f64>,
-    pub frames: HashMap<String, VideoFrame>,
+    pub groups: HashMap<String, GroupSample>,
+    pub frames: HashMap<String, Arc<VideoFrame>>,
+}
+
+impl From<&core::Observation> for Observation {
+    fn from(o: &core::Observation) -> Self {
+        let group = |(name, g): (&std::sync::Arc<str>, &core::GroupSample)| {
+            let sample = GroupSample {
+                values: field_values(&g.values),
+                timestamp_us: g.timestamp_us,
+                source: g.source.into(),
+            };
+            (name.to_string(), sample)
+        };
+        Self {
+            view: o.view.to_string(),
+            timestamp_us: o.timestamp_us,
+            groups: o.groups.iter().map(group).collect(),
+            frames: o.frames.iter().map(|(name, f)| (name.to_string(), video_frame(f))).collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct Action {
-    pub values: HashMap<String, f64>,
+    pub group: String,
+    pub values: Vec<FieldValue>,
     pub timestamp_us: u64,
-    /// Sender-side observation timestamp this action was produced from,
-    /// or `None` for unsolicited publishes.
+    /// Timestamp of the observation this action answers, if any.
     pub in_reply_to_ts_us: Option<u64>,
-    /// Identity of the operator that produced this action, captured at
-    /// the active-operator gate (or, for the local echo path, the
-    /// publisher's own identity).
+    /// The operator that sent it.
     pub sender: String,
-    /// Whether `sender` was the active operator at gate time. `false` marks
-    /// a shadow action, seen only with `ActionSubscription.ALL`.
+    /// Whether `sender` was the active operator when the action arrived.
     pub active: bool,
 }
 
-/// A keypoint. `payload_json` is a JSON object: UniFFI has no dynamic value
-/// type, so the payload crosses as text and bindings decode it.
+impl From<&core::Action> for Action {
+    fn from(a: &core::Action) -> Self {
+        Self {
+            group: a.group.clone(),
+            values: field_values(&a.values),
+            timestamp_us: a.timestamp_us,
+            in_reply_to_ts_us: a.in_reply_to_ts_us,
+            sender: a.sender.clone(),
+            active: a.active,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct State {
+    pub group: String,
+    pub values: Vec<FieldValue>,
+    pub timestamp_us: u64,
+}
+
+impl From<&core::State> for State {
+    fn from(s: &core::State) -> Self {
+        Self {
+            group: s.group.clone(),
+            values: field_values(&s.values),
+            timestamp_us: s.timestamp_us,
+        }
+    }
+}
+
+/// A telemetry sample from any peer. Never part of an `Observation`.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct Telemetry {
+    pub values: Vec<FieldValue>,
+    pub timestamp_us: u64,
+    pub sender: String,
+}
+
+impl From<&core::Telemetry> for Telemetry {
+    fn from(t: &core::Telemetry) -> Self {
+        Self {
+            values: field_values(&t.values),
+            timestamp_us: t.timestamp_us,
+            sender: t.sender.clone(),
+        }
+    }
+}
+
+/// `payload_json` is a JSON object, as text because UniFFI has no dynamic
+/// value type.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct Keypoint {
     pub kind: String,
@@ -460,267 +348,240 @@ impl From<&core::Keypoint> for Keypoint {
     }
 }
 
-fn keypoint_payload(json: &str) -> PortalResult<serde_json::Map<String, serde_json::Value>> {
-    match serde_json::from_str(json) {
-        Ok(serde_json::Value::Object(map)) => Ok(map),
-        Ok(_) => Err(PortalError::InvalidKeypoint("payload must be a JSON object".into())),
-        Err(e) => Err(PortalError::InvalidKeypoint(format!("payload is not valid JSON: {e}"))),
+mirror_record!(
+    /// Which state groups and cameras an observation holds, and how often one
+    /// is built.
+    View <= core::View {
+        name: String,
+        rate: f64,
+        include: Vec<String>,
+        /// The entry of `include` that times the observations. `None` is the
+        /// first state group, or the first camera in a view of cameras.
+        tick: Option<String>,
     }
+);
+
+/// The robot as an operator or observer sees it, with the schema it stored.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct RobotParticipantInfo {
+    pub identity: String,
+    /// The yaml exactly as the robot wrote it, comments included, with its RPCs.
+    pub yaml: String,
+    /// The parsed schema, in the form `schema_to_json` returns.
+    pub schema_json: String,
+    /// Its RPCs as a JSON list of `{name, description, parameters}` tool definitions.
+    pub rpc_tools_json: String,
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
-pub struct State {
-    pub values: HashMap<String, f64>,
-    pub timestamp_us: u64,
-}
-
-/// A telemetry sample from any peer. Never part of an `Observation`.
-#[derive(Debug, Clone, uniffi::Record)]
-pub struct Telemetry {
-    pub values: HashMap<String, f64>,
-    pub timestamp_us: u64,
-    /// Identity of the peer that sent it.
-    pub sender: String,
-}
-
-impl From<&core::Telemetry> for Telemetry {
-    fn from(t: &core::Telemetry) -> Self {
+impl From<&core::RobotParticipant> for RobotParticipantInfo {
+    fn from(robot: &core::RobotParticipant) -> Self {
         Self {
-            values: t.raw_values.clone(),
-            timestamp_us: t.timestamp_us,
-            sender: t.sender.clone(),
+            identity: robot.identity().to_string(),
+            yaml: robot.get_raw_schema().to_string(),
+            schema_json: robot.get_schema().to_json().to_string(),
+            rpc_tools_json: tools_json(robot.get_rpc_tool_schemas("")),
         }
     }
 }
 
-#[derive(Debug, Clone, Default, uniffi::Record)]
-pub struct SyncMetrics {
-    pub observations_emitted: u64,
-    pub stale_observations_emitted: u64,
-    pub states_dropped: u64,
-    /// Per-track count of synthesized placeholder frames emitted under
-    /// `stall_behavior: omit` — that track is silent and its moments are being kept
-    /// alive with a stand-in. The frames carry `FrameSource.OMITTED`.
-    pub frames_omitted: HashMap<String, u64>,
-    pub match_delta_us_p50: Option<u64>,
-    pub match_delta_us_p95: Option<u64>,
-    pub last_blocker_track: Option<String>,
+fn tools_json(tools: Vec<serde_json::Value>) -> String {
+    serde_json::Value::Array(tools).to_string()
 }
 
-#[derive(Debug, Clone, Default, uniffi::Record)]
-pub struct TransportMetrics {
-    pub frames_sent: HashMap<String, u64>,
-    pub frames_received: HashMap<String, u64>,
-    /// Per-track count of frames the publisher dropped because its in-flight
-    /// queue was at the cap. Frame-video tracks only — WebRTC frames flow
-    /// through libwebrtc's own backpressure pipeline. Non-zero at steady
-    /// state means the publisher is offering frames faster than the link
-    /// can ship them.
-    pub frames_dropped_publisher_full: HashMap<String, u64>,
-    /// Per-track cumulative on-wire bytes sent (header + codec payload).
-    /// Frame-video only. Average frame size = `bytes_sent / frames_sent`.
-    pub bytes_sent: HashMap<String, u64>,
-    /// Per-track cumulative on-wire bytes received. Frame-video only.
-    pub bytes_received: HashMap<String, u64>,
-    pub states_sent: u64,
-    pub states_received: u64,
-    pub actions_sent: u64,
-    pub actions_received: u64,
-    pub actions_dropped_stale: u64,
-    pub telemetry_sent: u64,
-    pub telemetry_received: u64,
-    pub frame_jitter_us: HashMap<String, u64>,
-    pub state_jitter_us: u64,
-    pub action_jitter_us: u64,
+/// An operator or observer, with the schema Portal stored for it.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct ParticipantInfo {
+    pub identity: String,
+    pub role: Role,
+    /// The schema as stored.
+    pub yaml: String,
+    /// The parsed schema: `meta`, and `rpcs` declared in code.
+    pub schema_json: String,
+    /// Its RPCs as a JSON list of `{name, description, parameters}` tool definitions.
+    pub rpc_tools_json: String,
 }
 
-#[derive(Debug, Clone, Default, uniffi::Record)]
-pub struct PolicyMetrics {
-    pub e2e_us_p50: Option<u64>,
-    pub e2e_us_p95: Option<u64>,
-    pub correlated_received: u64,
+impl From<&core::Participant> for ParticipantInfo {
+    fn from(participant: &core::Participant) -> Self {
+        Self {
+            identity: participant.identity().to_string(),
+            role: participant.role().into(),
+            yaml: participant.get_raw_schema().to_string(),
+            schema_json: participant.get_schema().to_json().to_string(),
+            rpc_tools_json: tools_json(participant.get_rpc_tool_schemas("")),
+        }
+    }
 }
 
-#[derive(Debug, Clone, Default, uniffi::Record)]
-pub struct BufferMetrics {
-    pub video_fill: HashMap<String, u64>,
-    pub state_fill: u64,
-    pub evictions: HashMap<String, u64>,
+fn participant_infos(participants: &[core::Participant]) -> Vec<ParticipantInfo> {
+    participants.iter().map(Into::into).collect()
 }
 
-#[derive(Debug, Clone, Default, uniffi::Record)]
-pub struct RttMetrics {
-    pub rtt_us_last: Option<u64>,
-    pub rtt_us_mean: Option<u64>,
-    pub rtt_us_p95: Option<u64>,
-    pub pings_sent: u64,
-    pub pongs_received: u64,
-}
+mirror_record!(SyncMetrics <= core::SyncMetrics {
+    observations_emitted: u64,
+    /// Observations that carried at least one held sample.
+    held_observations_emitted: u64,
+    observations_dropped: u64,
+    frames_omitted: HashMap<String, u64>,
+    /// Per video: frames let go over the sync's byte budget.
+    frames_evicted: HashMap<String, u64>,
+    /// Streams that went back in time by over a second, and started over.
+    streams_restarted: u64,
+    /// Age of the oldest sample in an observation, relative to it.
+    sample_age_us_p50: Option<u64>,
+    sample_age_us_p95: Option<u64>,
+});
 
-/// Clock sync with the robot. `reset_metrics()` only zeroes the counters.
-#[derive(Debug, Clone, Default, uniffi::Record)]
-pub struct TimeSyncMetrics {
-    pub source: TimeSyncSource,
-    pub synced: bool,
-    pub offset_us: i64,
-    pub uncertainty_us: Option<u64>,
-    pub measured_offset_us: Option<i64>,
-    pub resyncs: u64,
-    pub samples_rejected: u64,
-}
+mirror_record!(TransportMetrics <= core::TransportMetrics {
+    frames_sent: HashMap<String, u64>,
+    frames_received: HashMap<String, u64>,
+    states_sent: u64,
+    states_received: u64,
+    actions_sent: u64,
+    actions_received: u64,
+    actions_dropped_stale: u64,
+    telemetry_sent: u64,
+    telemetry_received: u64,
+    frame_jitter_us: HashMap<String, u64>,
+    state_jitter_us: u64,
+    action_jitter_us: u64,
+});
 
-#[derive(Debug, Clone, Default, uniffi::Record)]
-pub struct PortalMetrics {
-    pub sync: SyncMetrics,
-    pub transport: TransportMetrics,
-    pub buffers: BufferMetrics,
-    pub rtt: RttMetrics,
-    pub time_sync: TimeSyncMetrics,
-    pub policy: PolicyMetrics,
-}
+mirror_record!(PolicyMetrics <= core::PolicyMetrics {
+    e2e_us_p50: Option<u64>,
+    e2e_us_p95: Option<u64>,
+    correlated_received: u64,
+});
 
-// ---------------------------------------------------------------------------
-// Error
-// ---------------------------------------------------------------------------
+mirror_record!(RttMetrics <= core::RttMetrics {
+    rtt_us_last: Option<u64>,
+    rtt_us_mean: Option<u64>,
+    rtt_us_p95: Option<u64>,
+    pings_sent: u64,
+    pongs_received: u64,
+});
 
+mirror_record!(
+    /// Clock sync with the robot.
+    TimeSyncMetrics <= core::TimeSyncMetrics {
+        source: TimeSyncSource,
+        synced: bool,
+        offset_us: i64,
+        uncertainty_us: Option<u64>,
+        measured_offset_us: Option<i64>,
+        resyncs: u64,
+        samples_rejected: u64,
+    }
+);
+
+mirror_record!(
+    PortalMetrics
+        <= core::PortalMetrics {
+            sync: SyncMetrics,
+            transport: TransportMetrics,
+            rtt: RttMetrics,
+            time_sync: TimeSyncMetrics,
+            policy: PolicyMetrics,
+        }
+);
+
+/// Each variant carries the core's message, and `Rpc` the fields of the error a call was
+/// answered with.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
-#[uniffi(flat_error)]
 pub enum PortalError {
-    #[error("room error: {0}")]
-    Room(String),
-
-    #[error("portal is already connected")]
-    AlreadyConnected,
-
-    #[error("portal is not connected")]
-    NotConnected,
-
-    #[error(
-        "no clock sync with the robot within {0} ms; is it in the room, with the same E2EE key and Portal version?"
-    )]
-    TimeSyncTimeout(u32),
-
-    #[error("no peer in the room")]
-    NoPeer,
-
-    #[error("room has multiple remote participants; pass destination explicitly")]
-    AmbiguousPeer,
-
-    #[error("unknown video track: {0}")]
-    UnknownVideoTrack(String),
-
-    #[error("wrong frame size: expected {expected} bytes, got {got}")]
-    WrongFrameSize { expected: u64, got: u64 },
-
-    #[error("invalid frame dimensions: {width}x{height} (must both be even)")]
-    InvalidFrameDimensions { width: u32, height: u32 },
-
-    #[error("deserialization error: {0}")]
-    Deserialization(String),
-
-    #[error("frame codec error: {0}")]
-    Codec(String),
-
-    #[error("operation not available for role {0:?}")]
-    WrongRole(Role),
-
-    #[error("observation sync is off on this peer")]
-    ObservationSyncDisabled,
-
-    #[error("invalid keypoint: {0}")]
-    InvalidKeypoint(String),
-
-    #[error("no telemetry fields declared; declare them with add_telemetry_typed")]
-    NoTelemetrySchema,
-
-    #[error("field '{field}' declared as {expected:?} but sent as {got}")]
-    DtypeMismatch { field: String, expected: DType, got: String },
-
+    #[error("{message}")]
+    Room { message: String },
+    #[error("{message}")]
+    AlreadyConnected { message: String },
+    #[error("{message}")]
+    NotConnected { message: String },
+    #[error("{message}")]
+    NoRobot { message: String },
+    #[error("{message}")]
+    NoPeer { message: String },
+    #[error("{message}")]
+    NoParticipant { message: String },
+    #[error("{message}")]
+    AmbiguousPeer { message: String },
+    #[error("{message}")]
+    Schema { message: String },
+    #[error("{message}")]
+    SchemaFile { message: String },
+    #[error("{message}")]
+    NoTelemetrySchema { message: String },
+    #[error("{message}")]
+    UnknownGroup { message: String },
+    #[error("{message}")]
+    UnknownField { message: String },
+    #[error("{message}")]
+    MissingFields { message: String },
+    #[error("{message}")]
+    UnknownView { message: String },
+    #[error("{message}")]
+    InvalidView { message: String },
+    #[error("{message}")]
+    UnknownVideo { message: String },
+    #[error("{message}")]
+    WrongFrameSize { message: String },
+    #[error("{message}")]
+    InvalidFrameDimensions { message: String },
+    #[error("{message}")]
+    WrongRole { message: String },
+    #[error("{message}")]
+    DtypeMismatch { message: String },
+    #[error("{message}")]
+    InvalidKeypoint { message: String },
+    #[error("{message}")]
+    RpcAfterConnect { message: String },
+    #[error("{message}")]
+    InvalidRpc { message: String },
     #[error("rpc error {code}: {message}")]
     Rpc { code: u32, message: String, data: Option<String> },
+    #[error("{message}")]
+    TimeSyncTimeout { message: String },
 }
 
 impl From<core::PortalError> for PortalError {
     fn from(e: core::PortalError) -> Self {
+        use core::PortalError as E;
+        let message = e.to_string();
         match e {
-            core::PortalError::Room(s) => PortalError::Room(s),
-            core::PortalError::AlreadyConnected => PortalError::AlreadyConnected,
-            core::PortalError::NotConnected => PortalError::NotConnected,
-            core::PortalError::NoPeer => PortalError::NoPeer,
-            core::PortalError::AmbiguousPeer => PortalError::AmbiguousPeer,
-            core::PortalError::UnknownVideoTrack { name } => PortalError::UnknownVideoTrack(name),
-            core::PortalError::WrongFrameSize { expected, got } => {
-                PortalError::WrongFrameSize { expected: expected as u64, got: got as u64 }
-            }
-            core::PortalError::InvalidFrameDimensions { width, height } => {
-                PortalError::InvalidFrameDimensions { width, height }
-            }
-            core::PortalError::Deserialization(s) => PortalError::Deserialization(s),
-            core::PortalError::Codec(s) => PortalError::Codec(s),
-            core::PortalError::WrongRole(r) => PortalError::WrongRole(r.into()),
-            core::PortalError::ObservationSyncDisabled => PortalError::ObservationSyncDisabled,
-            core::PortalError::NoTelemetrySchema => PortalError::NoTelemetrySchema,
-            core::PortalError::DtypeMismatch { field, expected, got } => {
-                PortalError::DtypeMismatch {
-                    field,
-                    expected: expected.into(),
-                    got: got.to_string(),
-                }
-            }
-            core::PortalError::Rpc(e) => {
-                PortalError::Rpc { code: e.code, message: e.message, data: e.data }
-            }
-            // LiveKit supports every option, so the bindings never see this;
-            // mapped rather than given a variant to keep their API unchanged.
-            core::PortalError::Unsupported(s) => PortalError::Room(s),
-            core::PortalError::TimeSyncTimeout(ms) => PortalError::TimeSyncTimeout(ms),
+            E::Room(_) => Self::Room { message },
+            E::AlreadyConnected => Self::AlreadyConnected { message },
+            E::NotConnected => Self::NotConnected { message },
+            E::NoRobot => Self::NoRobot { message },
+            E::NoPeer => Self::NoPeer { message },
+            E::NoParticipant(_) => Self::NoParticipant { message },
+            E::AmbiguousPeer => Self::AmbiguousPeer { message },
+            E::Schema(_) => Self::Schema { message },
+            E::SchemaFile { .. } => Self::SchemaFile { message },
+            E::NoTelemetrySchema => Self::NoTelemetrySchema { message },
+            E::UnknownGroup { .. } => Self::UnknownGroup { message },
+            E::UnknownField { .. } => Self::UnknownField { message },
+            E::MissingFields { .. } => Self::MissingFields { message },
+            E::UnknownView { .. } => Self::UnknownView { message },
+            E::InvalidView(_) => Self::InvalidView { message },
+            E::UnknownVideo { .. } => Self::UnknownVideo { message },
+            E::WrongFrameSize { .. } => Self::WrongFrameSize { message },
+            E::InvalidFrameDimensions { .. } => Self::InvalidFrameDimensions { message },
+            E::WrongRole(_) => Self::WrongRole { message },
+            E::DtypeMismatch { .. } => Self::DtypeMismatch { message },
+            E::InvalidKeypoint(_) => Self::InvalidKeypoint { message },
+            E::RpcAfterConnect => Self::RpcAfterConnect { message },
+            E::InvalidRpc(_) => Self::InvalidRpc { message },
+            E::Rpc(core::RpcError { code, message, data }) => Self::Rpc { code, message, data },
+            E::TimeSyncTimeout(_) => Self::TimeSyncTimeout { message },
         }
     }
 }
 
 pub type PortalResult<T> = Result<T, PortalError>;
 
-/// Errors raised by `PortalConfig::from_yaml_str`. Mirrors
-/// `livekit_portal::ConfigFileError` and is exposed as its own UniFFI
-/// error type so bindings can catch YAML problems separately from
-/// runtime portal failures.
-#[derive(Debug, thiserror::Error, uniffi::Error)]
-#[uniffi(flat_error)]
-pub enum ConfigFileError {
-    #[error("yaml parse error: {0}")]
-    Parse(String),
-    #[error("io error: {0}")]
-    Io(String),
-    #[error("unsupported config-file version {got}; this build supports version {supported}")]
-    UnsupportedVersion { got: u32, supported: u32 },
-    #[error("invalid config: {0}")]
-    Invalid(String),
-    #[error(
-        "`action_chunks` is no longer supported: action chunks were removed in v0.3. \
-         Declare the per-step fields under `action` and call `send_action` once per control tick"
-    )]
-    ActionChunksRemoved,
+fn wrong_role(role: core::Role) -> PortalError {
+    core::PortalError::WrongRole(role).into()
 }
 
-impl From<core::ConfigFileError> for ConfigFileError {
-    fn from(e: core::ConfigFileError) -> Self {
-        match e {
-            core::ConfigFileError::Parse(s) => ConfigFileError::Parse(s),
-            core::ConfigFileError::Io(e) => ConfigFileError::Io(e.to_string()),
-            core::ConfigFileError::UnsupportedVersion { got, supported } => {
-                ConfigFileError::UnsupportedVersion { got, supported }
-            }
-            core::ConfigFileError::Invalid(s) => ConfigFileError::Invalid(s),
-            core::ConfigFileError::ActionChunksRemoved => ConfigFileError::ActionChunksRemoved,
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// RPC types
-// ---------------------------------------------------------------------------
-
-/// Handler-side view of an incoming RPC invocation.
+/// What an RPC handler is called with.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct RpcInvocationData {
     pub request_id: String,
@@ -735,1354 +596,651 @@ impl From<core::RpcInvocationData> for RpcInvocationData {
             request_id: d.request_id,
             caller_identity: d.caller_identity,
             payload: d.payload,
-            response_timeout_ms: d.response_timeout.as_millis() as u64,
+            response_timeout_ms: u64::try_from(d.response_timeout.as_millis()).unwrap_or(u64::MAX),
         }
     }
 }
 
-/// Error raised by an RPC handler or returned from `perform_rpc`. A
-/// single-variant enum to satisfy UniFFI (which requires errors to be
-/// enums); foreign handlers raise `RpcError.Error(code=..., message=...,
-/// data=...)` to signal failure.
+/// What an RPC handler raises to answer with an error. One variant, because a UniFFI error
+/// must be an enum.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum RpcError {
     #[error("rpc error {code}: {message}")]
     Error { code: u32, message: String, data: Option<String> },
 }
 
-impl From<core::RpcError> for RpcError {
-    fn from(e: core::RpcError) -> Self {
-        RpcError::Error { code: e.code, message: e.message, data: e.data }
-    }
-}
-
 impl From<RpcError> for core::RpcError {
     fn from(e: RpcError) -> Self {
         match e {
-            RpcError::Error { code, message, data } => core::RpcError::new(code, message, data),
+            RpcError::Error { code, message, data } => core::RpcError { code, message, data },
         }
     }
 }
 
-/// Foreign-implemented handler for a single RPC method.
+/// A handler that raised something other than `RpcError`: the caller gets an application
+/// error instead of the process panicking.
+impl From<uniffi::UnexpectedUniFFICallbackError> for RpcError {
+    fn from(e: uniffi::UnexpectedUniFFICallbackError) -> Self {
+        let message = format!("the handler failed: {}", e.reason);
+        RpcError::Error { code: core::RPC_APPLICATION_ERROR, message, data: None }
+    }
+}
+
+/// An RPC this peer declares, as listed in the schema it stores unless hidden.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct RpcMethod {
+    pub name: String,
+    pub description: String,
+    /// JSON Schema of the payload, a JSON object of the arguments.
+    pub params_json: String,
+    pub timeout_ms: u64,
+    #[uniffi(default = false)]
+    pub hidden: bool,
+}
+
+/// The host's handler for one RPC method.
 #[uniffi::export(rust, foreign)]
 #[async_trait::async_trait]
 pub trait RpcHandler: Send + Sync {
     async fn handle(&self, data: RpcInvocationData) -> Result<String, RpcError>;
 }
 
-// ---------------------------------------------------------------------------
-// Foreign callback trait — the five push events plus the drop notification.
-// The foreign side implements this once per `Portal`.
-// ---------------------------------------------------------------------------
-
+/// Everything a `Portal` pushes. The host implements it once.
 #[uniffi::export(rust, foreign)]
 pub trait PortalCallbacks: Send + Sync {
     fn on_action(&self, action: Action);
     fn on_state(&self, state: State);
+    /// Only once `Portal::watch_observations` was called.
     fn on_observation(&self, observation: Observation);
-    fn on_video_frame(&self, track_name: String, frame: VideoFrame);
-    fn on_drop(&self, dropped: Vec<HashMap<String, f64>>);
-    /// Fires when an operator joins the room (post role-attribute discovery).
-    fn on_operator_joined(&self, identity: String);
-    /// Fires when an operator leaves the room. The robot's
-    /// `active_operator` pointer is **not** auto-cleared on disconnect.
-    fn on_operator_left(&self, identity: String);
-    /// Fires when the robot's `active_operator` attribute changes (or, on
-    /// the Robot side, when the local pointer is updated). Empty string
-    /// means the pointer was cleared.
+    /// Only for videos asked for with `Portal::watch_video`.
+    fn on_video_frame(&self, video: String, frame: Arc<VideoFrame>);
+    /// Every operator and observer, as `get_participants` lists them: when one joins (once its
+    /// schema has arrived), leaves, or comes back with another schema.
+    fn on_participants_changed(&self, participants: Vec<ParticipantInfo>);
+    /// The active operator is not cleared when it leaves.
     fn on_active_operator_changed(&self, identity: Option<String>);
-    /// First sync with the robot's clock, and after each resync.
-    fn on_time_synced(&self);
     /// Every keypoint in the room, this peer's own included.
     fn on_keypoint(&self, keypoint: Keypoint);
-    /// Telemetry from any other peer.
     fn on_telemetry(&self, telemetry: Telemetry);
+    /// Operator or observer: the robot's schema arrived or changed, or the
+    /// robot left (`None`).
+    fn on_robot_changed(&self, robot: Option<RobotParticipantInfo>);
+    /// The server or the network ended the connection, with LiveKit's name for the reason, such
+    /// as `PARTICIPANT_REMOVED`. The peer can connect again. Not called by `disconnect`.
+    fn on_disconnected(&self, reason: String);
 }
 
-// ---------------------------------------------------------------------------
-// PortalConfig
-// ---------------------------------------------------------------------------
+/// The parsed schema as one JSON document, defaults filled in.
+#[uniffi::export]
+pub fn schema_to_json(yaml: String) -> PortalResult<String> {
+    let schema = core::RobotSchema::parse(&yaml).map_err(core::PortalError::from)?;
+    Ok(schema.to_json().to_string())
+}
 
-#[derive(uniffi::Object)]
-pub struct PortalConfig {
-    inner: Mutex<core::PortalConfig>,
+/// Values the bindings take from the core rather than repeat.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct Constants {
+    pub protocol_version: String,
+    /// The RPC error code for a caller that may not call.
+    pub rpc_not_authorized: u32,
+    /// LiveKit's RPC error code for a failure in the handler.
+    pub rpc_application_error: u32,
 }
 
 #[uniffi::export]
-impl PortalConfig {
-    #[uniffi::constructor]
-    pub fn new(session: String, role: Role) -> Arc<Self> {
-        Arc::new(Self { inner: Mutex::new(core::PortalConfig::new(session, role.into())) })
-    }
-
-    /// Build a `PortalConfig` from a YAML string. The file describes the
-    /// shareable wire contract (schemas, video tracks, sync knobs);
-    /// `session` and `role` are supplied here because they're per-process
-    /// identity. The shared E2EE key, when used, must be applied with
-    /// `set_e2ee_key` after loading.
-    #[uniffi::constructor]
-    pub fn from_yaml_str(
-        yaml: String,
-        session: String,
-        role: Role,
-    ) -> Result<Arc<Self>, ConfigFileError> {
-        let cfg = core::PortalConfig::from_yaml_str(&yaml, session, role.into())?;
-        Ok(Arc::new(Self { inner: Mutex::new(cfg) }))
-    }
-
-    /// Declare a video track. `codec` picks both the encoding and the wire
-    /// transport: `H264` rides the WebRTC media path; `Mjpeg`, `Png`, and
-    /// `Raw` ride a reliable per-frame byte-stream channel and the
-    /// receiver decodes back to RGB so the user-facing frame API is
-    /// identical. `quality` is `1..=100` for `Mjpeg` and ignored for
-    /// `H264` / `Raw` / `Png`. `max_bitrate_kbps` caps the H264 encoder's
-    /// peak rate (a ceiling, not a target); `None` uses the default 10 Mbps.
-    /// It is ignored for the byte-stream codecs.
-    ///
-    /// `simulcast` publishes several spatial layers so the SFU can choose per
-    /// subscriber, at the cost of encode CPU per layer. `screencast` marks the
-    /// source as screen content, which pins the resolution and drops frames
-    /// under CPU or bandwidth pressure instead of rescaling the frame. Both
-    /// apply to the WebRTC codecs only and default to `false`.
-    /// `width` and `height` are the frame size the WebRTC encoder is set up
-    /// for, given together; both `None` means 640x480. See
-    /// `core::PortalConfig::add_video`.
-    /// `stall_behavior` and `max_lag_ms` are per-track overrides of
-    /// [`set_stall_behavior`] / [`set_max_lag_ms`], applied at the declaration
-    /// site so a track's whole configuration reads in one place. `None` on
-    /// either inherits the config-wide default. Both are read on the receiving
-    /// side; see `set_stall_behavior`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn add_video(
-        &self,
-        name: String,
-        codec: VideoCodec,
-        quality: u8,
-        max_bitrate_kbps: Option<u32>,
-        simulcast: Option<bool>,
-        screencast: Option<bool>,
-        stall_behavior: Option<StallBehavior>,
-        max_lag_ms: Option<u32>,
-        width: Option<u32>,
-        height: Option<u32>,
-    ) {
-        let resolution = match (width, height) {
-            (Some(width), Some(height)) => Some(core::Resolution { width, height }),
-            (None, None) => None,
-            _ => panic!("width and height must be given together"),
-        };
-        let options =
-            core::VideoOptions { quality, max_bitrate_kbps, simulcast, screencast, resolution };
-        let mut cfg = self.inner.lock();
-        cfg.add_video(name.clone(), codec.into(), options);
-        if let Some(b) = stall_behavior {
-            cfg.set_track_stall_behavior(name.clone(), b.into());
-        }
-        if let Some(ms) = max_lag_ms {
-            cfg.set_track_max_lag_ms(name, ms);
-        }
-    }
-
-    pub fn add_state_typed(&self, schema: Vec<FieldSpec>) {
-        self.inner.lock().add_state_typed(schema.into_iter().map(|f| (f.name, f.dtype.into())));
-    }
-
-    pub fn add_action_typed(&self, schema: Vec<FieldSpec>) {
-        self.inner.lock().add_action_typed(schema.into_iter().map(|f| (f.name, f.dtype.into())));
-    }
-
-    /// Declare telemetry fields. Names may be namespaced with `/`; a name
-    /// in the reserved `portal/` namespace is rejected and nothing is added.
-    pub fn add_telemetry_typed(&self, schema: Vec<FieldSpec>) -> Result<(), ConfigFileError> {
-        if let Some(f) = schema.iter().find(|f| core::config::is_reserved_telemetry_name(&f.name)) {
-            return Err(ConfigFileError::Invalid(format!(
-                "telemetry '{}': the '{}' namespace is reserved",
-                f.name,
-                core::RESERVED_TELEMETRY_PREFIX
-            )));
-        }
-        self.inner.lock().add_telemetry_typed(schema.into_iter().map(|f| (f.name, f.dtype.into())));
-        Ok(())
-    }
-
-    pub fn set_fps(&self, fps: u32) {
-        self.inner.lock().set_fps(fps);
-    }
-
-    pub fn set_slack(&self, ticks: u32) {
-        self.inner.lock().set_slack(ticks);
-    }
-
-    pub fn set_tolerance(&self, ticks: f32) {
-        self.inner.lock().set_tolerance(ticks);
-    }
-
-    pub fn set_state_reliable(&self, reliable: bool) {
-        self.inner.lock().set_state_reliable(reliable);
-    }
-
-    pub fn set_action_reliable(&self, reliable: bool) {
-        self.inner.lock().set_action_reliable(reliable);
-    }
-
-    /// Drop lossy actions older than this on arrival. `None` keeps all.
-    pub fn set_action_max_age_ms(&self, ms: Option<u32>) {
-        self.inner.lock().set_action_max_age_ms(ms);
-    }
-
-    /// Test hook: shifts this peer's local clock.
-    pub fn set_clock_skew_us(&self, skew_us: i64) {
-        self.inner.lock().set_clock_skew_us(skew_us);
-    }
-
-    pub fn set_time_sync_source(&self, source: TimeSyncSource) {
-        self.inner.lock().set_time_sync_source(source.into());
-    }
-
-    pub fn time_sync_source(&self) -> TimeSyncSource {
-        self.inner.lock().time_sync_source().into()
-    }
-
-    /// Operator-side: bundle state and frames into observations. On by
-    /// default for operators.
-    pub fn set_observation_sync(&self, enable: bool) {
-        self.inner.lock().set_observation_sync(enable);
-    }
-
-    pub fn observation_sync(&self) -> bool {
-        self.inner.lock().observation_sync()
-    }
-
-    #[allow(deprecated)]
-    pub fn set_reuse_stale_frames(&self, enable: bool) {
-        self.inner.lock().set_reuse_stale_frames(enable);
-    }
-
-    /// How a moment is resolved when a video track goes silent past its
-    /// `max_lag`. Applies to tracks without a per-track override.
-    pub fn set_stall_behavior(&self, behavior: StallBehavior) {
-        self.inner.lock().set_stall_behavior(behavior.into());
-    }
-
-    /// How far the fastest-advancing stream may run past a moment before it
-    /// resolves without a silent track, in milliseconds of sender-clock time
-    /// (not wall-clock). Defaults to `slack / fps`; `0` resolves immediately.
-    pub fn set_max_lag_ms(&self, ms: u32) {
-        self.inner.lock().set_max_lag_ms(ms);
-    }
-
-    /// Per-track override for `set_stall_behavior`.
-    pub fn set_track_stall_behavior(&self, track: String, behavior: StallBehavior) {
-        self.inner.lock().set_track_stall_behavior(track, behavior.into());
-    }
-
-    /// Per-track override for `set_max_lag_ms`.
-    pub fn set_track_max_lag_ms(&self, track: String, ms: u32) {
-        self.inner.lock().set_track_max_lag_ms(track, ms);
-    }
-
-    pub fn set_e2ee_key(&self, key: Vec<u8>) {
-        self.inner.lock().set_e2ee_key(key);
-    }
-
-    /// Operator-side: which received actions reach `on_action` /
-    /// `get_action`. No-op on the Robot side.
-    pub fn set_action_subscription(&self, subscription: ActionSubscription) {
-        self.inner.lock().set_action_subscription(subscription.into());
-    }
-
-    /// Names of every declared video track, in declaration order, whatever
-    /// transport its codec selects.
-    pub fn video_tracks(&self) -> Vec<String> {
-        self.inner.lock().video_track_names().map(String::from).collect()
-    }
-
-    /// Every declared video track with its codec and options, in declaration
-    /// order. The full readback of what `add_video` was given.
-    pub fn video_track_specs(&self) -> Vec<VideoTrackSpec> {
-        self.inner.lock().video_tracks().iter().map(videotrackspec_from_core).collect()
-    }
-
-    /// The byte-stream subset (Raw / Png / Mjpeg) of `video_track_specs`.
-    pub fn frame_video_tracks(&self) -> Vec<VideoTrackSpec> {
-        self.inner.lock().frame_video_tracks().map(videotrackspec_from_core).collect()
-    }
-
-    /// Declared state schema, in declaration order.
-    pub fn state_schema(&self) -> Vec<FieldSpec> {
-        self.inner
-            .lock()
-            .state_schema()
-            .iter()
-            .map(|f| FieldSpec { name: f.name.clone(), dtype: f.dtype.into() })
-            .collect()
-    }
-
-    /// Declared action schema, in declaration order.
-    pub fn action_schema(&self) -> Vec<FieldSpec> {
-        self.inner
-            .lock()
-            .action_schema()
-            .iter()
-            .map(|f| FieldSpec { name: f.name.clone(), dtype: f.dtype.into() })
-            .collect()
-    }
-
-    /// Declared telemetry schema, in declaration order.
-    pub fn telemetry_schema(&self) -> Vec<FieldSpec> {
-        self.inner
-            .lock()
-            .telemetry_schema()
-            .iter()
-            .map(|f| FieldSpec { name: f.name.clone(), dtype: f.dtype.into() })
-            .collect()
-    }
-
-    /// Session name this config was built for.
-    pub fn session(&self) -> String {
-        self.inner.lock().session().to_string()
-    }
-
-    /// Role this config is pinned to.
-    pub fn role(&self) -> Role {
-        self.inner.lock().role().into()
-    }
-
-    /// Unified observation rate in Hz. Defaults to 30.
-    pub fn fps(&self) -> u32 {
-        self.inner.lock().fps()
-    }
-
-    /// Ticks of pipeline headroom. Defaults to 5.
-    pub fn slack(&self) -> u32 {
-        self.inner.lock().slack()
-    }
-
-    /// Frame-match window, in tick intervals at `fps`. Defaults to 1.5.
-    pub fn tolerance(&self) -> f32 {
-        self.inner.lock().tolerance()
-    }
-
-    /// Whether state packets are published on the reliable channel.
-    pub fn state_reliable(&self) -> bool {
-        self.inner.lock().state_reliable()
-    }
-
-    /// Whether action packets are published on the reliable channel.
-    pub fn action_reliable(&self) -> bool {
-        self.inner.lock().action_reliable()
-    }
-
-    pub fn action_max_age_ms(&self) -> Option<u32> {
-        self.inner.lock().action_max_age_ms()
-    }
-
-    /// Whether a state past its video match window reuses the last emitted
-    /// frame instead of being dropped.
-    #[allow(deprecated)]
-    pub fn reuse_stale_frames(&self) -> bool {
-        self.inner.lock().reuse_stale_frames()
-    }
-
-    /// Whether action subscription is enabled (operator-side opt-in).
-    pub fn action_subscription(&self) -> ActionSubscription {
-        self.inner.lock().action_subscription().into()
-    }
-
-    /// Whether a shared E2EE key has been set. The key bytes are not
-    /// readable back — this only reports presence.
-    pub fn has_e2ee_key(&self) -> bool {
-        self.inner.lock().has_e2ee_key()
+pub fn constants() -> Constants {
+    Constants {
+        protocol_version: core::PROTOCOL_VERSION.to_string(),
+        rpc_not_authorized: core::RPC_NOT_AUTHORIZED,
+        rpc_application_error: core::RPC_APPLICATION_ERROR,
     }
 }
 
-// ---------------------------------------------------------------------------
-// Portal
-// ---------------------------------------------------------------------------
+/// A view over recorded streams, for `as_of`.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct AsOf {
+    /// The robot's schema as stored.
+    pub schema_yaml: String,
+    pub view: View,
+    /// Per state group or video of the view, the timestamps of its samples, ascending. A stream
+    /// left out never sent a sample.
+    pub timestamps: HashMap<String, Vec<u64>>,
+}
 
+/// One observation of the view.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct AsOfRow {
+    pub timestamp_us: u64,
+    /// In the view's `include` order.
+    pub samples: Vec<AsOfSample>,
+}
+
+/// Which sample of a stream an observation takes, by its index in `AsOf.timestamps`.
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Enum)]
+pub enum AsOfSample {
+    Live {
+        index: u64,
+    },
+    /// Older than its `max_age`, under `stall_behavior: hold`.
+    Held {
+        index: u64,
+    },
+    /// A stand-in, under `stall_behavior: omit`.
+    Omitted,
+}
+
+impl From<core::AsOfSample> for AsOfSample {
+    fn from(sample: core::AsOfSample) -> Self {
+        match sample {
+            core::AsOfSample::Live(index) => Self::Live { index: index as u64 },
+            core::AsOfSample::Held(index) => Self::Held { index: index as u64 },
+            core::AsOfSample::Omitted => Self::Omitted,
+        }
+    }
+}
+
+/// The observations a peer would have built live from recorded streams, by sample index. A
+/// tick dropped under `stall_behavior: drop` has no row.
+#[uniffi::export]
+pub fn as_of(input: AsOf) -> PortalResult<Vec<AsOfRow>> {
+    let AsOf { schema_yaml, view, timestamps } = input;
+    let schema = core::RobotSchema::parse(&schema_yaml).map_err(core::PortalError::from)?;
+    let view = view.into();
+    let rows = core::as_of(core::AsOf { schema: &schema, view: &view, timestamps: &timestamps })?;
+    let row = |row: core::AsOfRow| AsOfRow {
+        timestamp_us: row.timestamp_us,
+        samples: row.samples.into_iter().map(Into::into).collect(),
+    };
+    Ok(rows.into_iter().map(row).collect())
+}
+
+/// What a `Portal` is made as.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct PortalInit {
+    pub role: Role,
+    /// The robot's own schema; only a robot passes it. An operator or observer describes itself
+    /// with `options.meta_json`.
+    #[uniffi(default = None)]
+    pub robot_schema_yaml: Option<String>,
+    pub options: Options,
+}
+
+/// `values` may span several groups; each group whose fields are all present is sent, or only
+/// `group`. `timestamp_us` defaults to `get_time_us()`.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SendState {
+    pub values: HashMap<String, Value>,
+    #[uniffi(default = None)]
+    pub group: Option<String>,
+    #[uniffi(default = None)]
+    pub timestamp_us: Option<u64>,
+}
+
+/// As `SendState`; `in_reply_to_ts_us` is the timestamp of the observation the action answers.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SendAction {
+    pub values: HashMap<String, Value>,
+    #[uniffi(default = None)]
+    pub group: Option<String>,
+    #[uniffi(default = None)]
+    pub timestamp_us: Option<u64>,
+    #[uniffi(default = None)]
+    pub in_reply_to_ts_us: Option<u64>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SendTelemetry {
+    pub values: HashMap<String, Value>,
+    #[uniffi(default = None)]
+    pub timestamp_us: Option<u64>,
+}
+
+/// One frame of a video. Its pixels go alongside, to `Portal::send_video_frame`.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SendVideoFrame {
+    pub video: String,
+    pub width: u32,
+    pub height: u32,
+    #[uniffi(default = None)]
+    pub timestamp_us: Option<u64>,
+}
+
+/// `payload_json` is a JSON object.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SendKeypoint {
+    pub kind: String,
+    #[uniffi(default = "{}")]
+    pub payload_json: String,
+    #[uniffi(default = None)]
+    pub timestamp_us: Option<u64>,
+}
+
+/// Without `destination` the call goes to the robot from an operator or observer, the active
+/// operator from the robot, else the only other Portal peer. Without `timeout_ms` it waits the
+/// timeout the destination declared for `method`.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct PerformRpc {
+    pub method: String,
+    #[uniffi(default = "")]
+    pub payload: String,
+    #[uniffi(default = None)]
+    pub destination: Option<String>,
+    #[uniffi(default = None)]
+    pub timeout_ms: Option<u64>,
+}
+
+/// A call to one of the RPCs of the robot or of an operator or observer: the arguments as a
+/// JSON object.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct CallPeer {
+    pub identity: String,
+    pub method: String,
+    #[uniffi(default = "{}")]
+    pub arguments_json: String,
+}
+
+enum Inner {
+    Robot(core::Robot),
+    Operator(core::Operator),
+    Observer(core::Observer),
+}
+
+/// A peer whose RPCs this one can call.
+enum Callee {
+    Robot(core::RobotParticipant),
+    Participant(core::Participant),
+}
+
+impl Inner {
+    fn peer(&self) -> &core::Peer {
+        match self {
+            Inner::Robot(robot) => robot,
+            Inner::Operator(operator) => operator,
+            Inner::Observer(observer) => observer,
+        }
+    }
+
+    fn robot(&self) -> PortalResult<&core::Robot> {
+        match self {
+            Inner::Robot(robot) => Ok(robot),
+            _ => Err(wrong_role(self.peer().role())),
+        }
+    }
+
+    fn remote(&self) -> PortalResult<&core::Remote> {
+        match self {
+            Inner::Operator(operator) => Ok(operator),
+            Inner::Observer(observer) => Ok(observer),
+            Inner::Robot(_) => Err(wrong_role(core::Role::Robot)),
+        }
+    }
+
+    fn callee(&self, identity: &str) -> PortalResult<Callee> {
+        let robot = self.remote().ok().and_then(core::Remote::get_robot_participant);
+        if let Some(robot) = robot.filter(|robot| robot.identity() == identity) {
+            return Ok(Callee::Robot(robot));
+        }
+        let participants = self.peer().get_participants();
+        let participant = participants.into_iter().find(|p| p.identity() == identity);
+        let participant = participant.ok_or(core::PortalError::NoParticipant(identity.into()))?;
+        Ok(Callee::Participant(participant))
+    }
+}
+
+/// One participant of a Portal session, of any role.
 #[derive(uniffi::Object)]
 pub struct Portal {
-    inner: core::Portal,
-    // Held only to keep the foreign trait object alive for the lifetime of
-    // the Portal — core::Portal's closures already own their own `Arc` clones.
-    _callbacks: Arc<dyn PortalCallbacks>,
-    state_fields: Vec<String>,
-    action_fields: Vec<String>,
-    telemetry_fields: Vec<String>,
-    video_tracks: Vec<String>,
-    video_track_specs: Vec<VideoTrackSpec>,
+    inner: Inner,
+    callbacks: Arc<dyn PortalCallbacks>,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
 impl Portal {
-    /// Construct a Portal from a built config. Callbacks must be passed at
-    /// construction — `livekit_portal::Portal` registers them internally and
-    /// there's no re-register-later escape hatch on the core side.
+    /// RPCs are declared with `register_rpc`.
     #[uniffi::constructor]
-    pub fn new(config: Arc<PortalConfig>, callbacks: Arc<dyn PortalCallbacks>) -> Arc<Self> {
-        let cfg = config.inner.lock().clone();
-        let state_fields: Vec<String> = cfg.state_fields().map(String::from).collect();
-        let action_fields: Vec<String> = cfg.action_fields().map(String::from).collect();
-        let telemetry_fields: Vec<String> = cfg.telemetry_fields().map(String::from).collect();
-        let video_tracks: Vec<String> = cfg.video_track_names().map(String::from).collect();
-        let video_track_specs: Vec<VideoTrackSpec> =
-            cfg.video_tracks().iter().map(videotrackspec_from_core).collect();
+    pub fn new(init: PortalInit, callbacks: Arc<dyn PortalCallbacks>) -> PortalResult<Arc<Self>> {
+        let PortalInit { role, robot_schema_yaml, options } = init;
+        let options = core::Options::try_from(options)?;
+        let schema_error = |message: &str| PortalError::Schema { message: message.into() };
+        let inner = match (role, robot_schema_yaml) {
+            (Role::Robot, Some(yaml)) => Inner::Robot(core::Robot::new(yaml, options)?),
+            (Role::Robot, None) => return Err(schema_error("a robot needs a schema")),
+            (_, Some(_)) => return Err(schema_error("only a robot takes a schema")),
+            (Role::Operator, None) => Inner::Operator(core::Operator::new(options)?),
+            (Role::Observer, None) => Inner::Observer(core::Observer::new(options)?),
+        };
 
-        let inner = core::Portal::new(cfg);
-
+        let peer = inner.peer();
         let cb = callbacks.clone();
-        inner.on_action(move |action| {
-            // Cross the FFI boundary with `raw_values` — the lossless f64
-            // view. Foreign bindings (Python) re-cast to typed values in
-            // their own record using the schema they mirror.
-            cb.on_action(Action {
-                values: action.raw_values.clone(),
-                timestamp_us: action.timestamp_us,
-                in_reply_to_ts_us: action.in_reply_to_ts_us,
-                sender: action.sender.clone(),
-                active: action.active,
-            });
+        peer.on_action(move |action| cb.on_action(action.into()));
+        let cb = callbacks.clone();
+        peer.on_telemetry(move |telemetry| cb.on_telemetry(telemetry.into()));
+        let cb = callbacks.clone();
+        peer.on_keypoint(move |keypoint| cb.on_keypoint(keypoint.into()));
+        let cb = callbacks.clone();
+        peer.on_participants_changed(move |list| {
+            cb.on_participants_changed(participant_infos(list))
         });
         let cb = callbacks.clone();
-        inner.on_state(move |state| {
-            cb.on_state(State {
-                values: state.raw_values.clone(),
-                timestamp_us: state.timestamp_us,
-            });
+        peer.on_active_operator_changed(move |id| {
+            cb.on_active_operator_changed(id.map(str::to_string))
         });
-        if inner.observation_sync() {
+        let cb = callbacks.clone();
+        peer.on_disconnected(move |reason| cb.on_disconnected(reason.to_string()));
+        if let Ok(remote) = inner.remote() {
             let cb = callbacks.clone();
-            inner
-                .on_observation(move |obs| {
-                    cb.on_observation(observation_from_core(obs));
-                })
-                .expect("observation sync is on");
-        }
-        let cb = callbacks.clone();
-        inner.on_drop(move |dropped| {
-            // Cross with raw f64 maps. Python wraps to typed on receipt.
-            let raw: Vec<HashMap<String, f64>> = dropped
-                .into_iter()
-                .map(|m| m.into_iter().map(|(k, v)| (k, v.as_f64())).collect())
-                .collect();
-            cb.on_drop(raw);
-        });
-        // Register `on_video_frame` for every declared track regardless of
-        // transport. Frame-video tracks share the same `VideoTrackSlots` map
-        // with WebRTC tracks on the core side, so a single registration
-        // surface works for both — the foreign side only sees one
-        // `on_video_frame(track, frame)` event stream per Portal.
-        for track in &video_tracks {
+            remote.on_state(move |state| cb.on_state(state.into()));
             let cb = callbacks.clone();
-            let track_name = track.clone();
-            inner.on_video_frame(track, move |_name, frame| {
-                cb.on_video_frame(track_name.clone(), frame_from_core(frame));
-            });
+            remote.on_robot_changed(move |robot| cb.on_robot_changed(robot.map(Into::into)));
         }
-
-        let cb = callbacks.clone();
-        inner.on_operator_joined(move |id| {
-            cb.on_operator_joined(id.to_string());
-        });
-        let cb = callbacks.clone();
-        inner.on_operator_left(move |id| {
-            cb.on_operator_left(id.to_string());
-        });
-        let cb = callbacks.clone();
-        inner.on_active_operator_changed(move |id| {
-            cb.on_active_operator_changed(id.map(|s| s.to_string()));
-        });
-        let cb = callbacks.clone();
-        inner.on_time_synced(move || cb.on_time_synced());
-        let cb = callbacks.clone();
-        inner.on_keypoint(move |kp| cb.on_keypoint(kp.into()));
-        let cb = callbacks.clone();
-        inner.on_telemetry(move |t| cb.on_telemetry(t.into()));
-
-        Arc::new(Self {
-            inner,
-            _callbacks: callbacks,
-            state_fields,
-            action_fields,
-            telemetry_fields,
-            video_tracks,
-            video_track_specs,
-        })
+        Ok(Arc::new(Self { inner, callbacks }))
     }
 
     pub async fn connect(&self, url: String, token: String) -> PortalResult<()> {
-        self.inner.connect(&url, &token).await.map_err(Into::into)
+        Ok(self.inner.peer().connect(&url, &token).await?)
     }
 
     pub async fn disconnect(&self) -> PortalResult<()> {
-        self.inner.disconnect().await.map_err(Into::into)
+        Ok(self.inner.peer().disconnect().await?)
     }
 
-    pub fn send_video_frame(
+    pub fn role(&self) -> Role {
+        self.inner.peer().role().into()
+    }
+
+    pub fn send_state(&self, state: SendState) -> PortalResult<()> {
+        let SendState { values, group, timestamp_us } = state;
+        let values = core_values(values);
+        let state = core::SendState { values: &values, group: group.as_deref(), timestamp_us };
+        Ok(self.inner.robot()?.send_state(state)?)
+    }
+
+    /// `rgb` is packed RGB24, `width * height * 3` bytes, borrowed for the call: the foreign
+    /// buffer is not copied. Frames beyond the video's declared rate are skipped.
+    pub fn send_video_frame(&self, frame: SendVideoFrame, rgb: &[u8]) -> PortalResult<()> {
+        let SendVideoFrame { video, width, height, timestamp_us } = frame;
+        let robot = self.inner.robot()?;
+        let frame = core::SendVideoFrame { video: &video, rgb, width, height, timestamp_us };
+        Ok(robot.send_video_frame(frame)?)
+    }
+
+    /// The newest action of a group. On the robot, `None` once it is older than the group's
+    /// `max_age`.
+    pub fn get_action(&self, group: String) -> Option<Action> {
+        let action = match &self.inner {
+            Inner::Robot(robot) => robot.get_action(&group),
+            Inner::Operator(operator) => operator.get_action(&group),
+            Inner::Observer(observer) => observer.get_action(&group),
+        };
+        action.as_deref().map(Into::into)
+    }
+
+    /// The newest action of each group. On the robot, a group older than its `max_age` is left
+    /// out.
+    pub fn get_actions(&self) -> HashMap<String, Action> {
+        let actions = match &self.inner {
+            Inner::Robot(robot) => robot.get_actions(),
+            Inner::Operator(operator) => operator.get_actions(),
+            Inner::Observer(observer) => observer.get_actions(),
+        };
+        actions.iter().map(|(group, action)| (group.clone(), action.as_ref().into())).collect()
+    }
+
+    pub fn send_action(&self, action: SendAction) -> PortalResult<()> {
+        let SendAction { values, group, timestamp_us, in_reply_to_ts_us } = action;
+        let values = core_values(values);
+        let Inner::Operator(operator) = &self.inner else {
+            return Err(wrong_role(self.inner.peer().role()));
+        };
+        let action = core::SendAction {
+            values: &values,
+            group: group.as_deref(),
+            timestamp_us,
+            in_reply_to_ts_us,
+        };
+        Ok(operator.send_action(action)?)
+    }
+
+    /// Wait for the robot, its schema, and the first sync with its clock.
+    pub async fn find_robot_participant(
         &self,
-        track_name: String,
-        rgb_data: &[u8],
-        width: u32,
-        height: u32,
-        timestamp_us: Option<u64>,
-    ) -> PortalResult<()> {
+        timeout_ms: u64,
+    ) -> PortalResult<RobotParticipantInfo> {
+        let timeout = Duration::from_millis(timeout_ms);
+        Ok((&self.inner.remote()?.find_robot_participant(timeout).await?).into())
+    }
+
+    /// The robot, if it is in the room and its schema has arrived.
+    pub fn get_robot_participant(&self) -> PortalResult<Option<RobotParticipantInfo>> {
+        Ok(self.inner.remote()?.get_robot_participant().as_ref().map(Into::into))
+    }
+
+    pub fn get_views(&self) -> PortalResult<Vec<View>> {
+        Ok(self.inner.remote()?.get_views().into_iter().map(Into::into).collect())
+    }
+
+    pub fn add_view(&self, view: View) -> PortalResult<()> {
+        Ok(self.inner.remote()?.add_view(view.into())?)
+    }
+
+    pub fn remove_view(&self, name: String) -> PortalResult<()> {
+        Ok(self.inner.remote()?.remove_view(&name)?)
+    }
+
+    /// The latest observation of a view, or of the first view with `None`.
+    pub fn get_observation(&self, view: Option<String>) -> PortalResult<Option<Observation>> {
+        let observation = self.inner.remote()?.get_observation(view.as_deref());
+        Ok(observation.as_ref().map(Into::into))
+    }
+
+    /// Deliver every view's observations on `on_observation`. Until then none is copied out.
+    pub fn watch_observations(&self) -> PortalResult<()> {
+        let cb = self.callbacks.clone();
         self.inner
-            .send_video_frame(&track_name, rgb_data, width, height, timestamp_us)
-            .map_err(Into::into)
+            .remote()?
+            .on_observation(None, move |observation| cb.on_observation(observation.into()));
+        Ok(())
     }
 
-    pub fn send_state(
-        &self,
-        values: HashMap<String, f64>,
-        timestamp_us: Option<u64>,
-    ) -> PortalResult<()> {
-        self.inner.send_state(&values, timestamp_us).map_err(Into::into)
+    /// Receive every state group on `on_state`, not only those a view reads.
+    pub fn set_raw_state(&self, raw_state: bool) -> PortalResult<()> {
+        self.inner.remote()?.set_raw_state(raw_state);
+        Ok(())
     }
 
-    pub fn send_action(
-        &self,
-        values: HashMap<String, f64>,
-        timestamp_us: Option<u64>,
-        in_reply_to_ts_us: Option<u64>,
-    ) -> PortalResult<()> {
-        self.inner.send_action(&values, timestamp_us, in_reply_to_ts_us).map_err(Into::into)
+    pub fn get_state(&self, group: String) -> PortalResult<Option<State>> {
+        Ok(self.inner.remote()?.get_state(&group).as_ref().map(Into::into))
     }
 
-    pub fn get_observation(&self) -> PortalResult<Option<Observation>> {
-        Ok(self.inner.get_observation()?.as_ref().map(observation_from_core))
+    /// Deliver a video's frames on `on_video_frame`.
+    pub fn watch_video(&self, video: String) -> PortalResult<()> {
+        let (cb, name) = (self.callbacks.clone(), video.clone());
+        self.inner.remote()?.on_video_frame(&video, move |frame| {
+            cb.on_video_frame(name.clone(), video_frame(frame))
+        });
+        Ok(())
     }
 
-    pub fn send_telemetry(
-        &self,
-        values: HashMap<String, f64>,
-        timestamp_us: Option<u64>,
-    ) -> PortalResult<()> {
-        self.inner.send_telemetry(&values, timestamp_us).map_err(Into::into)
+    /// Stop delivering a video's frames on `on_video_frame`.
+    pub fn unwatch_video(&self, video: String) -> PortalResult<()> {
+        self.inner.remote()?.off_video_frame(&video);
+        Ok(())
     }
 
-    /// Latest telemetry received from `sender`, or `None`.
+    pub fn get_video_frame(&self, video: String) -> PortalResult<Option<Arc<VideoFrame>>> {
+        Ok(self.inner.remote()?.get_video_frame(&video).as_ref().map(video_frame))
+    }
+
+    /// This peer's own schema, parsed, with the RPCs declared so far, as JSON.
+    pub fn get_schema_json(&self) -> String {
+        let schema = match &self.inner {
+            Inner::Robot(robot) => robot.get_schema().to_json(),
+            Inner::Operator(remote) => remote.get_schema().to_json(),
+            Inner::Observer(remote) => remote.get_schema().to_json(),
+        };
+        schema.to_string()
+    }
+
+    /// This peer's own schema as stored: as written, comments included, with the RPCs declared
+    /// so far.
+    pub fn get_raw_schema(&self) -> String {
+        let yaml = match &self.inner {
+            Inner::Robot(robot) => robot.get_raw_schema(),
+            Inner::Operator(remote) => remote.get_raw_schema(),
+            Inner::Observer(remote) => remote.get_raw_schema(),
+        };
+        yaml.to_string()
+    }
+
+    pub fn send_telemetry(&self, telemetry: SendTelemetry) -> PortalResult<()> {
+        let SendTelemetry { values, timestamp_us } = telemetry;
+        let values = core_values(values);
+        let telemetry = core::SendTelemetry { values: &values, timestamp_us };
+        Ok(self.inner.peer().send_telemetry(telemetry)?)
+    }
+
     pub fn get_telemetry(&self, sender: String) -> Option<Telemetry> {
-        self.inner.get_telemetry(&sender).as_ref().map(Into::into)
+        self.inner.peer().get_telemetry(&sender).as_ref().map(Into::into)
     }
 
-    pub fn observation_sync(&self) -> bool {
-        self.inner.observation_sync()
+    /// Returns the observers that were present.
+    pub async fn send_keypoint(&self, keypoint: SendKeypoint) -> PortalResult<Vec<String>> {
+        let SendKeypoint { kind, payload_json, timestamp_us } = keypoint;
+        let payload = core::keypoint::payload_from_json(&payload_json)?;
+        let keypoint = core::SendKeypoint { kind: &kind, payload, timestamp_us };
+        Ok(self.inner.peer().send_keypoint(keypoint).await?)
     }
 
-    pub fn get_action(&self) -> Option<Action> {
-        self.inner.get_action().map(|a| Action {
-            values: a.raw_values,
-            timestamp_us: a.timestamp_us,
-            in_reply_to_ts_us: a.in_reply_to_ts_us,
-            sender: a.sender,
-            active: a.active,
-        })
+    pub fn get_time_us(&self) -> u64 {
+        self.inner.peer().get_time_us()
     }
 
-    pub fn get_state(&self) -> Option<State> {
-        self.inner.get_state().map(|s| State { values: s.raw_values, timestamp_us: s.timestamp_us })
+    pub fn is_time_synced(&self) -> bool {
+        self.inner.peer().is_time_synced()
     }
 
-    pub fn get_video_frame(&self, track_name: String) -> Option<VideoFrame> {
-        self.inner.get_video_frame(&track_name).as_ref().map(frame_from_core)
+    pub fn get_metrics(&self) -> PortalMetrics {
+        self.inner.peer().get_metrics().into()
     }
 
-    pub fn metrics(&self) -> PortalMetrics {
-        metrics_from_core(self.inner.metrics())
+    pub fn identity(&self) -> Option<String> {
+        self.inner.peer().identity()
     }
 
-    /// Send a keypoint to the room. Returns the observers that were present.
-    pub async fn send_keypoint(
-        &self,
-        kind: String,
-        payload_json: String,
-        timestamp_us: Option<u64>,
-    ) -> PortalResult<Vec<String>> {
-        let payload = keypoint_payload(&payload_json)?;
-        Ok(self.inner.send_keypoint(&kind, payload, timestamp_us).await?)
+    pub fn room_name(&self) -> Option<String> {
+        self.inner.peer().room_name()
     }
 
-    /// Now on the robot's clock, in microseconds.
-    pub fn now_us(&self) -> u64 {
-        self.inner.now_us()
+    pub fn get_active_operator(&self) -> Option<String> {
+        self.inner.peer().get_active_operator()
     }
 
-    pub fn reset_metrics(&self) {
-        self.inner.reset_metrics();
-    }
-
-    pub fn state_fields(&self) -> Vec<String> {
-        self.state_fields.clone()
-    }
-
-    pub fn action_fields(&self) -> Vec<String> {
-        self.action_fields.clone()
-    }
-
-    pub fn telemetry_fields(&self) -> Vec<String> {
-        self.telemetry_fields.clone()
-    }
-
-    /// Names of every declared video track, in declaration order, whatever
-    /// transport its codec selects.
-    pub fn video_tracks(&self) -> Vec<String> {
-        self.video_tracks.clone()
-    }
-
-    /// Every declared video track with its codec and options, in declaration
-    /// order.
-    pub fn video_track_specs(&self) -> Vec<VideoTrackSpec> {
-        self.video_track_specs.clone()
-    }
-
-    /// The byte-stream subset (Raw / Png / Mjpeg) of `video_track_specs`.
-    /// These ride a byte-stream channel rather than the WebRTC media path;
-    /// the user-facing send/receive API is the same either way.
-    pub fn frame_video_tracks(&self) -> Vec<VideoTrackSpec> {
-        self.video_track_specs
-            .iter()
-            .filter(|s| !core::Codec::from(s.codec).is_webrtc())
-            .cloned()
-            .collect()
-    }
-
-    // --- Multi-controller ---
-
-    /// Own LiveKit identity once connected. `None` before `connect()`.
-    pub fn local_identity(&self) -> Option<String> {
-        self.inner.local_identity()
-    }
-
-    /// Identity of the operator the robot is currently listening to, or
-    /// `None`. On Robot side, the local pointer. On Operator side, a mirror
-    /// of the robot's `lk.portal.active_operator` attribute.
-    pub fn active_operator(&self) -> Option<String> {
-        self.inner.active_operator()
-    }
-
-    /// Set the active operator. Local + broadcast on Robot side. RPC to
-    /// the robot on Operator side. Pass `None` to clear.
+    /// On an operator or observer, asks the robot to set it.
     pub async fn set_active_operator(&self, identity: Option<String>) -> PortalResult<()> {
-        self.inner.set_active_operator(identity).await.map_err(Into::into)
+        match &self.inner {
+            Inner::Robot(robot) => Ok(robot.set_active_operator(identity).await?),
+            _ => Ok(self.inner.remote()?.set_active_operator(identity).await?),
+        }
     }
 
-    /// Currently-connected operator identities (excluding self), sorted.
-    pub fn operators(&self) -> Vec<String> {
-        self.inner.operators()
+    /// Every operator and observer in the room, sorted by identity, each listed once its schema
+    /// has arrived. This peer and the robot excluded.
+    pub fn get_participants(&self) -> Vec<ParticipantInfo> {
+        participant_infos(&self.inner.peer().get_participants())
     }
 
-    pub fn observers(&self) -> Vec<String> {
-        self.inner.observers()
-    }
-
-    /// Robot's identity if discovered, else `None`. Operator-side helper.
-    pub fn robot_identity(&self) -> Option<String> {
-        self.inner.robot_identity()
-    }
-
-    /// Register a method handler. Handlers may be registered before or
-    /// after `connect()`; reconnects reapply the stored set.
-    pub fn register_rpc_method(&self, method: String, handler: Arc<dyn RpcHandler>) {
-        self.inner.register_rpc_method(&method, wrap_foreign_handler(handler));
-    }
-
-    pub fn unregister_rpc_method(&self, method: String) {
-        self.inner.unregister_rpc_method(&method);
-    }
-
-    /// Invoke a method on the peer. When `destination` is `None`, the call
-    /// is routed to the identified peer, falling back to the single remote
-    /// participant in the room. Timeout defaults to the SDK's 15s if
-    /// `response_timeout_ms` is `None`.
-    pub async fn perform_rpc(
+    /// Wait for the operator or observer `identity` to join and for its schema.
+    pub async fn find_participant(
         &self,
-        destination: Option<String>,
-        method: String,
-        payload: String,
-        response_timeout_ms: Option<u64>,
-    ) -> PortalResult<String> {
-        let timeout = response_timeout_ms.map(std::time::Duration::from_millis);
-        self.inner
-            .perform_rpc(destination.as_deref(), &method, payload, timeout)
-            .await
-            .map_err(Into::into)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Role-split surface
-//
-// `Robot` / `Operator` (and their configs) are thin wrappers over the unified
-// `Portal` / `PortalConfig`. They exist so foreign bindings inherit the role
-// split straight from UniFFI instead of hand-reimplementing it in every host
-// language — which is what the Python layer did before this. Each type
-// exposes only the methods that make sense for its role; the wrong-role
-// methods are simply absent rather than runtime-erroring with `WrongRole`.
-// The core crate stays unified: both roles drive the same `core::Portal`.
-//
-// Configs are distinct objects (`RobotConfig` / `OperatorConfig`) purely for
-// the type safety — `Robot::new` takes an `Arc<RobotConfig>`, so an operator
-// config can't be passed by mistake. Both pin the role internally, so callers
-// never name `Role` themselves.
-//
-// Callbacks are still delivered through the uniform `PortalCallbacks` trait,
-// passed at construction. A binding wires up only the events its role
-// consumes (a Robot ignores `on_state` / `on_observation`; an Operator
-// ignores `on_action` unless it opted into action subscription).
-// ---------------------------------------------------------------------------
-
-/// The declarative surface every role config shares. Each role config wraps
-/// an `Arc<PortalConfig>` as `inner`.
-macro_rules! role_config_methods {
-    ($ty:ty) => {
-        #[uniffi::export]
-        impl $ty {
-            #[allow(clippy::too_many_arguments)]
-            pub fn add_video(
-                &self,
-                name: String,
-                codec: VideoCodec,
-                quality: u8,
-                max_bitrate_kbps: Option<u32>,
-                simulcast: Option<bool>,
-                screencast: Option<bool>,
-                stall_behavior: Option<StallBehavior>,
-                max_lag_ms: Option<u32>,
-                width: Option<u32>,
-                height: Option<u32>,
-            ) {
-                self.inner.add_video(
-                    name,
-                    codec,
-                    quality,
-                    max_bitrate_kbps,
-                    simulcast,
-                    screencast,
-                    stall_behavior,
-                    max_lag_ms,
-                    width,
-                    height,
-                );
-            }
-
-            pub fn add_state_typed(&self, schema: Vec<FieldSpec>) {
-                self.inner.add_state_typed(schema);
-            }
-
-            pub fn add_action_typed(&self, schema: Vec<FieldSpec>) {
-                self.inner.add_action_typed(schema);
-            }
-
-            pub fn add_telemetry_typed(
-                &self,
-                schema: Vec<FieldSpec>,
-            ) -> Result<(), ConfigFileError> {
-                self.inner.add_telemetry_typed(schema)
-            }
-
-            pub fn set_fps(&self, fps: u32) {
-                self.inner.set_fps(fps);
-            }
-
-            pub fn set_slack(&self, ticks: u32) {
-                self.inner.set_slack(ticks);
-            }
-
-            pub fn set_tolerance(&self, ticks: f32) {
-                self.inner.set_tolerance(ticks);
-            }
-
-            pub fn set_state_reliable(&self, reliable: bool) {
-                self.inner.set_state_reliable(reliable);
-            }
-
-            pub fn set_action_reliable(&self, reliable: bool) {
-                self.inner.set_action_reliable(reliable);
-            }
-
-            /// Drop lossy actions older than this on arrival. `None` keeps all.
-            pub fn set_action_max_age_ms(&self, ms: Option<u32>) {
-                self.inner.set_action_max_age_ms(ms);
-            }
-
-            /// Test hook: shifts this peer's local clock.
-            pub fn set_clock_skew_us(&self, skew_us: i64) {
-                self.inner.set_clock_skew_us(skew_us);
-            }
-
-            pub fn set_time_sync_source(&self, source: TimeSyncSource) {
-                self.inner.set_time_sync_source(source);
-            }
-
-            pub fn time_sync_source(&self) -> TimeSyncSource {
-                self.inner.time_sync_source()
-            }
-
-            pub fn set_e2ee_key(&self, key: Vec<u8>) {
-                self.inner.set_e2ee_key(key);
-            }
-
-            #[allow(deprecated)]
-            pub fn set_reuse_stale_frames(&self, enable: bool) {
-                self.inner.set_reuse_stale_frames(enable);
-            }
-
-            /// How a moment is resolved when a video track goes silent past its
-            /// `max_lag`. Applies to tracks without a per-track override.
-            pub fn set_stall_behavior(&self, behavior: StallBehavior) {
-                self.inner.set_stall_behavior(behavior);
-            }
-
-            /// How far the fastest-advancing stream may run past a moment before it
-            /// resolves without a silent track, in milliseconds of sender-clock time
-            /// (not wall-clock). Defaults to `slack / fps`; `0` resolves immediately.
-            pub fn set_max_lag_ms(&self, ms: u32) {
-                self.inner.set_max_lag_ms(ms);
-            }
-
-            /// Per-track override for `set_stall_behavior`.
-            pub fn set_track_stall_behavior(&self, track: String, behavior: StallBehavior) {
-                self.inner.set_track_stall_behavior(track, behavior);
-            }
-
-            /// Per-track override for `set_max_lag_ms`.
-            pub fn set_track_max_lag_ms(&self, track: String, ms: u32) {
-                self.inner.set_track_max_lag_ms(track, ms);
-            }
-
-            /// No-op on the Robot side — the robot always processes actions. Kept on
-            /// the surface so `RobotConfig` and `OperatorConfig` stay symmetrical.
-            pub fn set_action_subscription(&self, subscription: ActionSubscription) {
-                self.inner.set_action_subscription(subscription);
-            }
-
-            pub fn video_tracks(&self) -> Vec<String> {
-                self.inner.video_tracks()
-            }
-
-            pub fn video_track_specs(&self) -> Vec<VideoTrackSpec> {
-                self.inner.video_track_specs()
-            }
-
-            pub fn frame_video_tracks(&self) -> Vec<VideoTrackSpec> {
-                self.inner.frame_video_tracks()
-            }
-
-            pub fn state_schema(&self) -> Vec<FieldSpec> {
-                self.inner.state_schema()
-            }
-
-            pub fn action_schema(&self) -> Vec<FieldSpec> {
-                self.inner.action_schema()
-            }
-
-            pub fn telemetry_schema(&self) -> Vec<FieldSpec> {
-                self.inner.telemetry_schema()
-            }
-
-            pub fn session(&self) -> String {
-                self.inner.session()
-            }
-
-            pub fn role(&self) -> Role {
-                self.inner.role()
-            }
-
-            pub fn fps(&self) -> u32 {
-                self.inner.fps()
-            }
-
-            pub fn slack(&self) -> u32 {
-                self.inner.slack()
-            }
-
-            pub fn tolerance(&self) -> f32 {
-                self.inner.tolerance()
-            }
-
-            pub fn state_reliable(&self) -> bool {
-                self.inner.state_reliable()
-            }
-
-            pub fn action_reliable(&self) -> bool {
-                self.inner.action_reliable()
-            }
-
-            pub fn action_max_age_ms(&self) -> Option<u32> {
-                self.inner.action_max_age_ms()
-            }
-
-            #[allow(deprecated)]
-            pub fn reuse_stale_frames(&self) -> bool {
-                self.inner.reuse_stale_frames()
-            }
-
-            /// Always reports what was set, but the robot ignores the flag — it
-            /// always processes actions. Kept for surface symmetry.
-            pub fn action_subscription(&self) -> ActionSubscription {
-                self.inner.action_subscription()
-            }
-
-            pub fn has_e2ee_key(&self) -> bool {
-                self.inner.has_e2ee_key()
-            }
-        }
-    };
-}
-
-/// Observation-sync knobs, on the configs of roles that receive state.
-macro_rules! observation_sync_config_methods {
-    ($ty:ty) => {
-        #[uniffi::export]
-        impl $ty {
-            pub fn set_observation_sync(&self, enable: bool) {
-                self.inner.set_observation_sync(enable);
-            }
-
-            pub fn observation_sync(&self) -> bool {
-                self.inner.observation_sync()
-            }
-        }
-    };
-}
-
-/// What every role facade shares: lifecycle, introspection, telemetry,
-/// control plane, keypoints, RPC and metrics. Each facade wraps an
-/// `Arc<Portal>` as `inner`.
-macro_rules! role_portal_methods {
-    ($ty:ty) => {
-        #[uniffi::export(async_runtime = "tokio")]
-        impl $ty {
-            pub async fn connect(&self, url: String, token: String) -> PortalResult<()> {
-                self.inner.connect(url, token).await
-            }
-
-            pub async fn disconnect(&self) -> PortalResult<()> {
-                self.inner.disconnect().await
-            }
-
-            pub fn get_action(&self) -> Option<Action> {
-                self.inner.get_action()
-            }
-
-            pub fn state_fields(&self) -> Vec<String> {
-                self.inner.state_fields()
-            }
-
-            pub fn action_fields(&self) -> Vec<String> {
-                self.inner.action_fields()
-            }
-
-            pub fn telemetry_fields(&self) -> Vec<String> {
-                self.inner.telemetry_fields()
-            }
-
-            pub fn send_telemetry(
-                &self,
-                values: HashMap<String, f64>,
-                timestamp_us: Option<u64>,
-            ) -> PortalResult<()> {
-                self.inner.send_telemetry(values, timestamp_us)
-            }
-
-            pub fn get_telemetry(&self, sender: String) -> Option<Telemetry> {
-                self.inner.get_telemetry(sender)
-            }
-
-            pub fn video_tracks(&self) -> Vec<String> {
-                self.inner.video_tracks()
-            }
-
-            pub fn video_track_specs(&self) -> Vec<VideoTrackSpec> {
-                self.inner.video_track_specs()
-            }
-
-            pub fn frame_video_tracks(&self) -> Vec<VideoTrackSpec> {
-                self.inner.frame_video_tracks()
-            }
-
-            pub fn local_identity(&self) -> Option<String> {
-                self.inner.local_identity()
-            }
-
-            pub fn active_operator(&self) -> Option<String> {
-                self.inner.active_operator()
-            }
-
-            pub async fn set_active_operator(&self, identity: Option<String>) -> PortalResult<()> {
-                self.inner.set_active_operator(identity).await
-            }
-
-            pub fn operators(&self) -> Vec<String> {
-                self.inner.operators()
-            }
-
-            pub fn observers(&self) -> Vec<String> {
-                self.inner.observers()
-            }
-
-            pub fn register_rpc_method(&self, method: String, handler: Arc<dyn RpcHandler>) {
-                self.inner.register_rpc_method(method, handler);
-            }
-
-            pub fn unregister_rpc_method(&self, method: String) {
-                self.inner.unregister_rpc_method(method);
-            }
-
-            pub async fn perform_rpc(
-                &self,
-                destination: Option<String>,
-                method: String,
-                payload: String,
-                response_timeout_ms: Option<u64>,
-            ) -> PortalResult<String> {
-                self.inner.perform_rpc(destination, method, payload, response_timeout_ms).await
-            }
-
-            pub fn metrics(&self) -> PortalMetrics {
-                self.inner.metrics()
-            }
-
-            /// Send a keypoint to the room. Returns the observers that were present.
-            pub async fn send_keypoint(
-                &self,
-                kind: String,
-                payload_json: String,
-                timestamp_us: Option<u64>,
-            ) -> PortalResult<Vec<String>> {
-                self.inner.send_keypoint(kind, payload_json, timestamp_us).await
-            }
-
-            /// Now on the robot's clock, in microseconds.
-            pub fn now_us(&self) -> u64 {
-                self.inner.now_us()
-            }
-
-            pub fn reset_metrics(&self) {
-                self.inner.reset_metrics();
-            }
-        }
-    };
-}
-
-/// The receive side shared by the operator and observer facades.
-macro_rules! receiving_portal_methods {
-    ($ty:ty) => {
-        #[uniffi::export]
-        impl $ty {
-            pub fn get_state(&self) -> Option<State> {
-                self.inner.get_state()
-            }
-
-            pub fn get_observation(&self) -> PortalResult<Option<Observation>> {
-                self.inner.get_observation()
-            }
-
-            pub fn observation_sync(&self) -> bool {
-                self.inner.observation_sync()
-            }
-
-            pub fn get_video_frame(&self, track_name: String) -> Option<VideoFrame> {
-                self.inner.get_video_frame(track_name)
-            }
-
-            pub fn robot_identity(&self) -> Option<String> {
-                self.inner.robot_identity()
-            }
-        }
-    };
-}
-
-/// Robot-side session config. Same declarative surface as `OperatorConfig`;
-/// the role is pinned to `Role::Robot` internally.
-#[derive(uniffi::Object)]
-pub struct RobotConfig {
-    inner: Arc<PortalConfig>,
-}
-
-#[uniffi::export]
-impl RobotConfig {
-    #[uniffi::constructor]
-    pub fn new(session: String) -> Arc<Self> {
-        Arc::new(Self { inner: PortalConfig::new(session, Role::Robot) })
+        identity: String,
+        timeout_ms: u64,
+    ) -> PortalResult<ParticipantInfo> {
+        let timeout = Duration::from_millis(timeout_ms);
+        Ok((&self.inner.peer().find_participant(&identity, timeout).await?).into())
     }
 
-    /// Build a `RobotConfig` from a YAML string. See
-    /// `PortalConfig::from_yaml_str` for the schema and semantics.
-    #[uniffi::constructor]
-    pub fn from_yaml_str(yaml: String, session: String) -> Result<Arc<Self>, ConfigFileError> {
-        Ok(Arc::new(Self { inner: PortalConfig::from_yaml_str(yaml, session, Role::Robot)? }))
-    }
-}
-
-role_config_methods!(RobotConfig);
-
-/// Operator-side session config. Same declarative surface as `RobotConfig`;
-/// the role is pinned to `Role::Operator` internally. Identity is set on the
-/// LiveKit access token at mint time and read back via
-/// `Operator::local_identity` after `connect()` — there is no config-level
-/// identity field.
-#[derive(uniffi::Object)]
-pub struct OperatorConfig {
-    inner: Arc<PortalConfig>,
-}
-
-#[uniffi::export]
-impl OperatorConfig {
-    #[uniffi::constructor]
-    pub fn new(session: String) -> Arc<Self> {
-        Arc::new(Self { inner: PortalConfig::new(session, Role::Operator) })
-    }
-
-    /// Build an `OperatorConfig` from a YAML string. See
-    /// `PortalConfig::from_yaml_str` for the schema and semantics.
-    #[uniffi::constructor]
-    pub fn from_yaml_str(yaml: String, session: String) -> Result<Arc<Self>, ConfigFileError> {
-        Ok(Arc::new(Self { inner: PortalConfig::from_yaml_str(yaml, session, Role::Operator)? }))
-    }
-}
-
-role_config_methods!(OperatorConfig);
-observation_sync_config_methods!(OperatorConfig);
-
-/// Robot-side Portal facade. Exposes publish-state/video, receive
-/// actions, and the shared control plane. Wrong-role methods
-/// (`send_action`, observation getters) are absent by construction.
-#[derive(uniffi::Object)]
-pub struct Robot {
-    inner: Arc<Portal>,
-}
-
-#[uniffi::export]
-impl Robot {
-    #[uniffi::constructor]
-    pub fn new(config: Arc<RobotConfig>, callbacks: Arc<dyn PortalCallbacks>) -> Arc<Self> {
-        Arc::new(Self { inner: Portal::new(config.inner.clone(), callbacks) })
-    }
-
-    pub fn send_video_frame(
+    /// Before the first `connect`: unless hidden, the RPC is added to the schema this peer stores.
+    pub fn register_rpc(
         &self,
-        track_name: String,
-        rgb_data: &[u8],
-        width: u32,
-        height: u32,
-        timestamp_us: Option<u64>,
+        method: RpcMethod,
+        handler: Arc<dyn RpcHandler>,
     ) -> PortalResult<()> {
-        self.inner.send_video_frame(track_name, rgb_data, width, height, timestamp_us)
+        let RpcMethod { name, description, params_json, timeout_ms, hidden } = method;
+        let params = serde_json::from_str(&params_json).map_err(|e| PortalError::InvalidRpc {
+            message: format!("RPC `{name}`: `params` is not JSON: {e}"),
+        })?;
+        let handler: core::RpcHandler = Arc::new(move |data: core::RpcInvocationData| {
+            let handler = handler.clone();
+            Box::pin(async move { handler.handle(data.into()).await.map_err(Into::into) })
+        });
+        let timeout = Duration::from_millis(timeout_ms);
+        let method = core::RpcMethod { name, description, params, timeout, hidden, handler };
+        Ok(self.inner.peer().register_rpc(method)?)
     }
 
-    pub fn send_state(
-        &self,
-        values: HashMap<String, f64>,
-        timestamp_us: Option<u64>,
-    ) -> PortalResult<()> {
-        self.inner.send_state(values, timestamp_us)
-    }
-}
-
-role_portal_methods!(Robot);
-
-/// Operator-side Portal facade. Exposes publish-action, receive
-/// observations/state/video, and the shared control plane. Wrong-role methods
-/// (`send_state`, `send_video_frame`) are absent by construction. The
-/// action-subscription getter (`get_action`) is
-/// present but only yield values when `OperatorConfig::set_action_subscription`
-/// was enabled.
-#[derive(uniffi::Object)]
-pub struct Operator {
-    inner: Arc<Portal>,
-}
-
-#[uniffi::export]
-impl Operator {
-    #[uniffi::constructor]
-    pub fn new(config: Arc<OperatorConfig>, callbacks: Arc<dyn PortalCallbacks>) -> Arc<Self> {
-        Arc::new(Self { inner: Portal::new(config.inner.clone(), callbacks) })
+    /// The RPCs this peer declared, hidden ones included, as a JSON list.
+    pub fn get_rpcs_json(&self) -> String {
+        let rpcs = self.inner.peer().get_rpcs().iter().map(core::Rpc::to_json).collect();
+        serde_json::Value::Array(rpcs).to_string()
     }
 
-    pub fn send_action(
-        &self,
-        values: HashMap<String, f64>,
-        timestamp_us: Option<u64>,
-        in_reply_to_ts_us: Option<u64>,
-    ) -> PortalResult<()> {
-        self.inner.send_action(values, timestamp_us, in_reply_to_ts_us)
-    }
-}
-
-role_portal_methods!(Operator);
-receiving_portal_methods!(Operator);
-
-/// Observer-side session config. Same declarative surface as
-/// `OperatorConfig`; the role is pinned to `Role::Observer` internally, and
-/// it defaults to `ActionSubscription::Active` with observation sync off. Identity is set on the
-/// LiveKit access token at mint time and read back via
-/// `Observer::local_identity` after `connect()` — there is no config-level
-/// identity field.
-#[derive(uniffi::Object)]
-pub struct ObserverConfig {
-    inner: Arc<PortalConfig>,
-}
-
-#[uniffi::export]
-impl ObserverConfig {
-    #[uniffi::constructor]
-    pub fn new(session: String) -> Arc<Self> {
-        Arc::new(Self { inner: PortalConfig::new(session, Role::Observer) })
+    /// The reply as sent. An error the call is answered with is `PortalError::Rpc`.
+    pub async fn perform_rpc(&self, call: PerformRpc) -> PortalResult<String> {
+        let PerformRpc { method, payload, destination, timeout_ms } = call;
+        let call = core::PerformRpc {
+            destination: destination.as_deref(),
+            method: &method,
+            payload,
+            timeout: timeout_ms.map(Duration::from_millis),
+        };
+        Ok(self.inner.peer().perform_rpc(call).await?)
     }
 
-    /// Build an `ObserverConfig` from a YAML string. See
-    /// `PortalConfig::from_yaml_str` for the schema and semantics.
-    #[uniffi::constructor]
-    pub fn from_yaml_str(yaml: String, session: String) -> Result<Arc<Self>, ConfigFileError> {
-        Ok(Arc::new(Self { inner: PortalConfig::from_yaml_str(yaml, session, Role::Observer)? }))
-    }
-}
-
-role_config_methods!(ObserverConfig);
-observation_sync_config_methods!(ObserverConfig);
-
-/// Observer-side Portal facade: receives everything in the room and can
-/// hand control between operators, but has no send methods for state or
-/// actions.
-#[derive(uniffi::Object)]
-pub struct Observer {
-    inner: Arc<Portal>,
-}
-
-#[uniffi::export]
-impl Observer {
-    #[uniffi::constructor]
-    pub fn new(config: Arc<ObserverConfig>, callbacks: Arc<dyn PortalCallbacks>) -> Arc<Self> {
-        Arc::new(Self { inner: Portal::new(config.inner.clone(), callbacks) })
-    }
-}
-
-role_portal_methods!(Observer);
-receiving_portal_methods!(Observer);
-
-// ---------------------------------------------------------------------------
-// Conversions from core types. Records own their data, so we copy frame
-// bytes out of the core's `Arc<[u8]>` into `Vec<u8>` at the boundary.
-// ---------------------------------------------------------------------------
-
-fn frame_from_core(f: &core::VideoFrameData) -> VideoFrame {
-    VideoFrame {
-        width: f.width,
-        height: f.height,
-        data: FrameBytes(f.data.clone()),
-        timestamp_us: f.timestamp_us,
-        source: f.source.into(),
-    }
-}
-
-fn observation_from_core(o: &core::Observation) -> Observation {
-    // FFI carries the raw f64 state map across the boundary; foreign
-    // bindings (Python) re-cast to typed values in their own record.
-    Observation {
-        timestamp_us: o.timestamp_us,
-        state: o.raw_state.clone(),
-        frames: o.frames.iter().map(|(k, v)| (k.clone(), frame_from_core(v))).collect(),
-    }
-}
-
-/// Adapt a foreign `RpcHandler` trait object to the core handler type.
-/// The outer `Fn` closure is invoked once per incoming RPC; the Arc clone
-/// moves an owned handle into the returned future so the closure can be
-/// called again without consuming its capture.
-fn wrap_foreign_handler(handler: Arc<dyn RpcHandler>) -> core::RpcHandler {
-    Arc::new(move |data: core::RpcInvocationData| {
-        let handler = handler.clone();
-        Box::pin(async move {
-            let ffi_data = RpcInvocationData::from(data);
-            handler.handle(ffi_data).await.map_err(Into::into)
-        })
-    })
-}
-
-fn metrics_from_core(m: core::PortalMetrics) -> PortalMetrics {
-    PortalMetrics {
-        sync: SyncMetrics {
-            observations_emitted: m.sync.observations_emitted,
-            stale_observations_emitted: m.sync.stale_observations_emitted,
-            states_dropped: m.sync.states_dropped,
-            frames_omitted: m.sync.frames_omitted.clone(),
-            match_delta_us_p50: m.sync.match_delta_us_p50,
-            match_delta_us_p95: m.sync.match_delta_us_p95,
-            last_blocker_track: m.sync.last_blocker_track,
-        },
-        transport: TransportMetrics {
-            frames_sent: m.transport.frames_sent,
-            frames_received: m.transport.frames_received,
-            frames_dropped_publisher_full: m.transport.frames_dropped_publisher_full,
-            bytes_sent: m.transport.bytes_sent,
-            bytes_received: m.transport.bytes_received,
-            states_sent: m.transport.states_sent,
-            states_received: m.transport.states_received,
-            actions_sent: m.transport.actions_sent,
-            actions_received: m.transport.actions_received,
-            actions_dropped_stale: m.transport.actions_dropped_stale,
-            telemetry_sent: m.transport.telemetry_sent,
-            telemetry_received: m.transport.telemetry_received,
-            frame_jitter_us: m.transport.frame_jitter_us,
-            state_jitter_us: m.transport.state_jitter_us,
-            action_jitter_us: m.transport.action_jitter_us,
-        },
-        buffers: BufferMetrics {
-            video_fill: m.buffers.video_fill.into_iter().map(|(k, v)| (k, v as u64)).collect(),
-            state_fill: m.buffers.state_fill as u64,
-            evictions: m.buffers.evictions,
-        },
-        rtt: RttMetrics {
-            rtt_us_last: m.rtt.rtt_us_last,
-            rtt_us_mean: m.rtt.rtt_us_mean,
-            rtt_us_p95: m.rtt.rtt_us_p95,
-            pings_sent: m.rtt.pings_sent,
-            pongs_received: m.rtt.pongs_received,
-        },
-        time_sync: TimeSyncMetrics {
-            source: m.time_sync.source.into(),
-            synced: m.time_sync.synced,
-            offset_us: m.time_sync.offset_us,
-            uncertainty_us: m.time_sync.uncertainty_us,
-            measured_offset_us: m.time_sync.measured_offset_us,
-            resyncs: m.time_sync.resyncs,
-            samples_rejected: m.time_sync.samples_rejected,
-        },
-        policy: PolicyMetrics {
-            e2e_us_p50: m.policy.e2e_us_p50,
-            e2e_us_p95: m.policy.e2e_us_p95,
-            correlated_received: m.policy.correlated_received,
-        },
+    /// The reply parsed from JSON, as JSON text: `null` for an empty reply. Waits the RPC's
+    /// declared timeout.
+    pub async fn call_peer(&self, call: CallPeer) -> PortalResult<String> {
+        let CallPeer { identity, method, arguments_json } = call;
+        let arguments =
+            serde_json::from_str(&arguments_json).map_err(|e| PortalError::InvalidRpc {
+                message: format!("the arguments of {method} are not JSON: {e}"),
+            })?;
+        let reply = match self.inner.callee(&identity)? {
+            Callee::Robot(robot) => robot.call(&method, arguments).await,
+            Callee::Participant(participant) => participant.call(&method, arguments).await,
+        };
+        Ok(reply?.to_string())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use uniffi::{Lift, Lower};
 
     #[test]
-    fn frame_bytes_cross_exactly_like_vec_u8() {
-        let pixels: Vec<u8> = (0..=255).cycle().take(3 * 64 * 48).collect();
-        let mut ours = Vec::new();
-        <FrameBytes as Lower<UniFfiTag>>::write(FrameBytes(pixels.clone().into()), &mut ours);
-        let mut reference = Vec::new();
-        <Vec<u8> as Lower<UniFfiTag>>::write(pixels.clone(), &mut reference);
-        assert_eq!(ours, reference);
-
-        let mut rest = ours.as_slice();
-        let back = <FrameBytes as Lift<UniFfiTag>>::try_read(&mut rest).unwrap();
-        assert_eq!(back.0.as_ref(), pixels.as_slice());
-        assert!(rest.is_empty());
+    fn a_frame_exposes_the_cores_rgb_without_a_copy() {
+        let frame = core::VideoFrameData {
+            width: 2,
+            height: 2,
+            data: bytes::Bytes::from(vec![9u8; 12]),
+            timestamp_us: 1,
+            source: core::Source::Live,
+        };
+        let exposed = video_frame(&frame);
+        assert_eq!((exposed.rgb_address(), exposed.rgb_len()), (frame.data.as_ptr() as u64, 12));
     }
 
     #[test]
-    fn truncated_frame_bytes_are_rejected() {
-        let mut buf = Vec::new();
-        <Vec<u8> as Lower<UniFfiTag>>::write(vec![1, 2, 3, 4], &mut buf);
-        buf.pop();
-        assert!(<FrameBytes as Lift<UniFfiTag>>::try_read(&mut buf.as_slice()).is_err());
+    fn a_handler_raising_something_else_answers_with_an_application_error() {
+        use uniffi::{LiftReturn, UnexpectedUniFFICallbackError};
+        let raised = UnexpectedUniFFICallbackError::new("ValueError: boom");
+        let answer =
+            <Result<String, RpcError> as LiftReturn<UniFfiTag>>::handle_callback_unexpected_error(
+                raised,
+            );
+        let Err(RpcError::Error { code, message, .. }) = answer else {
+            panic!("expected an error");
+        };
+        assert_eq!(code, core::RPC_APPLICATION_ERROR);
+        assert!(message.contains("boom"), "{message}");
     }
 }

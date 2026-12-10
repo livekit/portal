@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""What an output format implements."""
 from __future__ import annotations
 
 import argparse
@@ -33,8 +32,7 @@ class DatasetSpec:
 
 
 class Writer(Protocol):
-    """Writes episodes into one dataset. Like a recording `Sink`: `open`
-    first, `close` exactly once, last."""
+    """Writes episodes into one dataset: `open` first, `close` once, last."""
 
     def open(self, spec: DatasetSpec) -> None: ...
 
@@ -45,7 +43,7 @@ class Writer(Protocol):
     def close(self) -> None: ...
 
 
-class Output(Protocol):
+class OutputFormat(Protocol):
     """An `--output` choice: its own CLI flags, and a writer built from them."""
 
     name: str
@@ -54,5 +52,4 @@ class Output(Protocol):
     @staticmethod
     def add_arguments(group: argparse._ArgumentGroup) -> None: ...
 
-    @staticmethod
-    def from_args(args: argparse.Namespace) -> Writer: ...
+    def __init__(self, args: argparse.Namespace) -> None: ...

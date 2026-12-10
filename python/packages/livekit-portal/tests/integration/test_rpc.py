@@ -12,102 +12,103 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""RPC integration tests.
-
-Covers handler registration both before and after `connect()`, plus error
-propagation. The post-connect case is the regression guard: registering an
-RPC handler on a live participant triggers SDK publisher negotiation, which
-spawns onto the tokio runtime. When `register_rpc_method` is called from a
-binding's asyncio thread (no runtime context), that spawn used to panic with
-"there is no reactor running". The core now enters the runtime captured at
-connect time around the registration.
-
-Skipped automatically without `LIVEKIT_URL` (see conftest).
-"""
 from __future__ import annotations
 
 import asyncio
-import os
+import json
+from dataclasses import dataclass
+from typing import List, Optional
 
 import pytest
 
-from integration.conftest import URL, _make_token
-from livekit.portal import (
-    DType,
-    Operator,
-    OperatorConfig,
-    PortalError,
-    Robot,
-    RobotConfig,
-    RpcError,
-)
+from livekit.portal import Operator, Robot, RpcError, RpcInvocationData
 
-pytestmark = pytest.mark.asyncio
+from .conftest import BASIC
 
 
-async def test_rpc_register_after_connect(pair):
-    """Regression: registering a handler AFTER connect must not panic and the
-    method must be invocable from the peer."""
-    await pair.start()
+@dataclass
+class Pose:
+    x: float
+    y: float
 
-    async def handler(data):
-        return f"pong:{data.payload}"
 
-    pair.robot.register_rpc_method("ping", handler)
-    await asyncio.sleep(0.1)
+def _declare(robot: Robot) -> None:
+    @robot.rpc
+    def follow(path: List[Pose], call: RpcInvocationData) -> dict:
+        """Drive through each pose."""
+        return {"reached": len(path), "by": call.caller_identity, "last": path[-1]}
 
-    result = await pair.operator.perform_rpc(
-        "ping", "hi", destination=pair.robot.local_identity()
+    @robot.rpc
+    def refuse() -> None:
+        raise RpcError(4001, "arm is not homed", "retry")
+
+    arrived: list = []
+    both = asyncio.Event()
+
+    @robot.rpc
+    async def meet(n: int) -> int:
+        """Returns once two calls are in: calls run at once."""
+        arrived.append(n)
+        if len(arrived) == 2:
+            both.set()
+        await asyncio.wait_for(both.wait(), 5)
+        return n
+
+
+async def test_rpcs_declared_in_python_are_called_across_the_room(pair):
+    pair.declare = _declare
+    policy = Operator()
+
+    @policy.rpc
+    def run_task(prompt: str, call: RpcInvocationData) -> str:
+        return f"{call.caller_identity}:{prompt}"
+
+    await pair.start(claim=False)
+    await pair.add(policy, "policy", find=False)
+    robot = pair.found
+    reply = await robot.call("follow", path=[{"x": 1, "y": 2}])
+    assert reply == {"reached": 1, "by": "operator", "last": {"x": 1.0, "y": 2.0}}
+    assert await pair.operator.perform_rpc("follow", '{"path": [{"x": 0, "y": 0}]}') == (
+        '{"reached": 1, "by": "operator", "last": {"x": 0.0, "y": 0.0}}'
     )
-    assert result == "pong:hi"
+    with pytest.raises(RpcError, match="rpc error 4001: arm is not homed") as refused:
+        await robot.call("refuse")
+    assert (refused.value.code, refused.value.data) == (4001, "retry")
+    assert await asyncio.gather(robot.call("meet", n=1), robot.call("meet", n=2)) == [1, 2]
+
+    found = await pair.robot.find_participant("policy")
+    assert await found.call("run_task", prompt="cup") == "robot:cup"
 
 
-async def test_rpc_register_before_connect():
-    """The pre-connect path keeps working: handlers registered before connect
-    are applied on connect and invocable afterwards. Built manually rather
-    than via the `pair` fixture so the robot exists before `connect()`.
-    """
-    room = f"rpc-pre-{os.urandom(4).hex()}"
-    robot_cfg = RobotConfig(room)
-    robot_cfg.add_state_typed([("j", DType.F32)])
-    operator_cfg = OperatorConfig(room)
-    operator_cfg.add_state_typed([("j", DType.F32)])
-    robot = Robot(robot_cfg)
-    operator = Operator(operator_cfg)
+async def test_the_robots_rpcs_are_livekit_agents_tools(pair):
+    from livekit.agents import llm
+    from livekit.agents.llm.utils import prepare_function_arguments
 
-    async def handler(data):
-        return f"echo:{data.payload}"
+    def declare(robot: Robot) -> None:
+        @robot.rpc
+        def move_to(x: float, label: str = "", path: Optional[List[Pose]] = None) -> str:
+            """Move."""
+            return f"at {x}"
 
-    robot.register_rpc_method("echo", handler)  # before connect
+        @robot.rpc
+        def stop() -> dict:
+            """Stop now."""
+            return {"stopped": True}
 
-    try:
-        await robot.connect(URL, _make_token("robot", room))
-        await asyncio.sleep(0.2)
-        await operator.connect(URL, _make_token("operator", room))
-        await asyncio.sleep(0.2)
-        result = await operator.perform_rpc(
-            "echo", "x", destination=robot.local_identity()
-        )
-        assert result == "echo:x"
-    finally:
-        for side in (operator, robot):
-            try:
-                await side.disconnect()
-            except Exception:  # noqa: BLE001
-                pass
+    pair.schema, pair.declare = BASIC, declare
+    await pair.start(claim=False)
+    robot = pair.found
+    schemas = robot.get_rpc_tool_schemas(prefix="robot_")
+    assert [s["name"] for s in schemas] == ["robot_move_to", "robot_stop"]
+    assert schemas[1] == {"name": "robot_stop", "description": "Stop now.", "parameters": {"type": "object", "properties": {}}}
+    assert robot.get_rpc_tool_schemas()[0]["name"] == "move_to"
 
-
-async def test_rpc_handler_error_propagates(pair):
-    """An application error raised by the handler surfaces on the caller."""
-    await pair.start()
-
-    async def handler(data):
-        raise RpcError.Error(code=1234, message="boom", data=None)
-
-    pair.robot.register_rpc_method("fail", handler)
-    await asyncio.sleep(0.1)
-
-    with pytest.raises(PortalError):
-        await pair.operator.perform_rpc(
-            "fail", "", destination=pair.robot.local_identity()
-        )
+    tools = robot.get_rpc_tools(prefix="robot_")
+    assert [t.info.name for t in tools] == ["robot_move_to", "robot_stop"]
+    context = llm.ToolContext(tools)
+    for provider in ("openai", "anthropic", "google", "aws"):
+        assert len(context.parse_function_tools(provider)) == 2
+    arguments = {"x": 1, "path": [{"x": 1, "y": 2}]}
+    assert prepare_function_arguments(fnc=tools[0], json_arguments=json.dumps(arguments)) == ((arguments,), {})
+    # A tool returns a string reply as the string, anything else as its JSON.
+    assert [await tools[0]({"x": 1}), await tools[1]({})] == ["at 1.0", '{"stopped":true}']

@@ -1,11 +1,17 @@
 [workspace]
-members = ["livekit-portal-core", "livekit-portal", "livekit-portal-ffi", "js/wasm"]
+members = [
+    "livekit-portal-wire",
+    "livekit-portal-core",
+    "livekit-portal",
+    "livekit-portal-ffi",
+    "js/wasm",
+]
 resolver = "2"
 
 [workspace.package]
 edition = "2024"
 license = "Apache-2.0"
-version = "0.3.1"
+version = "0.4.0"
 
 [workspace.dependencies]
 log = "0.4"

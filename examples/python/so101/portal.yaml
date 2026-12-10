@@ -1,0 +1,38 @@
+# The follower's schema. Only robot.py loads it. Portal stores it in the room,
+# where teleoperator.py fetches it.
+
+version: 2
+meta: { description: "SO-101 follower arm with one camera" }
+
+# Field names are the follower's lerobot feature keys.
+state:
+  - group: arm
+    rate: 30
+    fields:
+      - { name: shoulder_pan.pos, dtype: f32 }
+      - { name: shoulder_lift.pos, dtype: f32 }
+      - { name: elbow_flex.pos, dtype: f32 }
+      - { name: wrist_flex.pos, dtype: f32 }
+      - { name: wrist_roll.pos, dtype: f32 }
+      - { name: gripper.pos, dtype: f32 }
+
+action:
+  - group: arm
+    rate: 30
+    max_age_ms: 200   # older than this, the follower holds its position
+    fields:
+      - { name: shoulder_pan.pos, dtype: f32 }
+      - { name: shoulder_lift.pos, dtype: f32 }
+      - { name: elbow_flex.pos, dtype: f32 }
+      - { name: wrist_flex.pos, dtype: f32 }
+      - { name: wrist_roll.pos, dtype: f32 }
+      - { name: gripper.pos, dtype: f32 }
+
+# The camera robot.py opens: name, size and rate.
+videos:
+  - { name: front, codec: h264, rate: 30, width: 640, height: 480 }
+
+# What an observation holds, and how often one is built.
+views:
+  - { name: teleop, rate: 30, include: [arm, front] }
+  - { name: policy, rate: 10, include: [arm, front] }

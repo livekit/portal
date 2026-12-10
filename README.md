@@ -34,27 +34,29 @@ LiveKit server.
 - **Low-latency video.** Built on LiveKit's WebRTC media stack. In our
   [benchmark](#benchmark), the full capture-to-action loop takes 26 ms round trip
   within San Francisco, with Portal adding under 2 ms over plain LiveKit. Use
-  Portal's [metrics](docs/09-metrics.md) to measure the loop on your own setup,
+  Portal's [metrics](docs/reference/api.md#metrics) to measure the loop on your own setup,
   including policy inference.
 - **Control arbitration.** Keep policies and human operators in the same session.
   The robot accepts actions from one active operator; transfer control with one
-  call or let a supervisor coordinate handoffs. [Control handoff](docs/04-arbitration.md).
+  call or let a supervisor coordinate handoffs. [Control handoff](docs/03-control-handoffs.md).
 - **Synchronized observations.** Receive camera frames and joint state together,
-  matched by capture timestamp, so a remote policy can compute its next action.
-  [Observations](docs/02-concepts.md#the-observation-model).
+  each as of one capture timestamp, so a remote policy can compute its next
+  action. Streams run at their own rates, and each consumer picks a view of
+  them. [Groups and views](docs/02-concepts.md#groups-and-views).
 - **Shared robot time.** Participants synchronize to the robot's clock, giving
-  actions, recordings, and annotations a common timeline across machines.
-  [Time sync](docs/05-portal-api.md#time-sync).
+  actions, recordings, and keypoints a common timeline across machines.
+  [Time sync](docs/reference/api.md#time-sync).
 - **Data recording sinks.** Add an observer to record alongside any operator.
   Write Rerun archives with `RrdSink`, or implement a sink for your own storage
-  format. [Data recording](docs/03-data-recording.md).
+  format. [Data recording](docs/04-recording.md).
 - **Policy evaluation.** Record inactive policies' actions for comparison, mark
-  episodes with annotations, and measure observation-to-action latency.
-  [Action subscriptions](docs/05-portal-api.md#operator-side-action-subscription)
-  and [metrics](docs/09-metrics.md).
-- **Video for models and people.** Use WebRTC video for live viewing, PNG or RAW
-  for exact RGB pixels, or MJPEG for independent frame compression.
-  [Frame video](docs/07-frame-video.md).
+  episodes with keypoints, and measure observation-to-action latency.
+  [Action subscriptions](docs/reference/api.md#action-subscription)
+  and [metrics](docs/reference/api.md#metrics).
+- **A robot that describes itself.** The robot publishes its schema to the
+  room: fields, rates, cameras and RPCs. Operators and agents read it on
+  connect, and every declared RPC is a tool an agent can call.
+  [Schema](docs/reference/schema.md).
 
 ## Why LiveKit Portal
 
@@ -102,7 +104,7 @@ LiveKit room. The robot accepts actions from the active operator, and a single
 call transfers control. LiveKit distributes the active-operator state through
 participant attributes, so you do not need a separate database for that handoff.
 Participants synchronize to the robot's clock, so
-frames, state, actions, and episode annotations share a timeline. The recorder
+frames, state, actions, and episode keypoints share a timeline. The recorder
 can capture both operators' actions, including what the policy proposed while
 the human was in control, with each action labeled by sender and control status.
 
@@ -133,10 +135,10 @@ pip install livekit-portal
 ```
 
 Follow the [quickstart](docs/01-quickstart.md) to run your first control loop
-without physical hardware. Then add [control handoff](docs/04-arbitration.md)
-and [data recording](docs/03-data-recording.md).
+without physical hardware. Then add [control handoff](docs/03-control-handoffs.md)
+and [data recording](docs/04-recording.md).
 For an existing LeRobot application, use the [LeRobot plugins](docs/reference/lerobot.md).
-To teleoperate or observe from a web page, use the [browser package](js/README.md).
+Upgrading from v0.3? See [Migrating to v0.4](docs/07-migrating-to-v0.4.md).
 
 ## Examples
 
@@ -164,7 +166,7 @@ To teleoperate or observe from a web page, use the [browser package](js/README.m
 </table>
 
 For configuration, tuning, and troubleshooting, see the [documentation](docs/).
-For methods and callbacks, see the [API reference](docs/05-portal-api.md).
+For methods and callbacks, see the [API reference](docs/reference/api.md).
 
 ## Benchmark
 

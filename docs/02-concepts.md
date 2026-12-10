@@ -1,244 +1,238 @@
 # Concepts
 
-Consider a robot arm controlled by a policy on another machine. The policy
-needs camera frames and joint positions to choose an action. A human may need
-to take over, and a recorder may need to save both demonstrations and policy runs.
+A policy on another machine controls a robot arm. It needs camera frames and
+joint positions to choose an action. A human may need to take over, and a
+recorder may need to save the whole session. Portal connects these processes
+in one LiveKit room. This page explains the ideas the rest of the docs build
+on:
 
-Portal connects these processes in a LiveKit room. This page follows the data
-from the robot to the policy, explains how control transfers, and describes the
-frame format and callback behavior you need when connecting your own hardware.
+1. Robots, operators and observers have distinct [roles](#roles).
+2. The robot describes itself in a [schema](#the-schema) that every other
+   participant fetches.
+3. State is published in [groups](#groups-and-views), and read through views.
+4. The [control loop](#the-control-loop) turns observations into actions.
+5. One operator [controls](#control) the robot at a time.
+6. Commands that need an answer use [RPC](#rpc).
 
 ## Roles
 
-Choose a class based on what the process needs to do:
+The class you construct sets the role.
 
 | Class | Use it to | Sends | Receives |
 |---|---|---|---|
 | `Robot` | Connect cameras and hardware | Frames and state | Actions from the active operator |
-| `Operator` | Run a policy or human teleoperator | Actions | Frames and state, matched into observations by default |
-| `Observer` | Record a session or supervise control | Annotations and control requests | Raw frames, state, and active actions by default |
+| `Operator` | Run a policy or a teleoperation UI | Actions | Observations, state and frames |
+| `Observer` | Record or supervise | Nothing that moves the robot | Observations, state, frames and the actions it subscribes to |
 
-Each session has one robot and any number of operators and observers. For
-example, a policy and a human each use `Operator`, while a separate recorder
-uses `Observer`. An observer can transfer control but cannot send motor actions.
+A session has one robot and any number of operators and observers. A policy
+and a human are both operators. A recorder is an observer: it can transfer
+control but cannot send actions. Any role can send keypoints and telemetry.
 
-Participants declare camera names and state and action fields before connecting.
-These declarations are the **schema**: they specify how to interpret data such
-as a floating-point joint position or a boolean gripper command. Field names,
-order, and data types must match between senders and receivers. Use a
-[shared YAML file](reference/config-file.md) to keep them consistent.
+## The schema
 
-Roles are fixed at construction. Each class only has its own role's methods:
-`Operator` has no `send_state`, for example. An `Observer`'s `send_state`,
-`send_action` and `send_video_frame` exist only to raise
-`PortalError.WrongRole`. Keypoints and telemetry can be sent by any role.
-
-## The observation model
-
-A policy needs camera frames and joint readings from the same moment. Pairing
-an old image with the latest joint position can describe a pose the robot never
-held.
-
-Video and state travel independently. Encoding and decoding can delay video
-relative to state, even when the robot captures both together. Portal uses
-capture timestamps to match them instead of pairing them by arrival time.
-The operator receives an `Observation` containing the matched data:
+The robot describes itself in one yaml, the **schema**: its state and action
+groups, cameras, views and telemetry fields. Only the robot loads the file. It
+stores the yaml in the room, with the [RPCs](#rpc) it declares in code, and
+operators and observers fetch it when they find the robot.
 
 ```python
-Observation(
-    frames={"cam1": VideoFrameData, "wrist": VideoFrameData},
-    state={"j1": 0.1, "j2": -0.3, "gripper": True},
-    timestamp_us=1717171717000000,
-)
+robot = Robot("portal.yaml")
+await robot.connect(url, token)               # stores the schema in the room
+
+op = Operator()
+await op.connect(url, token)
+found = await op.find_robot_participant()     # fetches it, syncs to the robot's clock
+
+found.get_schema()        # parsed: groups, fields, views, rpcs, meta
+found.get_raw_schema()    # the yaml as written, comments included, RPCs appended
 ```
 
-An observation fires only when **every** declared video track has a frame close
-enough to that state. States that never find a match are reported separately
-through `on_drop`.
+`meta:` is free-form and can sit on the schema, a group, a field or a camera.
+Portal carries it and never reads it, so it is the place for units,
+limits and descriptions. `get_raw_schema()` is a description of the robot you
+can hand to a model as context.
 
-`obs.state` holds Python-native types per your declared dtypes. A `BOOL` field
-is a real `bool`, an `I8` field is an `int`. `obs.raw_state` gives you the same
-data as all-`float` if you would rather write straight into a NumPy buffer.
+An operator takes any robot. One that needs a particular robot checks
+`found.get_schema()` itself, for example in `on_robot_changed`.
 
-Each `VideoFrameData` carries packed RGB24 bytes in `.data`, plus `.width`,
-`.height`, and `.timestamp_us`. Convert it with the shipped helper:
+Operators and observers have no yaml. One describes itself with a free-form
+`meta`, as in `Operator(meta={"description": "Pi0 policy"})`, and every peer
+reads the others from `get_participants()`, each with its `role` and
+`get_schema()`.
+
+See [Schema](reference/schema.md) for every key.
+
+## Groups and views
+
+Different loops read the robot at different rates. A balance controller wants
+joint state at 100 Hz. A policy wants joints and a camera at 10 Hz.
+
+- A **group** is a named set of state or action fields sent together, at the
+  group's `rate`.
+- A **view** is an observation a consumer asks for: which state groups and
+  cameras, and how often.
+
+```yaml
+state:
+  - group: arm
+    rate: 100
+    fields: [{ name: j1, dtype: f32 }, { name: j2, dtype: f32 }]
+  - group: base
+    rate: 10
+    fields: [{ name: vx, dtype: f32 }, { name: wz, dtype: f32 }]
+
+videos:
+  - { name: front, codec: h264, rate: 30 }
+
+views:
+  - { name: balance, rate: 100, include: [arm] }
+  - { name: policy, rate: 10, include: [arm, base, front] }
+```
+
+Views in the schema are available to every operator and observer. A
+participant can also add its own with `add_view`, after it has found the robot.
+
+Two more keys shape a view:
+
+- **`tick`** names the group or camera in `include` whose samples time the
+  observations. It defaults to the first state group, or the first camera
+  in a view without one.
+- **`max_age_ms` and `stall_behavior`**, set on a group or camera, say what a
+  view does when that stream goes quiet: `drop` the observation (the default),
+  `hold` the old sample, or `omit` it and deliver a placeholder. A sample's
+  `source` tells you which happened.
+
+See [Tuning](05-tuning.md) for how to choose these values.
+
+## The control loop
+
+```mermaid
+sequenceDiagram
+    participant R as Robot
+    participant L as LiveKit room
+    participant O as Operator
+    participant M as Policy
+
+    loop each group and camera at its rate
+        R->>L: send_state / send_video_frame, stamped T
+    end
+    L-->>O: samples, each with its own delay
+    Note over O: view: newest sample of each<br/>stream at or before T
+    O-->>M: on_observation(obs)
+    M-->>O: action
+    O->>L: send_action(action, in_reply_to_ts_us=T)
+    L-->>R: on_action(action), if the sender holds control
+```
+
+Every sample carries a timestamp on the robot's clock, and every participant
+syncs to that clock. That is what lets a view line streams up by when they were
+captured, not by when they arrived.
+
+**An observation at time T holds, from each group and camera in its view, the
+newest sample stamped at or before T.** T is the timestamp of the tick stream's
+sample. Samples are never consumed, so any number of views read the same
+streams at their own rates.
 
 ```python
-from livekit.portal import frame_bytes_to_numpy_rgb
+def on_observation(obs):
+    obs.view                    # "policy"
+    obs.timestamp_us            # T
+    obs.state                   # every field of every group, in one dict
+    obs.groups["base"].source   # Source.LIVE, HELD or OMITTED
+    obs.frames["front"]         # VideoFrameData: packed RGB24 in .data
 
-rgb = frame_bytes_to_numpy_rgb(bytes(frame.data), frame.width, frame.height)
-# rgb is uint8, shape (H, W, 3), RGB order.
+    op.send_action(policy(obs), in_reply_to_ts_us=obs.timestamp_us)
+
+op.on_observation(on_observation, view="policy")
 ```
 
-> **Note.** The helper returns a zero-copy view over the frame bytes. Call
-> `.copy()` before mutating it.
+Values come back in their declared types: a `bool` field is a `bool`, an `i8`
+field is an `int`. Convert a frame with `frame_bytes_to_numpy_rgb(frame.data,
+frame.width, frame.height)`, which returns a `(H, W, 3)` RGB view over the
+bytes. A received frame's `data` is a read-only buffer over Portal's memory,
+so the array is read-only too: `.copy()` it to write. Frames you send use the
+same layout, with even width and height.
 
-### How matching works
+`in_reply_to_ts_us` names the observation an action answers. The robot uses it
+to measure the full capture-to-action latency, and recordings use it to pair
+the action with what the operator saw.
 
-For each state sample, Portal looks for the nearest frame from every declared
-camera within a configured time window. With the defaults, that window is
-50 ms on either side of the state's timestamp.
+On the robot, an action group's `max_age_ms` is a deadman: an action older
+than that is not run.
 
-- If every camera has a match, Portal delivers an observation.
-- If a frame could still arrive within the window, Portal waits.
-- If a camera has advanced beyond the window, Portal reports the unmatched
-  state through `on_drop`.
+Callbacks fire on the asyncio loop that called `connect()`. Keep them short: a
+slow callback costs you frames. An exception in a callback is logged and the
+session keeps running.
 
-For example, a wrist camera can delay an observation even while the front
-camera is streaming. Use [tuning](06-tuning.md) to adjust the window or choose
-what happens when a camera stalls. The [synchronization reference](reference/synchronization.md)
-describes the matching algorithm.
+See [Synchronization](reference/synchronization.md) for the full rule and
+[API](reference/api.md) for every callback.
 
-### Handling drops
+## Control
 
-`on_drop` receives a **list** of state dicts, not a single state. Each dict has
-the same shape as `obs.state`. There is no timestamp on them.
-
-```python
-def on_drop(dropped):
-    # dropped is List[Dict[str, bool | int | float]]
-    print(f"lost {len(dropped)} states")
-
-op.on_drop(on_drop)
-```
-
-A few drops at startup are normal while video warms up. A steady stream of them
-means the match window is too tight or a camera is behind. See
-[Troubleshooting](10-troubleshooting.md#sync-drop).
-
-## Control handoff
-
-The robot listens to exactly one operator at a time. Which one is named by a
-single piece of state the robot publishes, the **active operator**.
+The robot runs actions from exactly one operator at a time, the **active
+operator**. It is one piece of state the robot publishes to the room.
 
 ```mermaid
 flowchart TD
     P["operator<br/><b>policy-v1</b>"]
-    H["operator<br/><b>human-id</b>"]
-
-    G{"gate:<br/>sender active?"}
-
+    H["operator<br/><b>human</b>"]
+    G{"sender is the<br/>active operator?"}
     P -- actions --> G
     H -- actions --> G
-
     G -- "yes" --> OK["on_action fires"]
-    G -- "no" --> DROP["dropped silently"]
-
-    OK --> M["motors"]
-
-    subgraph R["robot &nbsp; active_operator = policy-v1"]
+    G -- "no" --> DROP["dropped"]
+    subgraph R["robot, active_operator = policy-v1"]
         G
         OK
         DROP
-        M
     end
-
     style DROP stroke-dasharray: 4 4
 ```
 
-Participants can read the active identity. Operators and observers can request
-a change; the robot's value determines whose actions reach its callback.
-
-Handoff is one call, from any participant:
+Any participant can read it. An operator or observer changes it with one call,
+and nobody reconnects:
 
 ```python
-# A human preempts the policy.
-await human.set_active_operator(human.local_identity())
-
-# ... teleoperate for a while ...
-
-# Hand control back.
-await human.set_active_operator("policy-v1")
+await human.set_active_operator(human.identity)   # take over
+await human.set_active_operator("policy-v1")      # hand back
 ```
 
-Participants remain connected during the handoff. The robot accepts subsequent
-actions according to the updated active identity.
+Control starts unset, so a fresh robot drops every action until an operator
+claims it. Inactive operators get no error, and control survives a disconnect.
+The rules, a human takeover and a supervisor are in
+[Control handoffs](03-control-handoffs.md).
 
-Three behaviors are worth knowing up front.
+## RPC
 
-**Control starts unset.** A fresh robot has no active operator, unless its token
-seeds one, and drops every action it receives. Your first operator has to claim control, or nothing
-moves. This is the most common first-run surprise.
+Observations and actions flow continuously and may be lost. A command that
+happens once and needs an answer, such as homing, goes over RPC. Any peer
+declares RPCs in code, and any participant calls them:
 
-**Inactive operators get no feedback.** Their `send_action` calls succeed and
-the packets reach the robot, which drops them. There is no error and no
-callback. Read `op.active_operator()` if you need to know whether you are being
-accepted.
+```python
+@robot.rpc                                        # on the robot, before connect
+async def move_to(x: float, y: float) -> str:
+    """Move the end effector to (x, y), in metres."""
+    return "done"
 
-**Control persists across disconnects.** If the active operator drops off,
-the robot keeps pointing at that identity so a reconnect resumes control. To
-move it, someone has to call `set_active_operator` with a new identity.
+reply = await found.call("move_to", x=0.2, y=0.1)  # on the operator: "done"
+```
 
-For human in the loop and orchestration end to end, see
-[Arbitration](04-arbitration.md). Full mechanics and the callback list are in
-[Portal API](05-portal-api.md#the-active-operator).
+Portal adds every RPC to the schema it stores, so every peer knows what it can
+call, and each RPC is also a tool an LLM agent can call. RPC does not pass
+through the active-operator gate. See [RPC](reference/api.md#rpc).
 
-## Putting it together
+## Recording
 
-A control loop follows these steps:
+An observer can record alongside the loop without taking part in it. It writes
+every state sample, frame, action and keypoint as it arrives, each with its own
+timestamp on the robot's clock, so alignment is a choice you make after the
+fact.
 
-1. The robot reads its cameras and joints, then publishes frames and state with
-   capture timestamps.
-2. The operator matches frames to state and calls `on_observation`.
-3. Your policy computes an action and sends it with `send_action`.
-4. The robot checks the sender against the active operator and calls `on_action`
-   for accepted actions. Your callback applies them to the hardware.
-
-An observer can record the streams alongside this loop. By default it keeps
-frames and state separately, preserving timestamps for alignment after recording.
-See [Data recording](03-data-recording.md).
-
-## Video frame format
-
-`send_video_frame` expects packed **RGB24**. Byte order is `R, G, B`, one byte
-per channel, no alpha. The layout is row-major and tightly packed, so
-`stride = width * 3` and an exact buffer is `width * height * 3` bytes.
-
-That is exactly a NumPy `uint8` array of shape `(H, W, 3)` in RGB order, which
-is what `PIL.Image.convert("RGB")` and OpenCV's
-`cvtColor(frame, COLOR_BGR2RGB)` give you.
-
-**On WebRTC tracks, width and height must both be even.** I420 chroma
-subsampling requires it. Odd dimensions raise
-`PortalError.InvalidFrameDimensions`. [Frame-video](07-frame-video.md) tracks
-have no such constraint.
-
-The default WebRTC path converts RGB to I420 before encoding. `send_video_frame`
-takes RGB only, so a camera that already produces I420 or NV12 frames has to be
-converted to RGB first, and Portal converts it back. If your policy
-or dataset requires exact RGB pixels, select PNG or RAW instead. See
-[Frame video](07-frame-video.md) for codec choices and their bandwidth costs.
-
-### Frames must carry a timestamp
-
-Every WebRTC video frame Portal receives must carry `user_timestamp` in its
-LiveKit frame metadata. Portal sets this automatically on tracks it publishes.
-Frames without it are dropped and logged as
-[`missing-timestamp`](10-troubleshooting.md#missing-timestamp).
-
-A subscribed track from a publisher that does **not** set it cannot be matched
-and is unsupported. Either republish the source through Portal, or enable
-user-timestamp trailers on the upstream publisher. The
-[wire protocol](reference/wire-protocol.md#webrtc-video-tracks) page has the
-detail if you are writing your own publisher.
-
-## Callbacks and threading
-
-Callbacks you register with `on_observation`, `on_action`, and friends fire on
-the asyncio loop that called `connect()`. Your code never
-runs on the tokio worker thread.
-
-That means a slow callback stalls your own loop, not Portal's internals. It
-does still cost you frames, because the per-track receive path sheds frames
-when processing falls behind. Keep callbacks short and move heavy work
-elsewhere. See [`recv-overflow`](10-troubleshooting.md#recv-overflow).
-
-If a Python callback raises, Portal prints its traceback and keeps the session
-running. Monitor application logs to detect callback failures.
+See [Recording](04-recording.md) to record a session and build a dataset.
 
 ## Next steps
 
-- [Portal API](05-portal-api.md). Configuration, methods, and callbacks.
-- [Tuning](06-tuning.md). Adjust the matching window and handle camera stalls.
-- [Metrics](09-metrics.md). What to watch in production.
-- [Synchronization](reference/synchronization.md). The full matching algorithm.
+- [Control handoffs](03-control-handoffs.md) and [Recording](04-recording.md).
+  The two tutorials that build on this page.
+- [Tuning](05-tuning.md). Rates, staleness and views for your robot.
+- [API](reference/api.md) and [Schema](reference/schema.md). The full surface.

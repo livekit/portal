@@ -14,29 +14,29 @@
 
 import type { RemoteVideoTrack } from 'livekit-client';
 
+/** The newest frames of a track stay open after the core lets go of them, for callbacks and getters. */
+const FRAMES_KEPT = 8;
+
 /**
- * Browser `VideoFrame`s the core refers to by handle. Each track keeps its
- * newest `keep` frames open, which covers every frame the sync buffer can
- * still match, and closes older ones.
+ * Browser `VideoFrame`s the core refers to by handle. A frame closes once the
+ * core released its handle and it is not among the newest of a live track.
  */
 export class FrameStore {
   private nextId = 1;
   private readonly frames = new Map<number, VideoFrame>();
+  /** Open handles per track, oldest first. */
   private readonly perTrack = new Map<string, number[]>();
-
-  constructor(private readonly keep: number) {}
+  private readonly released = new Set<number>();
+  private readonly ended = new Set<string>();
 
   add(track: string, frame: VideoFrame): number {
     const id = this.nextId++;
     this.frames.set(id, frame);
-    const ids = this.perTrack.get(track) ?? [];
+    this.ended.delete(track);
+    let ids = this.perTrack.get(track);
+    if (!ids) this.perTrack.set(track, (ids = []));
     ids.push(id);
-    while (ids.length > this.keep) {
-      const old = ids.shift()!;
-      this.frames.get(old)?.close();
-      this.frames.delete(old);
-    }
-    this.perTrack.set(track, ids);
+    this.sweep(track);
     return id;
   }
 
@@ -44,14 +44,47 @@ export class FrameStore {
     return this.frames.get(id);
   }
 
+  /** The core holds no copy of these handles any more. */
+  release(ids: Iterable<number>): void {
+    let any = false;
+    for (const id of ids) {
+      if (!this.frames.has(id)) continue;
+      this.released.add(id);
+      any = true;
+    }
+    if (any) this.perTrack.forEach((_, track) => this.sweep(track));
+  }
+
+  /** The track is gone: its frames close as soon as the core lets go of them. */
+  endTrack(track: string): void {
+    this.ended.add(track);
+    this.sweep(track);
+  }
+
   clear(): void {
     this.frames.forEach((f) => f.close());
     this.frames.clear();
     this.perTrack.clear();
+    this.released.clear();
+    this.ended.clear();
+  }
+
+  private sweep(track: string): void {
+    const ids = this.perTrack.get(track) ?? [];
+    const closable = ids.length - (this.ended.has(track) ? 0 : FRAMES_KEPT);
+    const kept = ids.filter((id, i) => {
+      if (i >= closable || !this.released.delete(id)) return true;
+      this.frames.get(id)!.close();
+      this.frames.delete(id);
+      return false;
+    });
+    if (kept.length) this.perTrack.set(track, kept);
+    else {
+      this.perTrack.delete(track);
+      this.ended.delete(track);
+    }
   }
 }
-
-export type OnFrame = (frame: VideoFrame, timestampUs: number) => void;
 
 declare class MediaStreamTrackProcessor {
   constructor(init: { track: MediaStreamTrack });
@@ -71,10 +104,11 @@ export class VideoReceiver {
   private stopped = false;
   private warned = false;
   private element?: HTMLVideoElement;
+  private reader?: ReadableStreamDefaultReader<VideoFrame>;
 
   constructor(
     private readonly track: RemoteVideoTrack,
-    private readonly onFrame: OnFrame,
+    private readonly onFrame: (frame: VideoFrame, timestampUs: number) => void,
   ) {
     // Hand frames over as soon as they decode instead of smoothing playout.
     const receiver = track.receiver as (RTCRtpReceiver & { jitterBufferTarget?: number }) | undefined;
@@ -85,6 +119,8 @@ export class VideoReceiver {
 
   stop(): void {
     this.stopped = true;
+    // Ends a read that is waiting for the next frame.
+    this.reader?.cancel().catch(() => {});
     if (this.element) {
       this.track.detach(this.element);
       this.element.remove();
@@ -93,16 +129,19 @@ export class VideoReceiver {
 
   private async pull(): Promise<void> {
     const { readable } = new MediaStreamTrackProcessor({ track: this.track.mediaStreamTrack });
-    const reader = readable.getReader();
-    while (!this.stopped) {
+    const reader = (this.reader = readable.getReader());
+    for (;;) {
       const { value: frame, done } = await reader.read();
       if (done) return;
+      if (this.stopped) {
+        frame.close();
+        return;
+      }
       const { rtpTimestamp } = (frame as VideoFrame & { metadata(): { rtpTimestamp?: number } }).metadata();
       const timestampUs = this.timestampUs(rtpTimestamp);
       if (timestampUs === undefined) frame.close();
       else this.onFrame(frame, timestampUs);
     }
-    await reader.cancel();
   }
 
   private present(): void {

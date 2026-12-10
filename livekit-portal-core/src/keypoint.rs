@@ -12,31 +12,38 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Keypoints: free-form `{type, payload}` annotations on the robot's clock.
-//! Portal delivers and records them but never interprets either field.
-
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-/// An annotation. `kind` is the keypoint's `type`, renamed because `type`
-/// is a Rust keyword.
+use crate::error::{PortalError, PortalResult};
+
+/// `kind` is the wire's `type`, a Rust keyword.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Keypoint {
     pub kind: String,
     pub payload: Map<String, Value>,
-    /// Where the mark belongs, on the robot's clock.
+    /// On the robot's clock.
     pub timestamp_us: u64,
-    /// Identity of the participant that sent it.
     pub sender: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct Wire {
     #[serde(rename = "type")]
     kind: String,
     #[serde(default)]
     payload: Map<String, Value>,
     timestamp_us: u64,
+}
+
+/// A payload given as JSON text, as a binding gets it.
+pub fn payload_from_json(json: &str) -> PortalResult<Map<String, Value>> {
+    let invalid = |reason: String| PortalError::InvalidKeypoint(reason);
+    match serde_json::from_str(json) {
+        Ok(Value::Object(payload)) => Ok(payload),
+        Ok(_) => Err(invalid("the payload must be a JSON object".into())),
+        Err(e) => Err(invalid(format!("the payload is not JSON: {e}"))),
+    }
 }
 
 #[doc(hidden)]
@@ -64,6 +71,17 @@ mod tests {
 
     fn map(value: Value) -> Map<String, Value> {
         value.as_object().expect("object").clone()
+    }
+
+    #[test]
+    fn a_payload_from_json_is_an_object() {
+        assert_eq!(payload_from_json(r#"{"a": 1}"#).unwrap(), map(serde_json::json!({ "a": 1 })));
+        for bad in ["[1]", "{"] {
+            assert!(
+                matches!(payload_from_json(bad), Err(PortalError::InvalidKeypoint(_))),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

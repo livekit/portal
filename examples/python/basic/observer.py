@@ -2,18 +2,19 @@
 with keypoints. It sees everything and never drives."""
 import asyncio
 
-from livekit.portal import Observer, ObserverConfig
+from livekit.portal import Observer
 from livekit.portal.recording import RrdSink
-from _common import CONFIG, Settings
+from _common import Settings
 
 
 async def main() -> None:
     settings = Settings.from_env()
-    observer = Observer(ObserverConfig.from_yaml_file(CONFIG, settings.room))
+    observer = Observer(action_subscription="active")
 
     observer.on_keypoint(lambda kp: print(f"[observer] {kp.type} {kp.payload}"))
 
     await observer.connect(settings.url, settings.token("observer"))
+    await observer.find_robot_participant()
 
     sink = RrdSink(settings.recording_dir)
     observer.record_to(sink)
@@ -23,7 +24,6 @@ async def main() -> None:
         await asyncio.sleep(settings.take_seconds)
         await observer.send_keypoint("idle")
 
-    # Flushes and closes the archive.
     await observer.disconnect()
     print(f"[observer] open it with: rerun {sink.path}")
 

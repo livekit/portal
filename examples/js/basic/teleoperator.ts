@@ -1,24 +1,25 @@
 // The browser teleoperator for examples/python/basic: takes control of the
 // robot, shows its camera and state, and sends actions back.
 // Open with ?url=<livekit url>&token=<token> (see README.md).
-import { Operator, OperatorConfig } from '@livekit/portal';
-import contract from '../../python/basic/portal.yaml?raw';
+import { Operator } from '@livekit/portal';
 
 const params = new URLSearchParams(location.search);
 const status = document.getElementById('status')!;
 
-const op = new Operator(OperatorConfig.fromYaml(contract, params.get('room') ?? 'portal-basic'));
+const op = new Operator();
 
-// Your teleop device or policy goes here. This one mirrors the state back.
+// Your teleop device or policy goes here. This one mirrors the arm back.
 op.onObservation((obs) => {
-  op.sendAction(obs.state, { inReplyToTsUs: obs.timestampUs });
+  const arm = obs.groups.arm!.values;
+  op.sendAction(arm, { group: 'arm', inReplyToTsUs: obs.timestampUs });
   const cam = obs.frames.cam1!;
-  status.textContent = `${cam.width}x${cam.height} frame, state ${JSON.stringify(obs.state)}\n${JSON.stringify(op.metrics()?.policy)}`;
-});
+  status.textContent = `${cam.width}x${cam.height} frame, arm ${JSON.stringify(arm)}\n${JSON.stringify(op.getMetrics()?.policy)}`;
+}, 'teleop');
 
 await op.connect(params.get('url')!, params.get('token')!);
+const robot = await op.findRobotParticipant();
 op.videoTrack('cam1')?.attach(document.getElementById('cam1') as HTMLVideoElement);
 
 // The robot ignores everyone until someone takes control.
-await op.setActiveOperator(op.localIdentity!);
-await op.performRpc('say', 'hello from the browser');
+await op.setActiveOperator(op.identity!);
+await robot.call('say', { text: 'hello from the browser' });

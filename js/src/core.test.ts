@@ -14,23 +14,27 @@
 
 // The wasm binding's JS shapes. Portal's logic is tested in Rust; these only
 // check what crosses the boundary, with two cores wired back to back the way
-// the LiveKit driver wires them.
+// a LiveKit room would wire them.
 import { readFileSync } from 'node:fs';
 import { beforeAll, describe, expect, it } from 'vitest';
 
-import { Config, Core, initSync, wireNames } from './generated/livekit_portal_wasm';
+import { Core, initSync, wireNames } from './generated/livekit_portal_wasm';
 
-const CONTRACT = JSON.stringify({
-  version: 1,
-  fps: 30,
-  videos: [{ name: 'cam', codec: 'mjpeg' }],
-  state: [
-    { name: 'j1', dtype: 'f32' },
-    { name: 'gripper', dtype: 'bool' },
-  ],
-  action: [{ name: 'j1', dtype: 'f32' }],
-});
-const ROLE = { 'lk.portal.role': 'robot', 'lk.portal.version': '3' };
+const ROBOT_SCHEMA = `
+version: 2
+state:
+  - group: arm
+    rate: 30
+    fields: [{ name: j1, dtype: f32 }, { name: gripper, dtype: bool }]
+action:
+  - group: arm
+    rate: 30
+    fields: [{ name: j1, dtype: f32 }]
+telemetry:
+  - { name: volts, dtype: f32 }
+views:
+  - { name: policy, rate: 10, include: [arm] }
+`;
 const T0 = 1_700_000_000_000_000;
 
 type Out = { type: string; [k: string]: any };
@@ -39,101 +43,132 @@ beforeAll(() => {
   initSync({ module: readFileSync(new URL('./generated/livekit_portal_wasm_bg.wasm', import.meta.url)) });
 });
 
-function core(role: string): Core {
-  return new Core(Config.fromYaml(CONTRACT, 'lab', role));
-}
-
-/** Deliver one core's publishes to another, as a LiveKit room would. */
-function deliver(out: Out[], from: string, to: Core, nowUs: number): Out[] {
-  return out
-    .filter((o) => o.type === 'publish')
-    .flatMap((o) => to.data({ topic: o.topic, from, payload: o.payload, nowUs }) as Out[]);
-}
-
 const events = (out: Out[]) => out.filter((o) => o.type === 'event').map((o) => o.event);
+const ofType = (out: Out[], type: string) => out.filter((o) => o.type === type);
+
+/** A robot and an operator in one room, with the robot's schema delivered. */
+function pair() {
+  const robot = new Core({ role: 'robot', schema: ROBOT_SCHEMA });
+  const op = new Core({ role: 'operator' });
+  const robotOut = robot.connect({ localIdentity: 'robot', localAttributes: {}, peers: [], nowUs: T0 }) as Out[];
+  robot.step({ type: 'presenceChanged', peer: 'op', attributes: op.connectAttributes() }, T0);
+  let out = op.connect({
+    localIdentity: 'op',
+    localAttributes: {},
+    peers: [{ identity: 'robot', attributes: robot.connectAttributes() }],
+    nowUs: T0,
+  }) as Out[];
+  const [fetch] = ofType(out, 'fetchSchema');
+  const [define] = ofType(robotOut, 'defineSchema');
+  out = op.step({ type: 'schema', id: fetch!.id, peer: 'robot', name: fetch!.name, yaml: define!.yaml }, T0) as Out[];
+  return { robot, op, robotOut, define: define!, fetch: fetch!, out };
+}
 
 describe('wasm core', () => {
-  it('rejects an invalid contract with the loader message', () => {
-    const bad = JSON.stringify({ version: 1, fps: 0 });
-    expect(() => Config.fromYaml(bad, 'lab', 'robot')).toThrow(/fps must be > 0/);
-    expect(() => Config.fromYaml(CONTRACT, 'lab', 'pilot')).toThrow(/unknown role/);
+  it('rejects a bad schema or role with the core message', () => {
+    expect(() => new Core({ role: 'robot' })).toThrow(/needs its schema/);
+    expect(() => new Core({ role: 'pilot' })).toThrow(/unknown role/);
+    expect(() => new Core({ role: 'robot', schema: 'version: 2\nrole: robot\n' })).toThrow('unknown field `role`');
   });
 
-  it('describes the config', () => {
-    const info = Config.fromYaml(CONTRACT, 'lab', 'operator').describe();
-    expect(info).toMatchObject({ role: 'operator', fps: 30, observationSync: true });
-    expect(info.videos).toEqual([expect.objectContaining({ name: 'cam', codec: 'mjpeg', webrtc: false })]);
+  it("stores an operator's or observer's meta as its schema, an empty one without", () => {
+    const op = new Core({ role: 'operator', options: { meta: { task: 'pick', arms: 2 } } });
+    expect(op.ownSchema()).toEqual({
+      yaml: '# Written by Portal\nversion: 2\nmeta: {"task":"pick","arms":2}\n',
+      schema: { version: 2, meta: { task: 'pick', arms: 2 }, rpcs: [] },
+    });
+    const observer = new Core({ role: 'observer' });
+    expect(observer.ownSchema()).toEqual({ yaml: '# Written by Portal\nversion: 2\nmeta: {}\n', schema: { version: 2, meta: {}, rpcs: [] } });
+    const [define] = ofType(observer.connect({ localIdentity: 'obs', localAttributes: {}, peers: [], nowUs: T0 }) as Out[], 'defineSchema');
+    expect(define).toMatchObject({ yaml: '# Written by Portal\nversion: 2\nmeta: {}\n', name: expect.stringMatching(/^portal\//) });
+    expect(observer.connectAttributes()).toMatchObject({ 'lk.portal.schema': define!.name });
   });
 
-  it('publishes bytes as Uint8Array on LiveKit topics', () => {
-    const robot = core('robot');
-    robot.connect({ localIdentity: 'robot', localAttributes: {}, peers: [], nowUs: T0 });
-    const [publish] = robot.sendState({ values: { j1: 0.5, gripper: true }, nowUs: T0 + 1 }) as Out[];
-    expect(publish).toMatchObject({ type: 'publish', topic: 'portal_state', reliable: false, to: null });
-    expect(publish!.payload).toBeInstanceOf(Uint8Array);
-    const route = robot.sendVideoFrame({ track: 'cam', rgb: new Uint8Array(4 * 4 * 3), width: 4, height: 4, nowUs: T0 });
-    expect(route.transport).toBe('bytes');
-    expect(route.payload).toBeInstanceOf(Uint8Array);
-    expect(typeof route.timestampUs).toBe('number');
+  it('stores the schema and opens a data track per state group', () => {
+    const { robotOut, define, fetch } = pair();
+    expect(define.name).toMatch(/^portal\//);
+    expect(fetch).toMatchObject({ peer: 'robot', name: define.name, id: expect.any(Number) });
+    expect(ofType(robotOut, 'openTrack')).toContainEqual({ type: 'openTrack', track: 'portal.state.arm', schema: define.name });
   });
 
-  it('carries state, keypoints and clock sync from robot to operator', () => {
-    const robot = core('robot');
-    const op = core('operator');
-    robot.connect({ localIdentity: 'robot', localAttributes: {}, peers: [], nowUs: T0 });
-    let out = op.connect({
-      localIdentity: 'op',
-      localAttributes: {},
-      peers: [{ identity: 'robot', attributes: ROLE }],
-      nowUs: T0,
-    }) as Out[];
-    // Ping, pong, and wake when the core asks, until the clock syncs.
-    const seen: Out[] = [];
-    for (let now = T0; !op.timeSynced() && now < T0 + 10_000_000; ) {
-      const wake = out.find((o) => o.type === 'wake')?.atUs ?? now + 100_000;
-      const pongs = deliver(out, 'op', robot, now + 1000);
-      seen.push(...deliver(pongs, 'robot', op, now + 2000));
-      now = Math.max(wake, now + 2000);
-      out = op.wake(now) as Out[];
-      seen.push(...out);
-    }
-    expect(events(seen)).toContainEqual({ kind: 'timeSynced' });
+  it('hands the robot to the operator once its schema arrives', () => {
+    const { op, out, define } = pair();
+    const robot = events(out).find((e) => e.kind === 'robotChanged')?.data;
+    expect(robot).toMatchObject({ identity: 'robot', yaml: define.yaml, schema: { state: [{ name: 'arm', stall_behavior: 'drop' }] } });
+    expect(define.yaml).toBe(ROBOT_SCHEMA);
+    expect(robot.schema).not.toHaveProperty('role');
+    expect(robot).not.toHaveProperty('schemaName');
+    expect(op.getViews()).toEqual([{ name: 'policy', rate: 10, include: ['arm'], tick: null }]);
+  });
 
-    const state = robot.sendState({ values: { j1: 0.5, gripper: true }, timestampUs: T0, nowUs: T0 }) as Out[];
-    expect(events(deliver(state, 'robot', op, T0 + 3000))).toContainEqual({
+  it('subscribes to a tagged track and decodes its frames', () => {
+    const { robot, op, define } = pair();
+    const out = op.step({ type: 'trackPublished', peer: 'robot', track: 'portal.state.arm', schema: define.name }, T0) as Out[];
+    expect(out).toContainEqual({ type: 'subscribe', peer: 'robot', track: 'portal.state.arm' });
+
+    const [push] = robot.sendState({ values: { j1: 0.5, gripper: true }, timestampUs: T0, nowUs: T0 }) as Out[];
+    expect(push).toMatchObject({ type: 'pushFrame', track: 'portal.state.arm', timestampUs: T0 });
+    expect(push!.payload).toBeInstanceOf(Uint8Array);
+    const frame = { type: 'frame', peer: 'robot', track: push!.track, timestampUs: push!.timestampUs, payload: push!.payload };
+    expect(events(op.step(frame, T0 + 1000) as Out[])).toContainEqual({
       kind: 'state',
-      values: { j1: 0.5, gripper: true },
-      rawValues: { j1: 0.5, gripper: 1 },
-      timestampUs: T0,
+      data: { group: 'arm', values: { j1: 0.5, gripper: true }, timestampUs: T0 },
     });
+  });
 
+  it('carries keypoints by LiveKit topic', () => {
+    const { robot, op } = pair();
     const mark = robot.sendKeypoint({ type: 'recording', payload: { task: 'pick' }, timestampUs: T0, nowUs: T0 }) as Out[];
-    expect(events(deliver(mark, 'robot', op, T0 + 4000))).toContainEqual({
+    const [packet] = ofType(mark, 'sendPacket');
+    expect(packet).toMatchObject({ topic: 'portal_keypoint', reliable: true, to: null });
+    const delivered = op.step({ type: 'packet', topic: packet!.topic, from: 'robot', payload: packet!.payload }, T0) as Out[];
+    expect(events(delivered)).toContainEqual({
       kind: 'keypoint',
-      type: 'recording',
-      payload: { task: 'pick' },
-      timestampUs: T0,
-      sender: 'robot',
+      data: { type: 'recording', payload: { task: 'pick' }, timestampUs: T0, sender: 'robot' },
     });
   });
 
-  it('decodes frame bytes into RGB frames', () => {
-    const robot = core('robot');
-    const op = core('operator');
-    robot.connect({ localIdentity: 'robot', localAttributes: {}, peers: [], nowUs: T0 });
-    op.connect({ localIdentity: 'op', localAttributes: {}, peers: [{ identity: 'robot', attributes: ROLE }], nowUs: T0 });
-    const { payload } = robot.sendVideoFrame({ track: 'cam', rgb: new Uint8Array(4 * 4 * 3), width: 4, height: 4, timestampUs: T0, nowUs: T0 });
-    const frames = events(op.frameBytes({ payload, nowUs: T0 + 1000 }) as Out[]).filter((e) => e.kind === 'videoFrame');
-    expect(frames).toHaveLength(1);
-    expect(frames[0].frame).toMatchObject({ handle: null, width: 4, height: 4, timestampUs: T0, source: 'live' });
-    expect(frames[0].frame.data).toBeInstanceOf(Uint8Array);
+  it('sets the robot pointer as a LiveKit attribute and answers with the op id', () => {
+    const { robot } = pair();
+    const { id, outputs } = robot.setActiveOperator({ identity: 'op', nowUs: T0 }) as { id: number; outputs: Out[] };
+    const [set] = ofType(outputs, 'setAttributes');
+    expect(set).toEqual({ type: 'setAttributes', id: expect.any(Number), attributes: { 'lk.portal.active_operator': 'op' } });
+    const done = robot.step({ type: 'presenceSet', id: set!.id, error: null }, T0) as Out[];
+    expect(events(done)).toContainEqual({ kind: 'rpcResult', data: { id, result: { ok: '', error: null } } });
+    expect(robot.activeOperator()).toBe('op');
+    expect(wireNames()).toMatchObject({ setActiveOperatorRpc: 'portal.set_active_operator' });
   });
 
-  it('maps the robot pointer to LiveKit attributes', () => {
-    const robot = core('robot');
-    robot.connect({ localIdentity: 'robot', localAttributes: {}, peers: [], nowUs: T0 });
-    const out = robot.setActiveOperator({ identity: 'op', nowUs: T0 }) as Out[];
-    expect(out).toContainEqual({ type: 'setAttributes', id: expect.any(Number), attributes: { 'lk.portal.active_operator': 'op' } });
-    expect(wireNames()).toEqual({ frameVideoTopic: 'portal_frame_video', setActiveOperatorRpc: 'portal.set_active_operator' });
+  it('routes an operator rpc to the robot', () => {
+    const { op } = pair();
+    const { id, outputs } = op.performRpc({ method: 'ping', payload: '{}', nowUs: T0 }) as { id: number; outputs: Out[] };
+    expect(outputs).toContainEqual({ type: 'rpc', id, to: 'robot', method: 'ping', payload: '{}', timeoutMs: null });
+    const answer = op.step({ type: 'rpcResponse', id, result: { ok: 'pong', error: null } }, T0) as Out[];
+    expect(events(answer)).toContainEqual({ kind: 'rpcResult', data: { id, result: { ok: 'pong', error: null } } });
+  });
+
+  it('hands over the RPCs a peer declared as tool schemas', () => {
+    const robot = new Core({ role: 'robot', schema: ROBOT_SCHEMA });
+    robot.declareRpc({ name: 'home', description: 'Go home.', params: { type: 'object' }, timeoutMs: 1500 });
+    const [define] = ofType(robot.connect({ localIdentity: 'robot', localAttributes: {}, peers: [], nowUs: T0 }) as Out[], 'defineSchema');
+    const op = new Core({ role: 'operator' });
+    const out = op.connect({ localIdentity: 'op', localAttributes: {}, peers: [{ identity: 'robot', attributes: robot.connectAttributes() }], nowUs: T0 }) as Out[];
+    const [fetch] = ofType(out, 'fetchSchema');
+    const got = op.step({ type: 'schema', id: fetch!.id, peer: 'robot', name: fetch!.name, yaml: define!.yaml }, T0) as Out[];
+    const found = events(got).find((e) => e.kind === 'robotChanged')?.data;
+    expect(found.rpcTools).toEqual([{ name: 'home', description: 'Go home.', parameters: { type: 'object' } }]);
+    expect(found.schema.rpcs).toEqual([{ name: 'home', description: 'Go home.', params: { type: 'object' }, timeoutMs: 1500 }]);
+    // A call without a timeout waits the one the robot declared.
+    const { outputs } = op.performRpc({ method: 'home', payload: '{}', nowUs: T0 }) as { outputs: Out[] };
+    expect(ofType(outputs, 'rpc')[0]).toMatchObject({ to: 'robot', method: 'home', timeoutMs: 1500 });
+  });
+
+  it('reports metrics as plain numbers', () => {
+    const { robot } = pair();
+    expect(robot.metrics()).toMatchObject({
+      sync: { framesEvicted: {}, streamsRestarted: 0 },
+      transport: { statesSent: 0 },
+      timeSync: { source: 'portal' },
+    });
   });
 });

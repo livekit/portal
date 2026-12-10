@@ -1,25 +1,38 @@
-# The wire contract every role loads: tracks, schemas and fps. Identity and
-# room are set in code, so one file serves the robot, teleoperator and observer.
+# The robot's schema. Only robot.py loads it. Portal stores it in the room,
+# where the teleoperator and the observer fetch it.
 
-version: 1
+version: 2
+meta: { description: "A synthetic 3-joint arm with one camera" }
 
-fps: 30
-
-videos:
-  - { name: cam1, codec: h264 }
-
-# Mixed-dtype state and action schema. Both peers must declare the same
-# fields in the same order; a fingerprint mismatch drops the packets.
+# A group is a set of fields sent together at one rate.
 state:
-  - { name: j1, dtype: f32 }
-  - { name: j2, dtype: f32 }
-  - { name: j3, dtype: f32 }
-  - { name: gripper, dtype: bool }
-  - { name: mode, dtype: i8 }
+  - group: arm
+    rate: 30
+    fields:
+      - { name: j1, dtype: f32, meta: { unit: rad } }
+      - { name: j2, dtype: f32, meta: { unit: rad } }
+      - { name: j3, dtype: f32, meta: { unit: rad } }
+      - { name: gripper, dtype: bool }
+  - group: status
+    rate: 1
+    stall_behavior: hold   # a late sample never holds up an observation
+    fields:
+      - { name: mode, dtype: i8 }
 
 action:
-  - { name: j1, dtype: f32 }
-  - { name: j2, dtype: f32 }
-  - { name: j3, dtype: f32 }
-  - { name: gripper, dtype: bool }
-  - { name: mode, dtype: i8 }
+  - group: arm
+    rate: 30
+    max_age_ms: 200   # older than this, the robot stops
+    fields:
+      - { name: j1, dtype: f32 }
+      - { name: j2, dtype: f32 }
+      - { name: j3, dtype: f32 }
+      - { name: gripper, dtype: bool }
+
+videos:
+  - { name: cam1, codec: h264, rate: 30, width: 320, height: 240 }
+
+# What an observation holds, and how often one is built.
+views:
+  - { name: teleop, rate: 30, include: [arm, status, cam1] }
+  - { name: policy, rate: 10, include: [arm, cam1] }

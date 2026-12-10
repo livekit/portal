@@ -12,33 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Recording what an observer hears.
-
-    from livekit.portal.recording import Sink, SessionInfo
-
-    class MySink:
-        def open(self, session: SessionInfo) -> None: ...
-        def write_state(self, state) -> None: ...
-        def write_frame(self, track, frame) -> None: ...
-        def write_frame_dropped(self, track, timestamp_us) -> None: ...  # optional
-        def write_action(self, action) -> None: ...
-        def write_keypoint(self, keypoint) -> None: ...
-        def write_telemetry(self, telemetry) -> None: ...  # optional
-        def write_metrics(self, metrics) -> None: ...
-        def close(self) -> None: ...
-
-    observer.record_to(MySink())
-
-`RrdSink` writes Rerun archives; it needs `pip install 'livekit-portal[rerun]'`.
-"""
+"""`Sink` is what `Observer.record_to` writes to. `RrdSink` needs
+`pip install 'livekit-portal[rerun]'`."""
 from ._recording import ObserverMetrics, SessionInfo, Sink
 
 __all__ = ["Sink", "SessionInfo", "ObserverMetrics", "RrdSink"]
 
 
 def __getattr__(name: str):
-    # `RrdSink` pulls in Rerun, which ships as the `[rerun]` extra; importing
-    # this module must keep working without it.
+    # Importing this module must work without the `[rerun]` extra.
     if name == "RrdSink":
         from ._rrd import RrdSink
 

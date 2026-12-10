@@ -10,17 +10,20 @@ hardware required.
 
 | Script | Role |
 |---|---|
-| `robot.py` | Streams video and state; executes actions from the active operator. |
-| `teleoperator.py` | Takes control, reads observations, and sends actions. |
+| `robot.py` | Owns the schema. Streams video and state, and executes actions from the active operator. |
+| `teleoperator.py` | Finds the robot, takes control, reads observations, and sends actions. |
 | `observer.py` | Records a Rerun archive and marks takes with keypoints. |
 
-All three connect to the same room and load `portal.yaml`.
+All three connect to the same room. Only the robot loads `portal.yaml`. Portal
+stores it in the room, and the other two fetch it with `find_robot_participant()`.
 
 ## Requirements
 
 - Python 3.12 and [`uv`](https://docs.astral.sh/uv/)
-- A LiveKit server: [LiveKit Cloud](https://cloud.livekit.io) or local
-  `livekit-server --dev`.
+- A LiveKit server with [participant data blobs enabled](../../../docs/01-quickstart.md#prerequisites):
+  [LiveKit Cloud](https://cloud.livekit.io) or a local `livekit-server --dev`.
+- The Portal native library, built once at the repo root:
+  `bash scripts/build_ffi_python.sh`
 
 ## Run
 
@@ -40,6 +43,8 @@ uv run teleoperator.py    # terminal 2
 uv run observer.py        # terminal 3, optional
 ```
 
+Start the robot first. The other two wait up to 10 seconds for it.
+
 Each role exits after `PORTAL_DURATION_SECONDS`. The observer prints the archive
 path. Open it with `rerun <path>` and select `robot_time` to view frames, state,
 and actions. Take markers appear under `keypoints/`.
@@ -49,31 +54,39 @@ and actions. Take markers appear under `keypoints/`.
 ```
 [robot] in control: teleoperator
 [robot] teleoperator says: hello
-[robot] action from teleoperator: {'j1': 0.82, 'j2': 0.57, 'j3': 0.10, 'gripper': True, 'mode': 0}
-[robot] e2e_p95=9.1ms
+[robot] action from teleoperator: {'j1': 0.82, 'j2': 0.57, 'j3': 0.10, 'gripper': True}
+[robot] e2e_p95=28.4ms
+[teleoperator] found robot: views ['teleop', 'policy'], rpcs ['say']
 [teleoperator] 320x240 frame, state {'j1': 0.88, 'j2': 0.48, 'j3': 0.11, 'gripper': False, 'mode': 1}
-[teleoperator] rtt_p95=3.7ms sync_delta_p95=0.0ms
+[teleoperator] rtt_p95=1.6ms
 [observer] recording {'task_description': 'take 0'}
 [observer] idle {}
 ```
 
 If no data arrives, check that the token includes `can_update_own_metadata`.
-See [Troubleshooting](../../../docs/10-troubleshooting.md#nothing-is-arriving).
+See [Troubleshooting](../../../docs/06-troubleshooting.md#nothing-is-arriving).
 
 ## API usage
 
-- **Robot:** Uses the same `now_us()` timestamp for video and state so Portal
-  fuses them into one observation. Reads the active operator's latest action
-  with `get_action()` and registers a `say` RPC.
-- **Teleoperator:** Claims control with `set_active_operator`, reads typed state
-  with `get_observation()`, and calls `send_action`. Passes `in_reply_to_ts_us`
-  to enable end-to-end latency measurement.
+- **Robot:** Builds `Robot("portal.yaml")` and declares the `say` RPC with
+  `@robot.rpc`; Portal adds it to the schema it stores. Calls `send_state` once per tick with every field. Portal
+  splits the fields into groups and sends `arm` at 30 Hz and `status` at 1 Hz.
+  Reads the active operator's latest `arm` action with `get_action("arm")`,
+  which is `None` once it is older than its `max_age_ms`.
+- **Teleoperator:** Takes no schema. Reads the views and action fields from
+  `robot.get_schema()`, claims control with `set_active_operator`, calls
+  `say` with `robot.call`, reads the
+  `teleop` view with `get_observation()`, and calls `send_action`. Passes
+  `in_reply_to_ts_us` to enable end-to-end latency measurement.
 - **Observer:** Records with `record_to(RrdSink(...))`,
   and marks takes with `send_keypoint`. See
-  [Data recording](../../../docs/03-data-recording.md).
+  [Data recording](../../../docs/04-recording.md).
+
+The schema also declares a `policy` view: the arm and the camera at 10 Hz,
+without `status`. Read it with `get_observation("policy")`.
 
 `_common.py` handles settings, tokens, synthetic frames, pacing, and
-[metrics](../../../docs/09-metrics.md) output.
+[metrics](../../../docs/reference/api.md#metrics) output.
 
 ## Configuration
 
@@ -89,8 +102,8 @@ Set connection details and runtime options in `.env`.
 | `PORTAL_TAKE_SECONDS` | `5` | Length of each take the observer marks. |
 | `PORTAL_RECORDING_DIR` | `data/sessions` | Where the observer writes `.rrd` archives. |
 
-Set FPS, tracks, and schemas in `portal.yaml`. See
-[Config from YAML](../../../docs/reference/config-file.md).
+Set groups, rates, cameras and views in `portal.yaml`, and RPCs in
+`robot.py`. See [Schema](../../../docs/reference/schema.md).
 
 ## Related examples and docs
 

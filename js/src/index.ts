@@ -13,24 +13,18 @@
 // limitations under the License.
 
 export {
-  ObserverConfig,
-  OperatorConfig,
-  PortalConfig,
-  RobotConfig,
-  type Contract,
-  type FieldSpec,
-  type PortalSpec,
-  type StallBehavior,
-  type VideoSpec,
-} from './config';
-export {
   Observer,
   Operator,
-  Portal,
+  Participant,
   Robot,
+  RobotParticipant,
   setLogLevel,
   type ConnectOptions,
+  type Portal,
+  type Remote,
   type RpcOptions,
 } from './portal';
+export { PortalError, type PortalErrorKind } from './errors';
 export type * from './types';
+/** Thrown by an RPC handler to answer with a code. */
 export { RpcError } from 'livekit-client';

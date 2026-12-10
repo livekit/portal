@@ -12,282 +12,287 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Where core events land: user callbacks plus the latest-wins slots behind
-//! the `get_*` getters.
-//!
-//! Callbacks run on tokio workers. A panic in user code would kill the
-//! task delivering events, so every call is caught and logged.
-
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use livekit_portal_core::Event;
 use livekit_portal_core::keypoint::Keypoint;
-use livekit_portal_core::types::{
-    Action, Observation, State, Telemetry, TypedValue, VideoFrameData,
-};
+use livekit_portal_core::types::{Action, Observation, State, Telemetry, VideoFrameData};
+use livekit_portal_core::{Event, ParticipantInfo, RobotInfo};
 use parking_lot::Mutex;
+use tokio::sync::watch;
 
-type DropCb = Box<dyn Fn(Vec<HashMap<String, TypedValue>>) + Send + Sync>;
-type IdentityCb = Box<dyn Fn(&str) + Send + Sync>;
-type OptIdentityCb = Box<dyn Fn(Option<&str>) + Send + Sync>;
-type KeypointCb = Box<dyn Fn(&Keypoint) + Send + Sync>;
-type TimeSyncedCb = Box<dyn Fn() + Send + Sync>;
-type TelemetryCb = Box<dyn Fn(&Telemetry) + Send + Sync>;
-pub(crate) type VideoCb = Box<dyn Fn(&str, &VideoFrameData) + Send + Sync>;
+pub(crate) type Shared<A> = Arc<dyn Fn(&A) + Send + Sync>;
 
-/// Push callback + latest-wins slot for one record type.
-pub(crate) struct Slot<R> {
-    #[allow(clippy::type_complexity)]
-    pub cb: Mutex<Option<Box<dyn Fn(&R) + Send + Sync>>>,
-    pub latest: Mutex<Option<R>>,
+pub(crate) struct Callback<A: ?Sized>(Mutex<Option<Shared<A>>>);
+
+impl<A: ?Sized> Default for Callback<A> {
+    fn default() -> Self {
+        Self(Mutex::new(None))
+    }
 }
 
-impl<R: Clone> Slot<R> {
-    fn new() -> Self {
-        Self { cb: Mutex::new(None), latest: Mutex::new(None) }
+impl<A: ?Sized> Callback<A> {
+    pub fn set(&self, callback: impl Fn(&A) + Send + Sync + 'static) {
+        *self.0.lock() = Some(Arc::new(callback));
     }
 
-    /// Fire the callback by reference, then hand ownership to the
-    /// latest-wins slot, which is updated even if the callback panics.
-    fn deliver(&self, record: R, what: &str) {
-        if let Some(cb) = self.cb.lock().as_ref()
-            && catch_unwind(AssertUnwindSafe(|| cb(&record))).is_err()
-        {
-            log::error!("[callback-panic] {what} callback panicked, receive loop continues");
+    pub fn fire(&self, arg: &A, what: &str) {
+        // Called outside the lock: a callback may set a callback on this slot.
+        let callback = self.0.lock().clone();
+        if let Some(callback) = callback {
+            fire(&callback, arg, what);
         }
-        *self.latest.lock() = Some(record);
+    }
+}
+
+// A panic in user code would kill the task delivering events.
+fn fire<A: ?Sized>(callback: &Shared<A>, arg: &A, what: &str) {
+    if catch_unwind(AssertUnwindSafe(|| callback(arg))).is_err() {
+        log::error!("[callback-panic] the {what} callback panicked; delivery continues");
+    }
+}
+
+/// A record kept in a `Latest`, by the key it carries.
+pub(crate) trait Keyed {
+    fn key(&self) -> &str;
+}
+
+macro_rules! keyed {
+    ($($record:ty => $field:ident),+) => {
+        $(impl Keyed for $record {
+            fn key(&self) -> &str {
+                &self.$field
+            }
+        })+
+    };
+}
+
+keyed!(Action => group, State => group, Telemetry => sender, Observation => view);
+
+impl<R: Keyed> Keyed for Arc<R> {
+    fn key(&self) -> &str {
+        R::key(self)
+    }
+}
+
+pub(crate) struct Latest<R> {
+    pub callback: Callback<R>,
+    latest: Mutex<HashMap<String, R>>,
+}
+
+impl<R> Default for Latest<R> {
+    fn default() -> Self {
+        Self { callback: Callback::default(), latest: Mutex::new(HashMap::new()) }
+    }
+}
+
+impl<R: Keyed + Clone> Latest<R> {
+    /// `current` is asked under the lock `clear` takes, so a record from before a clear is
+    /// never stored after it.
+    fn deliver(&self, record: R, what: &str, current: impl Fn() -> bool) {
+        self.callback.fire(&record, what);
+        let mut latest = self.latest.lock();
+        if current() {
+            replace(&mut latest, record);
+        }
     }
 
-    pub fn get(&self) -> Option<R> {
+    pub fn get(&self, key: &str) -> Option<R> {
+        self.latest.lock().get(key).cloned()
+    }
+
+    pub fn all(&self) -> HashMap<String, R> {
         self.latest.lock().clone()
     }
 
     fn clear(&self) {
-        *self.latest.lock() = None;
+        self.latest.lock().clear();
     }
 }
 
-/// Push callback + latest-wins slot for one video track.
-pub(crate) struct VideoTrackSlots {
-    pub cb: Mutex<Option<VideoCb>>,
-    pub latest: Mutex<Option<VideoFrameData>>,
+/// Allocates the key only the first time it is seen.
+fn replace<R: Keyed>(map: &mut HashMap<String, R>, record: R) {
+    if let Some(slot) = map.get_mut(record.key()) {
+        *slot = record;
+        return;
+    }
+    map.insert(record.key().to_string(), record);
 }
 
-impl VideoTrackSlots {
-    fn new() -> Self {
-        Self { cb: Mutex::new(None), latest: Mutex::new(None) }
-    }
-}
+pub(crate) type Participants = Vec<Arc<ParticipantInfo>>;
 
-/// Push callback + latest-wins slot per sender, since any peer publishes
-/// telemetry.
-pub(crate) struct TelemetrySlots {
-    pub cb: Mutex<Option<TelemetryCb>>,
-    pub latest: Mutex<HashMap<String, Telemetry>>,
-}
-
-impl TelemetrySlots {
-    fn new() -> Self {
-        Self { cb: Mutex::new(None), latest: Mutex::new(HashMap::new()) }
-    }
-
-    fn deliver(&self, telemetry: Telemetry) {
-        if let Some(cb) = self.cb.lock().as_ref()
-            && catch_unwind(AssertUnwindSafe(|| cb(&telemetry))).is_err()
-        {
-            log::error!("[callback-panic] telemetry callback panicked, receive loop continues");
-        }
-        self.latest.lock().insert(telemetry.sender.clone(), telemetry);
-    }
-
-    pub fn get(&self, sender: &str) -> Option<Telemetry> {
-        self.latest.lock().get(sender).cloned()
-    }
-}
-
+#[derive(Default)]
 pub(crate) struct Sinks {
-    pub action: Slot<Action>,
-    pub state: Slot<State>,
-    pub telemetry: TelemetrySlots,
-    /// Latest-wins. Consumers that want history register `on_observation`
-    /// and buffer on their own side.
-    pub observation: Slot<Observation>,
-    pub drop_cb: Mutex<Option<DropCb>>,
-    /// Fixed at construction, keyed by declared track name.
-    pub video: HashMap<String, VideoTrackSlots>,
-    pub keypoint_cb: Mutex<Option<KeypointCb>>,
-    pub time_synced_cb: Mutex<Option<TimeSyncedCb>>,
-    pub operator_joined_cb: Mutex<Option<IdentityCb>>,
-    pub operator_left_cb: Mutex<Option<IdentityCb>>,
-    pub active_operator_changed_cb: Mutex<Option<OptIdentityCb>>,
+    pub action_by_group: Latest<Arc<Action>>,
+    pub state_by_group: Latest<State>,
+    pub telemetry_by_sender: Latest<Telemetry>,
+    pub observation_by_view: Latest<Observation>,
+    pub view_callbacks: Mutex<HashMap<String, Shared<Observation>>>,
+    // Filled on the receive task, ahead of the callback, so a slow callback
+    // never ages `get_video_frame`.
+    pub video_latest: Mutex<HashMap<String, VideoFrameData>>,
+    pub video_callbacks: Mutex<HashMap<String, Shared<VideoFrameData>>>,
+    pub keypoint: Callback<Keypoint>,
+    pub active_operator_changed: Callback<Option<String>>,
+    pub robot_changed: Callback<Option<Arc<RobotInfo>>>,
+    pub participants_changed: Callback<Participants>,
+    pub disconnected: Callback<str>,
+    pub robot: watch::Sender<Option<Arc<RobotInfo>>>,
+    pub participants: watch::Sender<Participants>,
+    // Counts connections. What was received in an earlier one is delivered
+    // to callbacks and never kept for a getter.
+    session: AtomicU64,
 }
 
 impl Sinks {
-    pub fn new<'a>(track_names: impl Iterator<Item = &'a str>) -> Self {
-        Self {
-            action: Slot::new(),
-            state: Slot::new(),
-            telemetry: TelemetrySlots::new(),
-            observation: Slot::new(),
-            drop_cb: Mutex::new(None),
-            video: track_names.map(|n| (n.to_string(), VideoTrackSlots::new())).collect(),
-            keypoint_cb: Mutex::new(None),
-            time_synced_cb: Mutex::new(None),
-            operator_joined_cb: Mutex::new(None),
-            operator_left_cb: Mutex::new(None),
-            active_operator_changed_cb: Mutex::new(None),
-        }
+    pub fn is_camera(&self, peer: &str, track: &str) -> bool {
+        matches!(&*self.robot.borrow(), Some(robot)
+            if robot.identity == peer && robot.schema.video(track).is_some())
     }
 
-    pub fn dispatch(&self, event: Event<VideoFrameData>) {
-        match event {
-            Event::Action(action) => self.action.deliver(action, "action"),
-            Event::State(state) => self.state.deliver(state, "state"),
-            Event::Telemetry(telemetry) => self.telemetry.deliver(telemetry),
-            Event::Observation(obs) => self.observation.deliver(obs, "observation"),
-            Event::VideoFrame { track, frame } => self.video_frame(&track, &frame),
-            Event::Drops(drops) => {
-                if let Some(cb) = self.drop_cb.lock().as_ref()
-                    && catch_unwind(AssertUnwindSafe(|| cb(drops))).is_err()
-                {
-                    log::error!("[callback-panic] drop callback panicked, event loop continues");
-                }
-            }
-            Event::Keypoint(kp) => self.keypoint(&kp),
-            Event::TimeSynced => {
-                if let Some(cb) = self.time_synced_cb.lock().as_ref()
-                    && catch_unwind(AssertUnwindSafe(cb)).is_err()
-                {
-                    log::error!("[callback-panic] on_time_synced callback panicked");
-                }
-            }
-            Event::OperatorJoined(id) => fire(&self.operator_joined_cb, &id, "on_operator_joined"),
-            Event::OperatorLeft(id) => fire(&self.operator_left_cb, &id, "on_operator_left"),
-            Event::ActiveOperatorChanged(id) => {
-                if let Some(cb) = self.active_operator_changed_cb.lock().as_ref()
-                    && catch_unwind(AssertUnwindSafe(|| cb(id.as_deref()))).is_err()
-                {
-                    log::error!("[callback-panic] on_active_operator_changed callback panicked");
-                }
-            }
-            // The awaiting `set_active_operator` reads the call's outcome
-            // itself, and with native RPC the core hands application
-            // requests to no one: LiveKit delivers them to their handlers.
-            Event::RpcResult { .. } | Event::RpcRequest { .. } => {}
-        }
+    pub fn session(&self) -> u64 {
+        self.session.load(Ordering::SeqCst)
     }
 
-    fn video_frame(&self, track: &str, frame: &VideoFrameData) {
-        let Some(slots) = self.video.get(track) else {
+    /// Forgets what the getters hold, and refuses what is still on its way.
+    pub fn end_session(&self) {
+        self.session.fetch_add(1, Ordering::SeqCst);
+        self.clear_latest();
+    }
+
+    pub fn keep_video_frame(&self, session: u64, track: &str, frame: VideoFrameData) {
+        let mut latest = self.video_latest.lock();
+        if self.session() != session {
             return;
-        };
-        if let Some(cb) = slots.cb.lock().as_ref()
-            && catch_unwind(AssertUnwindSafe(|| cb(track, frame))).is_err()
-        {
-            log::error!(
-                "[callback-panic] video frame callback panicked on track '{track}', receive loop continues"
-            );
+        }
+        match latest.get_mut(track) {
+            Some(slot) => *slot = frame,
+            None => {
+                latest.insert(track.to_string(), frame);
+            }
         }
     }
 
-    fn keypoint(&self, keypoint: &Keypoint) {
-        if let Some(cb) = self.keypoint_cb.lock().as_ref()
-            && catch_unwind(AssertUnwindSafe(|| cb(keypoint))).is_err()
-        {
-            log::error!("[callback-panic] keypoint callback panicked, event loop continues");
+    /// What the robot and the participants are, as of `event`. Called under the core's
+    /// lock, so it lands in the order the core produced it; `dispatch` fires the callbacks.
+    pub fn settle(&self, event: &Event<VideoFrameData>) {
+        match event {
+            Event::RobotChanged(info) => {
+                self.clear_latest();
+                self.robot.send_replace(info.clone());
+            }
+            Event::ParticipantsChanged(list) => {
+                self.participants.send_replace(list.clone());
+            }
+            _ => {}
         }
     }
 
-    /// The freshest frame for `get_video_frame`, set as frames arrive so
-    /// polling consumers see the newest one even when callbacks fall behind.
-    pub fn set_latest_frame(&self, track: &str, frame: &VideoFrameData) {
-        if let Some(slots) = self.video.get(track) {
-            *slots.latest.lock() = Some(frame.clone());
+    /// `session` is the one the event was received in.
+    pub fn dispatch(&self, event: Event<VideoFrameData>, session: u64) {
+        let current = || self.session() == session;
+        match event {
+            Event::Action(action) => self.action_by_group.deliver(action, "action", current),
+            Event::State(state) => self.state_by_group.deliver(state, "state", current),
+            Event::Telemetry(telemetry) => {
+                self.telemetry_by_sender.deliver(telemetry, "telemetry", current)
+            }
+            Event::Observation(observation) => {
+                let callback = self.view_callbacks.lock().get(&*observation.view).cloned();
+                if let Some(callback) = callback {
+                    fire(&callback, &observation, "observation");
+                }
+                self.observation_by_view.deliver(observation, "observation", current);
+            }
+            Event::VideoFrame { video, frame } => {
+                let callback = self.video_callbacks.lock().get(&video).cloned();
+                if let Some(callback) = callback {
+                    fire(&callback, &frame, "video frame");
+                }
+            }
+            Event::Keypoint(keypoint) => self.keypoint.fire(&keypoint, "keypoint"),
+            Event::ActiveOperatorChanged(id) => {
+                self.active_operator_changed.fire(&id, "active-operator-changed")
+            }
+            Event::RobotChanged(info) => self.robot_changed.fire(&info, "robot-changed"),
+            Event::ParticipantsChanged(list) => {
+                self.participants_changed.fire(&list, "participants-changed")
+            }
+            // Applied by `settle`.
+            Event::TimeSynced | Event::RpcResult { .. } => {}
         }
     }
 
-    /// Pre-reconnect or pre-disconnect data is stale: getters read `None`
-    /// until fresh packets arrive.
     pub fn clear_latest(&self) {
-        self.observation.clear();
-        self.action.clear();
-        self.state.clear();
-        self.telemetry.latest.lock().clear();
-        for slots in self.video.values() {
-            *slots.latest.lock() = None;
-        }
-    }
-}
-
-fn fire(slot: &Mutex<Option<IdentityCb>>, identity: &str, what: &str) {
-    if let Some(cb) = slot.lock().as_ref()
-        && catch_unwind(AssertUnwindSafe(|| cb(identity))).is_err()
-    {
-        log::error!("[callback-panic] {what} callback panicked");
+        self.observation_by_view.clear();
+        self.action_by_group.clear();
+        self.state_by_group.clear();
+        self.telemetry_by_sender.clear();
+        self.video_latest.lock().clear();
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use serde_json::Map;
 
     use super::*;
 
-    fn keypoint(kind: &str) -> Keypoint {
-        Keypoint {
-            kind: kind.into(),
+    fn state(group: &str, timestamp_us: u64) -> State {
+        State { group: group.into(), values: Default::default(), timestamp_us }
+    }
+
+    #[test]
+    fn a_callback_can_replace_itself() {
+        let sinks = Arc::new(Sinks::default());
+        let inner = sinks.clone();
+        sinks.keypoint.set(move |_| inner.keypoint.set(|_| {}));
+        let keypoint = Keypoint {
+            kind: "idle".into(),
             payload: Map::new(),
             timestamp_us: 1,
-            sender: "teleop".into(),
-        }
-    }
-
-    #[test]
-    fn a_panicking_callback_does_not_propagate() {
-        let sinks = Sinks::new(std::iter::empty());
-        *sinks.keypoint_cb.lock() = Some(Box::new(|_| panic!("boom")));
-        sinks.dispatch(Event::Keypoint(keypoint("idle")));
-    }
-
-    #[test]
-    fn latest_slot_updates_even_if_the_callback_panics() {
-        let sinks = Sinks::new(std::iter::empty());
-        *sinks.state.cb.lock() = Some(Box::new(|_| panic!("boom")));
-        let state = State { values: HashMap::new(), raw_values: HashMap::new(), timestamp_us: 7 };
-        sinks.dispatch(Event::State(state));
-        assert_eq!(sinks.state.get().map(|s| s.timestamp_us), Some(7));
-        sinks.clear_latest();
-        assert!(sinks.state.get().is_none());
-    }
-
-    #[test]
-    fn latest_telemetry_is_kept_per_sender() {
-        let sinks = Sinks::new(std::iter::empty());
-        let telemetry = |sender: &str, ts| Telemetry {
-            values: HashMap::new(),
-            raw_values: HashMap::new(),
-            timestamp_us: ts,
-            sender: sender.into(),
+            sender: "op".into(),
         };
-        sinks.dispatch(Event::Telemetry(telemetry("robot", 1)));
-        sinks.dispatch(Event::Telemetry(telemetry("teleop", 2)));
-        sinks.dispatch(Event::Telemetry(telemetry("robot", 3)));
-        assert_eq!(sinks.telemetry.get("robot").map(|t| t.timestamp_us), Some(3));
-        assert_eq!(sinks.telemetry.get("teleop").map(|t| t.timestamp_us), Some(2));
-        sinks.clear_latest();
-        assert!(sinks.telemetry.get("robot").is_none());
+        sinks.dispatch(Event::Keypoint(keypoint), sinks.session());
     }
 
     #[test]
-    fn keypoints_reach_the_callback() {
-        let sinks = Sinks::new(std::iter::empty());
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let sink = seen.clone();
-        *sinks.keypoint_cb.lock() = Some(Box::new(move |kp| sink.lock().push(kp.kind.clone())));
-        sinks.dispatch(Event::Keypoint(keypoint("idle")));
-        assert_eq!(*seen.lock(), vec!["idle".to_string()]);
+    fn the_latest_slot_updates_even_if_the_callback_panics() {
+        let sinks = Sinks::default();
+        sinks.state_by_group.callback.set(|_| panic!("boom"));
+        sinks.dispatch(Event::State(state("arm", 7)), sinks.session());
+        assert_eq!(sinks.state_by_group.get("arm").map(|s| s.timestamp_us), Some(7));
+        sinks.end_session();
+        assert!(sinks.state_by_group.get("arm").is_none());
+    }
+
+    #[test]
+    fn latest_is_kept_per_key() {
+        let sinks = Sinks::default();
+        sinks.dispatch(Event::State(state("arm", 1)), sinks.session());
+        sinks.dispatch(Event::State(state("base", 2)), sinks.session());
+        sinks.dispatch(Event::State(state("arm", 3)), sinks.session());
+        assert_eq!(sinks.state_by_group.get("arm").map(|s| s.timestamp_us), Some(3));
+        assert_eq!(sinks.state_by_group.all().len(), 2);
+    }
+
+    #[test]
+    fn a_record_delivered_across_a_disconnect_is_not_kept() {
+        let sinks = Arc::new(Sinks::default());
+        let inner = sinks.clone();
+        // The disconnect finishes while the callback runs.
+        sinks.state_by_group.callback.set(move |_| inner.end_session());
+        sinks.dispatch(Event::State(state("arm", 1)), sinks.session());
+        assert!(sinks.state_by_group.get("arm").is_none());
+    }
+
+    #[test]
+    fn a_new_robot_clears_what_was_latest() {
+        let sinks = Sinks::default();
+        sinks.dispatch(Event::State(state("arm", 1)), sinks.session());
+        sinks.settle(&Event::RobotChanged(None));
+        assert!(sinks.state_by_group.get("arm").is_none());
     }
 }

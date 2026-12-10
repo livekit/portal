@@ -12,10 +12,28 @@ If you'd like to contribute code, it's recommended to first discuss your idea on
 Please make sure your change passes all of the following:
 
 ```sh
-cargo fmt --all -- --check                  # formatting
-cargo clippy --all-targets -- -D warnings   # lints
-cargo test                                  # tests
+cargo fmt --all -- --check                              # formatting
+cargo clippy --workspace --all-targets -- -D warnings   # lints
+cargo test --workspace                                  # Rust tests
+
+bash scripts/build_ffi_python.sh debug                  # Python: the native library
+(cd python && uv sync --group dev && uv run pytest packages/livekit-portal/tests)
+
+(cd js && pnpm install && pnpm build && pnpm typecheck && pnpm test)   # JS
 ```
+
+Live tests need a local `livekit-server --dev` with participant data blobs
+enabled (see the [quickstart](docs/01-quickstart.md#prerequisites)):
+
+- Rust: install the [`lk` CLI](https://github.com/livekit/livekit-cli) and set
+  `PORTAL_LIVE_URL=ws://localhost:7880`.
+- Python: set `LIVEKIT_URL=ws://localhost:7880`.
+- JS: `pnpm exec playwright install chromium`, then `pnpm test:browser`.
+
+On macOS, tests that link the LiveKit SDK need
+`RUSTFLAGS="-C link-arg=-ObjC"`.
+
+The rules for code and tests are in [AGENTS.md](AGENTS.md).
 
 ## Pull requests
 

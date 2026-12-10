@@ -13,17 +13,6 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = [
-    "pytest>=8",
-    "pytest-asyncio>=0.23",
-]
-examples = [
-    "livekit-api>=0.7",
-    "python-dotenv>=1",
-]
-integration = [
-    "livekit-api>=0.7",
-]
 # `RrdSink`: record an observer to Rerun `.rrd` archives.
 rerun = [
     "rerun-sdk>=0.24",
@@ -41,15 +30,12 @@ lerobot = [
 livekit-portal = "livekit.portal._cli:main"
 
 [tool.pytest.ini_options]
-# `asyncio_mode = "auto"` lets async test functions run without a
-# per-test `@pytest.mark.asyncio`. We still mark the integration module
-# (pytestmark) for clarity. `testpaths` keeps `pytest` from descending
-# into example directories at repo root.
+# `asyncio_mode = "auto"` runs async tests without a mark. `testpaths`
+# keeps `pytest` out of the example directories at the repo root.
 asyncio_mode = "auto"
 testpaths = ["tests"]
-# Stress tests push multi-MB frames for minutes; run them with `-m stress`.
-addopts = "-m 'not stress'"
-markers = ["stress: long-running load tests, excluded by default"]
+# The dev server's `devkey`/`secret` pair is short on purpose.
+filterwarnings = ["ignore::jwt.warnings.InsecureKeyLengthWarning"]
 
 # The Rust cdylib and generated UniFFI module are built out-of-band via
 # the repo-root `scripts/build_ffi_python.sh` and dropped into

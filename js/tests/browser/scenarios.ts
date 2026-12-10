@@ -17,44 +17,42 @@
 import {
   type ConnectOptions,
   Observer,
-  ObserverConfig,
   Operator,
-  OperatorConfig,
+  type Options,
   type Portal,
-  type PortalSpec,
+  PortalError,
   Robot,
-  RobotConfig,
   RpcError,
 } from '@livekit/portal';
 
+/** Every browser peer fails to connect until livekit-client can store schemas (README.md). */
+const NO_CONNECT = 'a browser peer cannot connect until livekit-client stores Portal schemas';
+/** Skipped, with the reason, instead of run. */
+const skip = (reason: string, run: () => Promise<void>) => Object.assign(run, { skip: reason });
 
 declare global {
   interface Window {
     scenarios: Record<string, (url: string) => Promise<void>>;
+    skipped: Record<string, string>;
     mintToken(identity: string, room: string, grants?: object): Promise<string>;
   }
 }
 
-const SPEC: PortalSpec = {
-  fps: 30,
-  videos: [
-    { name: 'cam', codec: 'mjpeg', quality: 80 },
-    { name: 'depth', codec: 'png' },
-    { name: 'raw', codec: 'raw' },
-  ],
-  state: [
-    { name: 'j1', dtype: 'f32' },
-    { name: 'gripper', dtype: 'bool' },
-    { name: 'mode', dtype: 'i8' },
-  ],
-  action: [
-    { name: 'j1', dtype: 'f32' },
-    { name: 'gripper', dtype: 'bool' },
-  ],
-  telemetry: [{ name: 'battery/v', dtype: 'f32' }],
-};
-const W = 64;
-const H = 48;
+const SCHEMA = `
+version: 2
+state:
+  - group: arm
+    rate: 30
+    fields: [{ name: j1, dtype: f32 }, { name: gripper, dtype: bool }, { name: mode, dtype: i8 }]
+action:
+  - group: arm
+    rate: 30
+    fields: [{ name: j1, dtype: f32 }, { name: gripper, dtype: bool }]
+telemetry:
+  - { name: battery_v, dtype: f32 }
+views:
+  - { name: policy, rate: 30, include: [arm] }
+`;
 
 let url = '';
 const peers: Portal[] = [];
@@ -101,22 +99,23 @@ async function connect<P extends Portal>(p: P, identity: string, room: string, o
   return p;
 }
 
-const robot = (room: string, spec: PortalSpec | string = SPEC) =>
-  connect(new Robot(new RobotConfig(room, spec)), 'robot', room);
-const operator = (room: string, identity: string, spec: PortalSpec = SPEC) =>
-  connect(new Operator(new OperatorConfig(room, spec)), identity, room);
-const observer = (room: string, identity = 'observer') =>
-  connect(new Observer(new ObserverConfig(room, SPEC)), identity, room);
+/** Connected, with the robot found and its clock synced. */
+async function remote<P extends Operator | Observer>(p: P, identity: string, room: string, opts?: ConnectOptions): Promise<P> {
+  await connect(p, identity, room, opts);
+  await p.findRobotParticipant();
+  return p;
+}
 
-/** Robot loop at 30 fps: one timestamp per tick for state and every track. */
+const robot = (room: string, schema = SCHEMA, options?: Omit<Options, 'meta'>) => connect(new Robot(schema, options), 'robot', room);
+const operator = (room: string, identity: string, options?: Options) => remote(new Operator(options), identity, room);
+const observer = (room: string, identity = 'observer') =>
+  remote(new Observer({ actionSubscription: 'active' }), identity, room);
+
+/** Robot loop at 30 fps. */
 function drive(r: Robot): () => void {
   let i = 0;
-  const rgb = new Uint8Array(W * H * 3);
   const timer = setInterval(() => {
-    const ts = r.nowUs();
-    rgb.fill(i % 256);
-    for (const track of ['cam', 'depth', 'raw']) r.sendVideoFrame(track, rgb, { width: W, height: H }, ts);
-    r.sendState({ j1: i / 10, gripper: i % 2 === 0, mode: i % 3 }, ts);
+    r.sendState({ j1: i / 10, gripper: i % 2 === 0, mode: i % 3 }, { timestampUs: r.getTimeUs() });
     i++;
   }, 1000 / 30);
   return () => clearInterval(timer);
@@ -126,8 +125,8 @@ async function cleanup(): Promise<void> {
   await Promise.all(peers.splice(0).map((p) => p.disconnect()));
 }
 
-const scenarios: Record<string, () => Promise<void>> = {
-  async 'observations carry every byte-frame track and actions reach the robot'() {
+const scenarios: Record<string, (() => Promise<void>) & { skip?: string }> = {
+  'observations reach the operator and actions reach the robot': skip(NO_CONNECT, async () => {
     const room = newRoom();
     const r = await robot(room);
     const op = await operator(room, 'op');
@@ -135,27 +134,22 @@ const scenarios: Record<string, () => Promise<void>> = {
     let observations = 0;
     op.onObservation((obs) => {
       observations++;
-      for (const track of ['cam', 'depth', 'raw']) {
-        const f = obs.frames[track];
-        assert(f && f.width === W && f.height === H && f.data?.length === W * H * 3, `${track} frame shape`);
-        assert(f.timestampUs === obs.timestampUs, `${track} frame matched to its state`);
-      }
-      assert(typeof obs.state.gripper === 'boolean' && Number.isInteger(obs.state.mode), 'typed state');
-      op.sendAction({ j1: obs.state.j1!, gripper: obs.state.gripper! }, { inReplyToTsUs: obs.timestampUs });
+      const arm = obs.groups.arm!.values;
+      assert(typeof arm.gripper === 'boolean' && Number.isInteger(arm.mode), 'typed state');
+      op.sendAction({ j1: arm.j1!, gripper: arm.gripper }, { inReplyToTsUs: obs.timestampUs });
     });
     await op.setActiveOperator('op');
-    await until(() => observations > 30 && r.getAction()?.sender === 'op', 'observations and actions');
+    await until(() => observations > 30 && r.getAction('arm')?.sender === 'op', 'observations and actions');
     stop();
-    const action = r.getAction()!;
+    const action = r.getAction('arm')!;
     assert(action.active && typeof action.values.gripper === 'boolean', 'action from the active operator');
-    const m = r.metrics()!;
+    const m = r.getMetrics()!;
     assert(m.policy.e2eUsP95 !== null && m.transport.actionsReceived > 0, 'robot metrics');
-    assert((op.metrics()!.transport.bytesReceived.cam ?? 0) > 0, 'operator frame bytes counted');
-    assert(op.getObservation() !== undefined && op.getVideoFrame('depth') !== undefined, 'latest values');
-    assert(Math.abs(op.nowUs() - r.nowUs()) < 50_000, 'operator clock on the robot timeline');
-  },
+    assert(op.getObservation() !== undefined, 'latest values');
+    assert(Math.abs(op.getTimeUs() - r.getTimeUs()) < 50_000, 'operator clock on the robot timeline');
+  }),
 
-  async 'control hands off between operators, an observer and the robot'() {
+  'control hands off between operators, an observer and the robot': skip(NO_CONNECT, async () => {
     const room = newRoom();
     const r = await robot(room);
     const changes: (string | null)[] = [];
@@ -163,33 +157,34 @@ const scenarios: Record<string, () => Promise<void>> = {
     const a = await operator(room, 'op-a');
     const b = await operator(room, 'op-b');
     const obs = await observer(room);
-    await until(() => r.operators.length === 2 && r.observers.length === 1, 'rosters');
-    assert(r.activeOperator === undefined, 'no one in control at start');
+    const roles = () => r.getParticipants().map((p) => `${p.identity}:${p.role}`).join(',');
+    await until(() => roles() === 'observer:observer,op-a:operator,op-b:operator', 'participants');
+    assert(r.getActiveOperator() === undefined, 'no one in control at start');
 
     const send = () => {
       a.sendAction({ j1: 1, gripper: true });
       b.sendAction({ j1: 2, gripper: false });
     };
     await a.setActiveOperator('op-a');
-    assert(r.activeOperator === 'op-a', 'robot pointer');
-    await until(() => (send(), r.getAction()?.sender === 'op-a'), 'op-a actions executed');
-    await until(() => b.activeOperator === 'op-a', 'other operators see the pointer');
+    assert(r.getActiveOperator() === 'op-a', 'robot pointer');
+    await until(() => (send(), r.getAction('arm')?.sender === 'op-a'), 'op-a actions executed');
+    await until(() => b.getActiveOperator() === 'op-a', 'other operators see the pointer');
 
     await obs.setActiveOperator('op-b');
-    await until(() => (send(), r.getAction()?.sender === 'op-b'), 'observer hands control to op-b');
-    assert(r.getAction()!.active, 'executed action is active');
+    await until(() => (send(), r.getAction('arm')?.sender === 'op-b'), 'observer hands control to op-b');
+    assert(r.getAction('arm')!.active, 'executed action is active');
 
     await r.setActiveOperator(null);
-    assert(r.activeOperator === undefined, 'robot clears the pointer');
+    assert(r.getActiveOperator() === undefined, 'robot clears the pointer');
     assert(changes.join(',') === 'op-a,op-b,', `pointer changes: ${changes.join(',')}`);
 
-    const left: string[] = [];
-    r.onOperatorLeft((id) => left.push(id));
+    let listed: string[] = [];
+    r.onParticipantsChanged((list) => (listed = list.map((p) => p.identity)));
     await b.disconnect();
-    await until(() => left.includes('op-b') && r.operators.length === 1, 'operator left');
-  },
+    await until(() => listed.join(',') === 'observer,op-a' && roles() === 'observer:observer,op-a:operator', 'operator left');
+  }),
 
-  async 'observer receives state, active actions, telemetry and keypoints'() {
+  'observer receives state, active actions, telemetry and keypoints': skip(NO_CONNECT, async () => {
     const room = newRoom();
     const r = await robot(room);
     const op = await operator(room, 'op');
@@ -206,68 +201,105 @@ const scenarios: Record<string, () => Promise<void>> = {
     await op.setActiveOperator('op');
     await until(() => (op.sendAction({ j1: 1, gripper: true }), actions.includes('op:true')), 'active actions');
     await until(() => states > 10, 'states');
-    throws(() => obs.onObservation(() => {}), /observation sync is off/, 'observer has no observations');
-    throws(() => obs.getObservation(), /observation sync is off/, 'observer has no latest observation');
 
-    r.sendTelemetry({ 'battery/v': 12.5 });
-    op.sendTelemetry({ 'battery/v': 3.7 });
+    r.sendTelemetry({ battery_v: 12.5 });
+    op.sendTelemetry({ battery_v: 3.7 });
     await until(() => telemetry.includes('robot') && telemetry.includes('op'), 'telemetry from every role');
-    assert(obs.getTelemetry('robot')?.values['battery/v'] === 12.5, 'latest telemetry per sender');
+    assert(obs.getTelemetry('robot')?.values.battery_v === 12.5, 'latest telemetry per sender');
 
     const own: string[] = [];
     op.onKeypoint((k) => own.push(k.type));
-    const recorders = await op.sendKeypoint('recording', { task: 'pick' }, op.nowUs());
+    const recorders = await op.sendKeypoint('recording', { task: 'pick' }, { timestampUs: op.getTimeUs() });
     assert(recorders.length === 1 && recorders[0] === 'observer', `keypoint recorders: ${recorders}`);
     await until(() => keypoints.includes('op:recording') && own.includes('recording'), 'keypoint everywhere');
     stop();
+  }),
 
-    throws(() => obs.sendState({ j1: 0, gripper: true, mode: 0 }), /role/i, 'observer cannot send state');
-    throws(() => op.sendState({ j1: 0, gripper: true, mode: 0 }), /role/i, 'operator cannot send state');
-    throws(() => r.sendAction({ j1: 0, gripper: true }), /role/i, 'robot cannot send actions');
-  },
-
-  async 'rpc: user methods, application errors and unknown methods'() {
+  "participants: an operator's meta and RPCs reach every peer": skip(NO_CONNECT, async () => {
     const room = newRoom();
-    const r = new Robot(new RobotConfig(room, SPEC));
-    // Registered before connect: applied on connect.
-    r.registerRpcMethod('echo', async (d) => `${d.callerIdentity}:${d.payload}`);
-    r.registerRpcMethod('fail', async () => {
-      throw new RpcError(2001, 'nope', 'details');
+    const r = await robot(room);
+    const op = new Operator({ meta: { task: 'pick' } });
+    await op.registerRpc({ name: 'ping', description: 'Ping.', params: { type: 'object' }, handler: async () => '"pong"' });
+    await remote(op, 'op', room);
+    const obs = await observer(room);
+    for (const peer of [r, obs]) {
+      const found = await peer.findParticipant('op');
+      assert(found.role === 'operator' && found.getSchema().meta.task === 'pick', 'meta reaches the peer');
+      assert(found.getRawSchema() === op.getRawSchema(), 'the stored schema');
+      assert(found.getRpcToolSchemas()[0]?.name === 'ping' && (await found.call('ping')) === 'pong', 'its RPCs');
+    }
+    const plain = await op.findParticipant('observer');
+    assert(JSON.stringify(plain.getSchema()) === '{"version":2,"meta":{},"rpcs":[]}', 'an empty schema');
+    await rejects(r.findParticipant('nobody', 500), /no operator or observer 'nobody'/, 'find times out');
+  }),
+
+  'rpc: declared methods, application errors and unknown methods': skip(NO_CONNECT, async () => {
+    const room = newRoom();
+    const r = new Robot(SCHEMA);
+    const params = { type: 'object', properties: { text: { type: 'string' } } };
+    await r.registerRpc({
+      name: 'echo',
+      description: 'Echo the text.',
+      params,
+      handler: async (d) => JSON.stringify(`${d.callerIdentity}:${JSON.parse(d.payload).text}`),
+    });
+    await r.registerRpc({
+      name: 'fail',
+      description: 'Always fails.',
+      params,
+      handler: async () => {
+        throw new RpcError(2001, 'nope', 'details');
+      },
     });
     await connect(r, 'robot', room);
-    const op = await operator(room, 'op');
-    assert((await op.performRpc('echo', 'hi')) === 'op:hi', 'default destination is the robot');
-    const e = (await rejects(op.performRpc('fail', ''), /nope/, 'application error')) as RpcError;
+    const op = new Operator();
+    await op.registerRpc({ name: 'ping', description: 'Ping.', params: { type: 'object' }, handler: async () => '"pong"' });
+    await remote(op, 'op', room);
+    assert((await op.performRpc('echo', '{"text":"hi"}')) === '"op:hi"', 'default destination is the robot');
+    assert((await op.getRobotParticipant()!.call('echo', { text: 'hi' })) === 'op:hi', 'call parses the reply');
+    const e = (await rejects(op.performRpc('fail'), /nope/, 'application error')) as PortalError;
+    assert(e instanceof PortalError && e.kind === 'Rpc', `a PortalError of kind Rpc: ${e}`);
     assert(e.code === 2001 && e.data === 'details', `error code and data: ${e.code} ${e.data}`);
-    await rejects(op.performRpc('missing', ''), /./, 'unknown method');
-    r.unregisterRpcMethod('echo');
-    await rejects(op.performRpc('echo', ''), /./, 'unregistered method');
+    await rejects(op.performRpc('missing'), /./, 'unknown method');
     // Robot to operator, after a handoff names the counterpart.
-    op.registerRpcMethod('ping', async () => 'pong');
     await op.setActiveOperator('op');
-    assert((await r.performRpc('ping', '')) === 'pong', 'robot reaches the active operator');
-  },
+    assert((await r.performRpc('ping')) === '"pong"', 'robot reaches the active operator');
+  }),
 
-  async 'a portal reconnects after disconnect and stays usable'() {
+  'a portal reconnects after disconnect and stays usable': skip(NO_CONNECT, async () => {
     const room = newRoom();
     const r = await robot(room);
     const stop = drive(r);
-    const op = new Operator(new OperatorConfig(room, SPEC));
+    const op = new Operator();
     let observations = 0;
     op.onObservation(() => observations++);
     for (let round = 0; round < 3; round++) {
-      await connect(op, 'op', room);
+      await remote(op, 'op', room);
       const before = observations;
       await until(() => observations > before + 10, `observations in round ${round}`);
       await op.setActiveOperator('op');
-      await until(() => r.activeOperator === 'op', `handoff in round ${round}`);
+      await until(() => r.getActiveOperator() === 'op', `handoff in round ${round}`);
       await op.disconnect();
       assert(op.getObservation() === undefined, 'latest values cleared on disconnect');
     }
     stop();
-  },
+  }),
 
-  async 'operators recover after the robot restarts'() {
+  'an operator takes a robot with another schema after a restart': skip(NO_CONNECT, async () => {
+    const room = newRoom();
+    const r1 = await robot(room);
+    const op = await operator(room, 'op');
+    const robots: (string | null)[] = [];
+    op.onRobotChanged((robot) => robots.push(robot?.identity ?? null));
+    await r1.disconnect();
+    await robot(room, 'version: 2\nstate:\n  - { name: x, dtype: u8 }\n');
+    const found = await op.findRobotParticipant();
+    const fields = (found.getSchema().state as { fields: { name: string }[] }[])[0]!.fields.map((f) => f.name);
+    assert(fields.join(',') === 'x', `the new robot's fields: ${fields}`);
+    assert(robots.join(',') === ',robot', `robot changes: ${robots.join(',')}`);
+  }),
+
+  'operators recover after the robot restarts': skip(NO_CONNECT, async () => {
     const room = newRoom();
     const r1 = await robot(room);
     let stop = drive(r1);
@@ -277,17 +309,16 @@ const scenarios: Record<string, () => Promise<void>> = {
     await until(() => observations > 10, 'observations from the first robot');
     stop();
     await r1.disconnect();
-    const r2 = new Robot(new RobotConfig(room, SPEC));
-    await connect(r2, 'robot', room);
+    const r2 = await robot(room);
     stop = drive(r2);
     const before = observations;
     await until(() => observations > before + 10, `observations from the restarted robot`);
     await op.setActiveOperator('op');
-    await until(() => r2.activeOperator === 'op', 'handoff on the new robot');
+    await until(() => r2.getActiveOperator() === 'op', 'handoff on the new robot');
     stop();
-  },
+  }),
 
-  async 'a network blip reconnects and the loop carries on'() {
+  'a network blip reconnects and the loop carries on': skip(NO_CONNECT, async () => {
     const room = newRoom();
     const r = await robot(room);
     const stop = drive(r);
@@ -296,7 +327,7 @@ const scenarios: Record<string, () => Promise<void>> = {
     let observations = 0;
     op.onObservation((obs) => {
       observations++;
-      op.sendAction({ j1: obs.state.j1!, gripper: true }, { inReplyToTsUs: obs.timestampUs });
+      op.sendAction({ j1: obs.groups.arm!.values.j1!, gripper: true }, { inReplyToTsUs: obs.timestampUs });
     });
     await until(() => observations > 10, 'observations before the blip');
     for (const scenario of ['signal-reconnect', 'resume-reconnect', 'full-reconnect'] as const) {
@@ -305,70 +336,52 @@ const scenarios: Record<string, () => Promise<void>> = {
       await until(() => observations > before + 20, `observations after ${scenario}`, 15_000);
     }
     await r.livekitRoom!.simulateScenario('full-reconnect');
-    const before = r.metrics()!.transport.actionsReceived;
-    await until(() => r.metrics()!.transport.actionsReceived > before + 20 && r.activeOperator === 'op', 'robot keeps executing after its own reconnect', 15_000);
+    const before = r.getMetrics()!.transport.actionsReceived;
+    await until(() => r.getMetrics()!.transport.actionsReceived > before + 20 && r.getActiveOperator() === 'op', 'robot keeps executing after its own reconnect', 15_000);
     stop();
-  },
+  }),
 
   async 'connect fails loudly on bad setups'() {
     const room = newRoom();
-    const noMetadata = new Operator(new OperatorConfig(room, SPEC));
-    await rejects(
-      noMetadata.connect(url, await window.mintToken('x', room, { canUpdateOwnMetadata: false })),
-      /canUpdateOwnMetadata/,
-      'token without canUpdateOwnMetadata',
-    );
-    const alone = new Operator(new OperatorConfig(room, SPEC));
-    await rejects(
-      alone.connect(url, await window.mintToken('alone', room), { timeSyncTimeoutMs: 1500 }),
-      /no clock sync/,
-      'no robot in the room',
-    );
-    const bad = new Operator(new OperatorConfig(room, { fps: 0 }));
-    await rejects(bad.connect(url, await window.mintToken('bad', room)), /fps/, 'invalid contract');
-    const webrtc = new Robot(new RobotConfig(room, { videos: [{ name: 'cam', codec: 'h264' }] }));
-    await rejects(webrtc.connect(url, await window.mintToken('robot', room)), /WebRTC video/, 'browser robot with h264');
-    const keyedConfig = new RobotConfig(room, SPEC);
-    keyedConfig.setE2eeKey('k');
-    const keyed = new Robot(keyedConfig);
+    const bad = new Robot('version: 2\nrole: robot\n');
+    await rejects(bad.connect(url, await window.mintToken('bad', room)), /unknown field `role`/, '`role:` in a schema');
+    const webrtc = new Robot(`${SCHEMA}videos:\n  - { name: cam, codec: h264, rate: 30 }\n`);
+    await rejects(webrtc.connect(url, await window.mintToken('robot', room)), /video tracks/, 'browser robot with h264');
+    const keyed = new Robot(SCHEMA, { e2eeKey: 'k' });
     await rejects(keyed.connect(url, await window.mintToken('robot', room)), /e2eeWorker/, 'E2EE key without a worker');
 
-    const r = await robot(room);
-    await rejects(r.connect(url, await window.mintToken('robot2', room)), /already connected/, 'double connect');
-    const idle = new Operator(new OperatorConfig(room, SPEC));
+    const idle = new Operator();
     throws(() => idle.sendAction({ j1: 0, gripper: true }), /not connected/, 'send before connect');
     await rejects(idle.setActiveOperator('x'), /not connected/, 'handoff before connect');
-    throws(() => r.sendState({ j1: 0, gripper: true, mode: 'x' as never }), /./, 'wrong value type');
-    throws(() => r.sendVideoFrame('cam', new Uint8Array(3), { width: W, height: H }), /./, 'wrong frame size');
-    throws(() => r.sendVideoFrame('nope', new Uint8Array(W * H * 3), { width: W, height: H }), /unknown video track/, 'unknown track');
+    const early = await rejects(idle.findRobotParticipant(), /not connected/, 'find before connect');
+    assert(early instanceof PortalError && early.kind === 'NotConnected', `a NotConnected PortalError: ${early}`);
+
+    // Today every connect ends here; the peer is torn down and can try again.
+    const r = new Robot(SCHEMA);
+    const token = await window.mintToken('robot', room);
+    const first = r.connect(url, token);
+    await rejects(r.connect(url, token), /already connected/, 'a second connect while the first runs');
+    await rejects(first, /not supported by livekit-client/, 'storing the schema');
+    await rejects(r.connect(url, token), /not supported by livekit-client/, 'connect again after a failure');
+    assert(r.livekitRoom === undefined, 'no room left behind');
   },
 
-  async 'e2ee: a shared key connects, a wrong key never syncs'() {
+  'e2ee: a shared key connects, a wrong key never syncs': skip(NO_CONNECT, async () => {
     const worker = () => new Worker(new URL('livekit-client/e2ee-worker', import.meta.url), { type: 'module' });
     const room = newRoom();
-    const rc = new RobotConfig(room, SPEC);
-    rc.setE2eeKey('shared-secret');
-    const r = await connect(new Robot(rc), 'robot', room, { e2eeWorker: worker() });
+    const key = { e2eeKey: 'shared-secret' };
+    const r = await connect(new Robot(SCHEMA, key), 'robot', room, { e2eeWorker: worker() });
     const stop = drive(r);
-    const oc = new OperatorConfig(room, SPEC);
-    oc.setE2eeKey('shared-secret');
-    const op = await connect(new Operator(oc), 'op', room, { e2eeWorker: worker() });
+    const op = await remote(new Operator(key), 'op', room, { e2eeWorker: worker() });
     let observations = 0;
     op.onObservation(() => observations++);
     await until(() => observations > 10, 'encrypted observations');
-    const wc = new OperatorConfig(room, SPEC);
-    wc.setE2eeKey('wrong');
-    const wrong = new Operator(wc);
-    peers.push(wrong);
-    await rejects(
-      wrong.connect(url, await window.mintToken('intruder', room), { e2eeWorker: worker(), timeSyncTimeoutMs: 2000 }),
-      /no clock sync/,
-      'wrong key',
-    );
+    const wrong = await connect(new Operator({ e2eeKey: 'wrong' }), 'intruder', room, { e2eeWorker: worker() });
+    await rejects(wrong.findRobotParticipant(2000), /no clock sync|no robot/, 'wrong key');
     stop();
-  },
+  }),
 
-  async 'many operators and a long run keep matching'() {
+  'many operators and a long run keep matching': skip(NO_CONNECT, async () => {
     const room = newRoom();
     const r = await robot(room);
     const stop = drive(r);
@@ -378,15 +391,17 @@ const scenarios: Record<string, () => Promise<void>> = {
     await sleep(10_000);
     stop();
     for (const [i, op] of ops.entries()) {
-      const m = op.metrics()!;
+      const m = op.getMetrics()!;
       assert(counts[i]! > 250, `op-${i + 1} observations: ${counts[i]}`);
-      assert(m.sync.statesDropped < 10, `op-${i + 1} dropped ${m.sync.statesDropped} states`);
+      assert(m.sync.observationsDropped < 10, `op-${i + 1} dropped ${m.sync.observationsDropped} observations`);
     }
-  },
+  }),
 };
 
+const runnable = Object.entries(scenarios).filter(([, run]) => !run.skip);
+window.skipped = Object.fromEntries(Object.entries(scenarios).flatMap(([name, run]) => (run.skip ? [[name, run.skip]] : [])));
 window.scenarios = Object.fromEntries(
-  Object.entries(scenarios).map(([name, run]) => [
+  runnable.map(([name, run]) => [
     name,
     async (u: string) => {
       url = u;

@@ -12,71 +12,231 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Transport-free core of LiveKit Portal: config, wire format, observation
-//! sync, clock math, presence and the active-operator gate. No sockets,
-//! tasks or timers, so it builds for `wasm32-unknown-unknown` as well as
-//! native. It speaks Portal's own transport model (`transport`), which a
-//! driver maps onto its transport: `livekit-portal` drives it over the
-//! LiveKit Rust SDK, `js/` over the LiveKit browser SDK (both share the
-//! names in `livekit`), and `loopback` runs it in-process for tests.
-
-#[doc(hidden)]
-pub mod clock;
-pub mod codec;
-pub mod config;
-pub mod config_file;
-#[doc(hidden)]
-pub mod control;
-mod core;
-pub mod data;
-pub mod dtype;
+mod as_of;
+mod base;
+mod clock;
 pub mod error;
 pub mod frame;
-pub mod frame_video;
-#[doc(hidden)]
+mod groups;
+pub mod io;
 pub mod keypoint;
-pub mod livekit;
-pub mod loopback;
 pub mod metrics;
-#[doc(hidden)]
-pub mod placeholder;
-pub mod presence;
+mod placeholder;
+mod remote;
+mod robot;
 pub mod rpc;
-#[doc(hidden)]
-pub mod serialization;
-#[doc(hidden)]
-pub mod sync_buffer;
-pub mod transport;
+pub mod session;
+mod sync;
 pub mod types;
 
-pub use crate::core::{
-    CLOCK_MAX_AGE_MS, Connect, CoreInit, DEFAULT_RPC_TIMEOUT_MS, Event, Input, OpId, Output,
-    PRESENCE_HEARTBEAT_US, PRESENCE_TIMEOUT_US, PerformRpc, PortalCore, RPC_CALLER_ROSTER_WAIT_US,
-    RPC_NOT_AUTHORIZED, RPC_NOT_CONNECTED, RPC_PRESENCE_FAILED, RPC_RECIPIENT_DISCONNECTED,
-    RPC_RESPONSE_TIMEOUT, RPC_UNSUPPORTED_METHOD, ReplyRpc, RpcId, RpcRequest,
-    SET_ACTIVE_OPERATOR_RPC, SendAction, SendKeypoint, SendState, SendTelemetry, SendVideoFrame,
-    SetActiveOperator, Step, VideoRoute, VideoTransport,
+use std::sync::Arc;
+use std::time::Duration;
+
+pub use livekit_portal_wire as wire;
+pub use livekit_portal_wire::{
+    Codec, DEFAULT_RPC_TIMEOUT, DType, Field, Group, Meta, PROTOCOL_VERSION, ParticipantSchema,
+    RobotSchema, Rpc, SchemaError, StallBehavior, Video, View,
 };
-pub use codec::Codec;
-pub use config::{
-    DEFAULT_H264_MAX_BITRATE_KBPS, FieldSpec, PortalConfig, RESERVED_TELEMETRY_PREFIX, Resolution,
-    VideoOptions, VideoTrackSpec,
-};
-pub use config_file::ConfigFileError;
-pub use data::SendValues;
-pub use dtype::DType;
+
+pub use as_of::{AsOf, AsOfRow, AsOfSample, as_of};
+pub use base::{SendKeypoint, SendTelemetry};
 pub use error::{PortalError, PortalResult};
 pub use frame::FramePayload;
+pub use io::{
+    Connect, Event, Input, OpId, Output, Packet, ParticipantInfo, RPC_APPLICATION_ERROR,
+    RPC_NO_ROBOT, RPC_NOT_AUTHORIZED, RobotInfo, RpcId, RpcRequest, SET_ACTIVE_OPERATOR_RPC,
+    SetActiveOperator, Step,
+};
 pub use keypoint::Keypoint;
 pub use metrics::{
-    BufferMetrics, PolicyMetrics, PortalMetrics, RttMetrics, SyncMetrics, TimeSyncMetrics,
-    TransportMetrics,
+    PolicyMetrics, PortalMetrics, RttMetrics, SyncMetrics, TimeSyncMetrics, TransportMetrics,
 };
-pub use rpc::{RpcError, RpcHandler, RpcInvocationData};
-pub use transport::{
-    Delivery, PROTOCOL_VERSION, PeerId, Presence, Stream, TransportCaps, VideoCaps, stream_path,
-};
+pub use remote::{RemoteCore, RemoteInit, SendAction};
+pub use robot::{RobotCore, RobotInit, SendState, SendVideoFrame};
+pub use rpc::RpcError;
+pub use session::{PeerId, Presence};
 pub use types::{
-    Action, ActionSubscription, FrameSource, Observation, Role, StallBehavior, StallConfig, State,
-    SyncConfig, Telemetry, TimeSyncSource, TypedValue, VideoFrameData,
+    Action, ActionSubscription, GroupSample, Observation, Options, Role, Source, State, Telemetry,
+    TimeSyncSource, TypedValue, Values, VideoFrameData,
 };
+
+use base::{Base, Call};
+use metrics::MetricsRegistry;
+
+pub struct PerformRpc {
+    pub to: Option<PeerId>,
+    pub method: String,
+    pub payload: String,
+    pub timeout: Option<Duration>,
+    pub now_us: u64,
+}
+
+pub enum PortalCore<F> {
+    Robot(RobotCore<F>),
+    Remote(RemoteCore<F>),
+}
+
+impl<F: FramePayload> PortalCore<F> {
+    pub fn robot(&mut self) -> PortalResult<&mut RobotCore<F>> {
+        match self {
+            PortalCore::Robot(robot) => Ok(robot),
+            PortalCore::Remote(remote) => Err(PortalError::WrongRole(remote.base.role)),
+        }
+    }
+
+    pub fn remote(&mut self) -> PortalResult<&mut RemoteCore<F>> {
+        match self {
+            PortalCore::Remote(remote) => Ok(remote),
+            PortalCore::Robot(_) => Err(PortalError::WrongRole(Role::Robot)),
+        }
+    }
+
+    fn base(&self) -> &Base<F> {
+        match self {
+            PortalCore::Robot(robot) => &robot.base,
+            PortalCore::Remote(remote) => &remote.base,
+        }
+    }
+
+    fn base_mut(&mut self) -> &mut Base<F> {
+        match self {
+            PortalCore::Robot(robot) => &mut robot.base,
+            PortalCore::Remote(remote) => &mut remote.base,
+        }
+    }
+
+    pub fn connect(&mut self, input: Connect) -> PortalResult<Vec<Output<F>>> {
+        match self {
+            PortalCore::Robot(robot) => robot.connect(input),
+            PortalCore::Remote(remote) => remote.connect(input),
+        }
+    }
+
+    pub fn disconnect(&mut self) -> Vec<Output<F>> {
+        match self {
+            PortalCore::Robot(robot) => robot.disconnect(),
+            PortalCore::Remote(remote) => remote.disconnect(),
+        }
+    }
+
+    pub fn handle(&mut self, step: Step<'_, F>) -> Vec<Output<F>> {
+        match self {
+            PortalCore::Robot(robot) => robot.handle(step),
+            PortalCore::Remote(remote) => remote.handle(step),
+        }
+    }
+
+    pub fn send_telemetry(&mut self, input: SendTelemetry<'_>) -> PortalResult<Vec<Output<F>>> {
+        let base = self.base_mut();
+        base.send_telemetry(input)?;
+        Ok(std::mem::take(&mut base.out))
+    }
+
+    pub fn send_keypoint(&mut self, input: SendKeypoint<'_>) -> PortalResult<Vec<Output<F>>> {
+        let base = self.base_mut();
+        base.send_keypoint(input)?;
+        Ok(std::mem::take(&mut base.out))
+    }
+
+    /// The outcome arrives as `Event::RpcResult` for the returned id. Without `timeout` the
+    /// caller waits the timeout the destination declared for `method`, if it declared one.
+    pub fn perform_rpc(&mut self, input: PerformRpc) -> PortalResult<(OpId, Vec<Output<F>>)> {
+        let PerformRpc { to, method, payload, timeout, now_us } = input;
+        let default = match self {
+            PortalCore::Robot(_) => self.active_operator(),
+            PortalCore::Remote(_) => self.robot_identity(),
+        };
+        let to = self.base().rpc_destination(to.or(default))?;
+        let timeout = timeout.or_else(|| {
+            let rpc = self.peer_rpcs(&to).iter().find(|r| r.name == method)?;
+            Some(rpc.timeout)
+        });
+        let base = self.base_mut();
+        base.now_us = now_us;
+        let id = base.next_op();
+        base.send_rpc(id, Call { to, method, payload, timeout });
+        Ok((id, std::mem::take(&mut base.out)))
+    }
+
+    /// The RPCs `peer` declared, as far as its schema has arrived: the robot's, an operator's
+    /// or an observer's.
+    fn peer_rpcs(&self, peer: &str) -> &[Rpc] {
+        if let PortalCore::Remote(remote) = self
+            && let Some(robot) = remote.robot().filter(|robot| robot.identity == peer)
+        {
+            return &robot.schema.rpcs;
+        }
+        self.base().participant(peer).map_or(&[], |p| &p.schema.rpcs)
+    }
+
+    pub fn local_presence(&self) -> Presence {
+        match self {
+            PortalCore::Robot(robot) => robot.local_presence(),
+            PortalCore::Remote(remote) => remote.local_presence(),
+        }
+    }
+
+    pub fn role(&self) -> Role {
+        self.base().role
+    }
+
+    /// Every operator and observer ready to be read, sorted by identity. Excludes this peer
+    /// and the robot.
+    pub fn participants(&self) -> Vec<Arc<ParticipantInfo>> {
+        self.base().participants()
+    }
+
+    /// Before the first connect only: it is added to the schema this peer stores.
+    pub fn declare_rpc(&mut self, rpc: Rpc) -> PortalResult<()> {
+        match self {
+            PortalCore::Robot(robot) => robot.declare_rpc(rpc),
+            PortalCore::Remote(remote) => remote.declare_rpc(rpc),
+        }
+    }
+
+    /// Hidden ones included.
+    pub fn declared_rpcs(&self) -> &[Rpc] {
+        &self.base().declared_rpcs
+    }
+
+    pub fn options(&self) -> &Options {
+        &self.base().options
+    }
+
+    pub fn identity(&self) -> Option<&str> {
+        self.base().local_peer.as_deref()
+    }
+
+    pub fn active_operator(&self) -> Option<PeerId> {
+        self.base().roster.active_operator.clone()
+    }
+
+    pub fn observers(&self) -> Vec<PeerId> {
+        let mut observers: Vec<PeerId> = self.base().roster.observers.iter().cloned().collect();
+        observers.sort();
+        observers
+    }
+
+    pub fn robot_identity(&self) -> Option<PeerId> {
+        self.base().roster.robot.clone()
+    }
+
+    /// The robot's clock, as this peer estimates it.
+    pub fn time_us(&mut self, raw_us: u64) -> u64 {
+        self.base_mut().clock.now(raw_us)
+    }
+
+    pub fn is_time_synced(&self) -> bool {
+        self.base().clock.is_synced()
+    }
+
+    pub fn metrics_registry(&self) -> &Arc<MetricsRegistry> {
+        &self.base().metrics
+    }
+
+    pub fn metrics(&self) -> PortalMetrics {
+        let mut snapshot = self.base().metrics.snapshot();
+        snapshot.time_sync = self.base().clock.metrics();
+        snapshot
+    }
+}

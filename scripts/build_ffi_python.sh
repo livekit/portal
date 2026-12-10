@@ -39,6 +39,9 @@ if [[ ! -f "$src" ]]; then
     echo "cargo did not produce $src" >&2
     exit 1
 fi
+# A new file, not one overwritten in place: macOS kills a process that loads a
+# signed dylib whose pages changed under the same inode.
+rm -f "$dst"
 cp "$src" "$dst"
 echo "copied $src -> $dst"
 

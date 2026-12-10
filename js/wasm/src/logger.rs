@@ -25,10 +25,8 @@ impl Log for ConsoleLogger {
         metadata.level() <= log::max_level()
     }
 
+    // The `log` macros have already checked the level.
     fn log(&self, record: &Record) {
-        if !self.enabled(record.metadata()) {
-            return;
-        }
         let line = JsValue::from_str(&format!("[livekit-portal] {}", record.args()));
         match record.level() {
             Level::Error => console::error_1(&line),
@@ -50,8 +48,6 @@ fn start() {
     }
 }
 
-/// Route the core's logs at or above `level` ("error", "warn", "info",
-/// "debug", "trace" or "off") to the console. Defaults to "warn".
 #[wasm_bindgen(js_name = setLogLevel)]
 pub fn set_log_level(level: &str) -> Result<(), JsError> {
     let filter = level

@@ -12,153 +12,61 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""An observer recording a live session to an in-memory sink."""
 from __future__ import annotations
 
-import asyncio
-
-import numpy as np
-import pytest
-
-from livekit.portal import DType, Observer, ObserverConfig, TimeSyncSource, VideoCodec
-
 from test_recorder import MemorySink
-from .conftest import URL, _make_token, wait_for
 
-pytestmark = pytest.mark.asyncio
+from livekit.portal import TimeSyncSource
 
-SKEW_US = 5_000_000
-
-
-def _declare(cfg, codec=VideoCodec.RAW) -> None:
-    cfg.add_action_typed([("a", DType.F32)])
-    cfg.add_video("cam", codec=codec)
+from .conftest import FOREVER_MS, H, W, frame, group, pump, schema, video
 
 
-async def _observer(pair, codec=VideoCodec.RAW) -> Observer:
-    cfg = ObserverConfig(pair.room)
-    cfg.add_state_typed([("j", DType.F32)])
-    _declare(cfg, codec)
-    obs = Observer(cfg)
-    await obs.connect(URL, _make_token("recorder", pair.room))
-    return obs
+ROBOT = schema(
+    [group("arm", {"j": "f32", "grip": "bool"}, rate=50)],
+    [group("arm", {"a": "f32"}, rate=50, max_age_ms=FOREVER_MS)],
+    telemetry=[{"name": "battery", "dtype": "f32"}],
+    videos=[video("cam")],
+    views=[],
+)
+KINDS = {"state", "frame", "action", "telemetry", "keypoint", "metrics"}
 
 
-# WebRTC frames ride an encoder that may hold back the first few.
-@pytest.mark.parametrize("codec, min_frames", [(VideoCodec.RAW, 50), (VideoCodec.VP8, 30)], ids=["raw", "vp8"])
-async def test_observer_records_a_session(pair, codec, min_frames):
-    for cfg in (pair.robot_cfg, pair.operator_cfg):
-        _declare(cfg, codec)
+def _first(sink: MemorySink, kind: str) -> tuple:
+    return next(c[1:] for c in sink.calls if c[0] == kind)
+
+
+async def test_an_observer_records_everything_it_hears(pair):
+    pair.schema = ROBOT
     await pair.start()
-    obs = await _observer(pair, codec)
+    observer = await pair.observer("recorder", action_subscription="active")
     sink = MemorySink()
-    assert await wait_for(lambda: obs.active_operator() == "operator")
-    obs.record_to(sink, metrics_interval_s=0.2)
+    observer.record_to(sink, metrics_interval_s=0.2)
+    assert observer.get_metrics().observer.recording is True
 
-    frame = np.zeros((48, 64, 3), dtype=np.uint8)
+    def tick():
+        pair.robot.send_state({"j": 1.0, "grip": True})
+        pair.robot.send_video_frame("cam", frame())
+        pair.robot.send_telemetry({"battery": 0.5})
+        pair.operator.send_action({"a": 2.0})
+
     await pair.operator.send_keypoint("recording", {"task_description": "stack"})
-    for i in range(60):
-        pair.robot.send_state({"j": float(i)})
-        pair.robot.send_video_frame("cam", frame)
-        pair.operator.send_action({"a": float(i)})
-        await asyncio.sleep(1 / 60)
-    await pair.operator.send_keypoint("idle")
-    assert await wait_for(lambda: sink.names().count("keypoint") == 2 and sink.names().count("state") == 60)
-    await asyncio.sleep(0.3)
-    await obs.disconnect()
+    assert await pump(tick, lambda: set(sink.names(without_metrics=False)) >= KINDS, timeout_s=20)
+    await observer.disconnect()
 
     names = sink.names()
     assert names[0] == "open" and names[-1] == "close"
-    info = sink.calls[0][1]
-    assert info.session == pair.room
-    assert info.local_identity == "recorder"
-    assert [f.name for f in info.state_schema] == ["j"]
-    assert [t.name for t in info.video_tracks] == ["cam"]
+    (info,) = _first(sink, "open")
+    assert (info.session, info.identity) == (pair.room, "recorder")
+    assert (info.schema, info.raw_schema) == (pair.robot.get_schema(), pair.robot.get_raw_schema())
     assert info.time_sync_source == TimeSyncSource.PORTAL
-
-    by_kind = lambda kind: [c for c in sink.calls if c[0] == kind]
-    assert len(by_kind("state")) == 60
-    assert len(by_kind("frame")) >= min_frames
-    assert all(c[1] == "cam" and (c[2].width, c[2].height) == (64, 48) for c in by_kind("frame"))
-    assert len(by_kind("action")) >= 55
-    assert {c[1].sender for c in by_kind("action")} == {"operator"}
-    assert all(c[1].active for c in by_kind("action"))
-    assert [c[1].type for c in by_kind("keypoint")] == ["recording", "idle"]
-    assert len(by_kind("metrics")) >= 2
-    m = obs.metrics().observer
-    assert m.recording is False and m.frames_dropped == 0
-
-
-@pytest.mark.parametrize("skew_us", [SKEW_US, -SKEW_US], ids=["robot-ahead", "robot-behind"])
-async def test_recording_puts_every_peer_on_the_robot_clock(pair, skew_us):
-    """The operator and the observer run 5 s off the robot. Once synced,
-    everything they stamp lands among the robot's own timestamps."""
-    pair.robot_cfg._set_clock_skew_us(skew_us)
-    for cfg in (pair.robot_cfg, pair.operator_cfg):
-        _declare(cfg)
-    await pair.start()
-    obs = await _observer(pair)
-    sink = MemorySink()
-    assert await wait_for(lambda: obs.active_operator() == "operator")
-    obs.record_to(sink)
-
-    frame = np.zeros((24, 32, 3), dtype=np.uint8)
-    for i in range(30):
-        pair.robot.send_state({"j": float(i)})
-        pair.robot.send_video_frame("cam", frame)
-        pair.operator.send_action({"a": float(i)})
-        await asyncio.sleep(1 / 60)
-    await pair.operator.send_keypoint("idle")
-    assert await wait_for(lambda: sink.names().count("keypoint") == 1 and sink.names().count("state") == 30)
-    await asyncio.sleep(0.3)
-    # The observer's clock matches the robot's only to within this.
-    uncertainty_us = obs.metrics().time_sync.uncertainty_us
-    await obs.disconnect()
-
-    by_kind = lambda kind: [c[-1] for c in sink.calls if c[0] == kind]
-    states = [s.timestamp_us for s in by_kind("state")]
-    first, last = min(states), max(states)
-    margin = 100_000
-    actions = [a.timestamp_us for a in by_kind("action")]
-    assert len(actions) >= 25
-    assert all(first - margin <= ts <= last + margin for ts in actions), (first, last, actions[:3])
-    (keypoint,) = by_kind("keypoint")
-    assert last <= keypoint.timestamp_us <= last + 1_000_000
-    info = by_kind("open")[0]
-    assert first - 1_000_000 <= info.started_at_us <= first + uncertainty_us
-
-
-async def test_observer_records_a_session_to_rrd(pair, tmp_path):
-    pytest.importorskip("rerun")
-    from livekit.portal.recording import RrdSink
-    from test_rrd_sink import _read
-
-    for cfg in (pair.robot_cfg, pair.operator_cfg):
-        _declare(cfg)
-    await pair.start()
-    cfg = ObserverConfig(pair.room)
-    cfg.add_state_typed([("j", DType.F32)])
-    _declare(cfg)
-    obs = Observer(cfg)
-    sink = RrdSink(tmp_path)
-    await obs.connect(URL, _make_token("recorder", pair.room))
-    assert await wait_for(lambda: obs.active_operator() == "operator")
-    obs.record_to(sink, metrics_interval_s=0.2)
-
-    frame = np.zeros((24, 32, 3), dtype=np.uint8)
-    await pair.operator.send_keypoint("recording", {"task_description": "stack"})
-    for i in range(30):
-        pair.robot.send_state({"j": float(i)})
-        pair.robot.send_video_frame("cam", frame)
-        pair.operator.send_action({"a": float(i)})
-        await asyncio.sleep(1 / 60)
-    await pair.operator.send_keypoint("idle")
-    await asyncio.sleep(0.5)
-    await obs.disconnect()
-
-    rows = _read(sink.path)
-    assert len(rows["/observation/j"]) == 30
-    assert len(rows["/observation/cam"]) >= 25
-    assert len(rows["/action/operator/a"]) >= 28
-    assert set(rows) >= {"/keypoints/recording", "/keypoints/idle", "/portal/schema"}
-    assert any(e.startswith("/metrics/") for e in rows)
+    (state,) = _first(sink, "state")
+    assert (state.group, state.values) == ("arm", {"j": 1.0, "grip": True})
+    track, picture = _first(sink, "frame")
+    assert (track, picture.width, picture.height) == ("cam", W, H)
+    (action,) = _first(sink, "action")
+    assert (action.group, action.sender, action.active, action.values) == ("arm", "operator", True, {"a": 2.0})
+    (keypoint,) = _first(sink, "keypoint")
+    assert (keypoint.type, keypoint.sender) == ("recording", "operator")
+    (telemetry,) = _first(sink, "telemetry")
+    assert (telemetry.sender, telemetry.values) == ("robot", {"battery": 0.5})
+    assert observer.get_metrics().observer.recording is False

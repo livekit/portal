@@ -15,13 +15,15 @@ Run one script on each machine:
 | `robot.py`        | The machine next to the arm      | SO-101 follower + USB camera      |
 | `teleoperator.py` | The operator's laptop            | SO-101 leader arm                 |
 
-Both scripts must connect to the same LiveKit room.
+Both scripts must connect to the same LiveKit room. Only `robot.py` loads
+`portal.yaml`, the follower's schema: joints, camera, rates, and views. Portal
+stores it in the room, and `teleoperator.py` reads it from there.
 
 ## 1. Prerequisites
 
 - Python 3.12+ and [`uv`](https://docs.astral.sh/uv/)
-- A LiveKit server. Either [LiveKit Cloud](https://cloud.livekit.io) or a
-  local one (`livekit-server --dev`)
+- A LiveKit server with [participant data blobs enabled](../../../docs/01-quickstart.md#prerequisites). Either
+  [LiveKit Cloud](https://cloud.livekit.io) or a local one (`livekit-server --dev`)
 - SO-101 leader + follower arms (Feetech STS3215 motors), each with their
   own USB-serial controller
 - One OpenCV-compatible camera on the robot side
@@ -90,7 +92,7 @@ uv run lerobot-calibrate \
 cp .env.example .env
 ```
 
-Set the LiveKit connection, serial ports, and camera options:
+Set the LiveKit connection, serial ports, and camera index:
 
 ```ini
 LIVEKIT_URL=wss://your-project.livekit.cloud      # or ws://localhost:7880
@@ -98,15 +100,11 @@ LIVEKIT_API_KEY=...
 LIVEKIT_API_SECRET=...
 
 LIVEKIT_ROOM=so101-portal                         # any string, both sides must match
-PORTAL_FPS=30
 
 # Robot side
 SO101_FOLLOWER_PORT=/dev/tty.usbmodem-FOLLOWER
 SO101_FOLLOWER_ID=so101_follower                  # must match --robot.id from step 4b
-SO101_CAMERA_NAME=front
 SO101_CAMERA_INDEX=0
-SO101_CAMERA_WIDTH=640
-SO101_CAMERA_HEIGHT=480
 
 # Operator side
 SO101_LEADER_PORT=/dev/tty.usbmodem-LEADER
@@ -116,7 +114,30 @@ SO101_LEADER_ID=so101_leader                      # must match --teleop.id from 
 Use the same LiveKit settings on both machines. Set machine-specific values in
 separate `.env` files or in `.env.local`, which overrides `.env`.
 
+The camera's name, size, and rate are in `portal.yaml`, next to the joints:
+
+```yaml
+state:
+  - group: arm
+    rate: 30
+    fields:
+      - { name: shoulder_pan.pos, dtype: f32 }
+      # ...
+
+videos:
+  - { name: front, codec: h264, rate: 30, width: 640, height: 480 }
+
+views:
+  - { name: teleop, rate: 30, include: [arm, front] }
+  - { name: policy, rate: 10, include: [arm, front] }
+```
+
+`teleoperator.py` reads the `teleop` view. A policy can read the same arm and
+camera at 10 Hz from the `policy` view, without any change on the robot.
+
 ## 6. Run
+
+Start the robot first. The operator waits up to 30 seconds for it.
 
 **Terminal 1, on the machine wired to the follower:**
 
@@ -132,7 +153,7 @@ uv run teleoperator.py
 
 Rerun opens on the operator machine. Select the `robot_time` timeline to view:
 
-- `observation/<camera_name>`: follower camera video.
+- `observation/front`: follower camera video.
 - `observation/<motor>.pos`: follower joint positions as scalar plots.
 - `action/<motor>.pos`: commanded positions from the leader.
 
@@ -144,12 +165,14 @@ Stop either side with Ctrl-C.
 Check that its ID in `.env` matches the calibration ID.
 
 **Follower doesn't move**. Check that both scripts use the same LiveKit room
-and inspect their output for connection errors. Tokens need `can_publish` and
-`can_subscribe`; the token helper sets both.
+and inspect their output for connection errors. Tokens need `can_publish`,
+`can_subscribe`, and `can_update_own_metadata`. The token helper sets all three.
 
-**Laggy or frozen video**. Confirm `PORTAL_FPS` matches on both sides. If
-you're on a local dev server, keep the two scripts on the same LAN for
-lower network latency.
+**`NoRobot` on the operator**. `robot.py` is not in the room yet. Start it
+first and check that both scripts use the same `LIVEKIT_ROOM`.
+
+**Laggy or frozen video**. If you're on a local dev server, keep the two
+scripts on the same LAN for lower network latency.
 
 **Camera not detected**. Try another `SO101_CAMERA_INDEX` (0, 1, 2…). On
 macOS, grant camera permission if prompted, then rerun.
@@ -182,4 +205,6 @@ flowchart LR
 ```
 
 The Portal plugins implement LeRobot's `Robot` and `Teleoperator` interfaces
-for remote observation and action exchange.
+for remote observation and action exchange. `LiveKitTeleoperator` announces
+the schema in `portal.yaml`. `LiveKitRobot` discovers it and takes its features
+from it.

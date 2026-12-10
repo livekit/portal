@@ -1,0 +1,159 @@
+# Copyright 2026 LiveKit, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from __future__ import annotations
+
+import json
+import pathlib
+
+import pytest
+
+from livekit.portal import (
+    ActionSubscription,
+    Observer,
+    Operator,
+    ParticipantSchema,
+    PortalError,
+    Robot,
+    RobotParticipant,
+    RobotSchema,
+    View,
+)
+from livekit.portal import livekit_portal_ffi as ffi
+
+REPO = pathlib.Path(__file__).resolve().parents[4]
+VECTOR = REPO / "livekit-portal-wire" / "vectors" / "robot.yaml"
+
+YAML = """
+version: 2
+state:
+  - group: arm
+    rate: 50
+    fields:
+      - { name: j1, dtype: f32 }   # shoulder
+      - { name: grip, dtype: bool }
+action:
+  - { name: j1_cmd, dtype: f32 }
+"""
+AS_DICT = {
+    "version": 2,
+    "state": [
+        {
+            "group": "arm",
+            "rate": 50,
+            "fields": [{"name": "j1", "dtype": "f32"}, {"name": "grip", "dtype": "bool"}],
+        }
+    ],
+    "action": [{"name": "j1_cmd", "dtype": "f32"}],
+}
+
+
+def _with(**sections) -> dict:
+    return {"version": 2, "state": [{"name": "j", "dtype": "f32"}], **sections}
+
+
+def test_path_text_and_dict_give_the_same_schema(tmp_path):
+    path = tmp_path / "robot.yaml"
+    path.write_text(YAML)
+    schemas = [Robot(src).get_schema() for src in (YAML, str(path), path, AS_DICT)]
+    assert all(s == schemas[0] for s in schemas)
+    assert list(schemas[0].state["arm"].fields) == ["j1", "grip"]
+
+
+def test_raw_schema_is_the_text_as_written(tmp_path):
+    path = tmp_path / "robot.yaml"
+    path.write_text(YAML)
+    assert Robot(YAML).get_raw_schema() == YAML
+    assert "# shoulder" in Robot(path).get_raw_schema()
+    raw = Robot(AS_DICT).get_raw_schema()
+    assert raw.splitlines()[0] == '"version": 2'
+    assert RobotSchema.parse(raw) == Robot(YAML).get_schema()
+
+
+def test_a_missing_file_and_a_wrong_type_fail_plainly(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        Robot(str(tmp_path / "nope.yaml"))
+    with pytest.raises(TypeError, match="a path, yaml text or a dict"):
+        Robot(42)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        Robot()  # type: ignore[call-arg]
+
+
+def test_operators_and_observers_need_no_schema():
+    for peer in (Operator(), Observer()):
+        assert peer.get_robot_participant() is None
+        assert peer.get_views() == []
+
+
+def test_operators_and_observers_describe_themselves_with_meta():
+    meta = {"description": "Pi0 policy", "skills": ["pick", "place"]}
+    for peer in (Operator(meta=meta), Observer(meta=meta)):
+        assert peer.get_schema() == ParticipantSchema(meta=meta, rpcs={})
+        assert "meta: " + json.dumps(meta, separators=(",", ":")) in peer.get_raw_schema()
+    for peer in (Operator(), Observer(), Operator(meta=None)):
+        assert peer.get_schema() == ParticipantSchema(meta={}, rpcs={})
+        assert "meta: {}" in peer.get_raw_schema()
+
+
+def test_meta_must_be_a_json_object():
+    with pytest.raises(PortalError.Schema, match="`meta` must be a JSON object"):
+        Operator(meta=[1, 2])  # type: ignore[arg-type]
+
+
+def test_operators_and_observers_take_no_schema():
+    with pytest.raises(TypeError):
+        Operator(schema=YAML)  # type: ignore[call-arg]
+
+
+def test_the_full_example_parses():
+    """Every section maps; the values and defaults are the wire's, in
+    `parses_the_full_example` and `json_form_fills_in_defaults`."""
+    schema = RobotSchema.parse(VECTOR)
+    assert schema.meta == {"description": "Golden vector robot"}
+    assert list(schema.state) == ["arm.left", "base", "io"]
+    assert schema.state["arm.left"].fields["j1"].meta == {"unit": "rad"}
+    assert list(schema.action_fields()) == ["j1_cmd", "j2_cmd"]
+    assert list(schema.state_fields())[:4] == ["j1", "j2", "vx", "wz"]
+    assert schema.videos["front"].codec == "h264"
+    assert schema.views == {"policy": View("policy", 10.0, ["arm.left", "front"])}
+    assert schema.rpcs["move_to"].params["properties"] == {"x": {"type": "number"}}
+
+
+def test_rpc_tools_need_livekit_agents(monkeypatch):
+    import sys
+
+    text = json.dumps(_with())
+    info = ffi.RobotParticipantInfo(
+        identity="robot", yaml=text, schema_json=ffi.schema_to_json(text), rpc_tools_json="[]"
+    )
+    monkeypatch.setitem(sys.modules, "livekit.agents", None)
+    with pytest.raises(ImportError, match="install `livekit-agents`"):
+        RobotParticipant(info, Operator()).get_rpc_tools()
+
+
+def test_options_take_enum_members_or_their_names():
+    Operator(action_subscription="all", time_sync_source="system")
+    Operator(action_subscription=ActionSubscription.ACTIVE)
+    Observer(action_subscription="ACTIVE", e2ee_key=b"k" * 32)
+    Robot(YAML, time_sync_source="system", e2ee_key=b"k" * 32)
+
+
+def test_unknown_option_values_are_refused():
+    with pytest.raises(ValueError, match="'some' is not one of 'none', 'active', 'all'"):
+        Operator(action_subscription="some")
+
+
+def test_a_robot_takes_no_action_subscription():
+    with pytest.raises(TypeError):
+        Robot(YAML, action_subscription="all")  # type: ignore[call-arg]

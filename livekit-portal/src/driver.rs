@@ -12,39 +12,28 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The room event actor: maps LiveKit `RoomEvent`s to core inputs and
-//! fires the core's wake-ups. Media stays off this loop: video frames are
-//! converted on their own tasks, and byte streams are read on spawned ones.
-
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use livekit::prelude::*;
 use livekit::webrtc::video_stream::native::NativeVideoStream;
-use livekit_portal_core::Input;
-use livekit_portal_core::config::PortalConfig;
 use livekit_portal_core::types::Role;
-use parking_lot::Mutex;
+use livekit_portal_core::{Input, Packet, Presence};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
-use crate::frame_video::spawn_receive;
-use crate::portal::Shared;
+use crate::peer::{ConnectionLost, Lifecycle, Shared};
 use crate::video::{VideoReceiver, VideoReceiverOptions};
-use livekit_portal_core::livekit as wire;
 
-/// Floor on a wake-up's delay. The core's times are on the raw local clock
-/// and the timer on tokio's; this keeps a rounding gap between the two
-/// from spinning the loop.
+// The core's times are on the raw local clock and the timer on tokio's;
+// the floor keeps a rounding gap between the two from spinning the loop.
 const MIN_WAKE_DELAY: Duration = Duration::from_millis(1);
 
 pub(crate) struct EventLoop {
     pub shared: Arc<Shared>,
+    pub lifecycle: Weak<Lifecycle>,
     pub events: mpsc::UnboundedReceiver<RoomEvent>,
     pub wake: watch::Receiver<Option<u64>>,
-    pub video_receivers: Arc<Mutex<HashMap<String, VideoReceiver>>>,
-    pub config: PortalConfig,
 }
 
 impl EventLoop {
@@ -54,110 +43,131 @@ impl EventLoop {
             tokio::select! {
                 event = self.events.recv() => {
                     let Some(event) = event else { break };
+                    if let RoomEvent::Disconnected { reason } = event {
+                        self.disconnected(reason);
+                        break;
+                    }
                     self.handle(event);
                 }
                 _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
-                    // The core asks again if it still needs waking.
-                    self.wake.borrow_and_update();
                     self.shared.step(Input::Wake);
-                    deadline = self.deadline();
-                    continue;
                 }
-                changed = self.wake.changed() => {
-                    if changed.is_err() {
-                        break;
-                    }
-                }
+                // Never an error: `shared` owns the sender.
+                _ = self.wake.changed() => {}
             }
             deadline = self.deadline();
         }
     }
 
-    /// The timer instant for the core's latest `ScheduleWake`.
     fn deadline(&mut self) -> Option<Instant> {
         let at_us = (*self.wake.borrow_and_update())?;
         let delay = Duration::from_micros(at_us.saturating_sub(self.shared.now_us()));
         Some(Instant::now() + delay.max(MIN_WAKE_DELAY))
     }
 
+    fn disconnected(&self, reason: livekit::DisconnectReason) {
+        // `disconnect` tears down on its own.
+        if reason == livekit::DisconnectReason::ClientInitiated {
+            return;
+        }
+        let Some(conn) = self.shared.conn() else {
+            return;
+        };
+        let lost = ConnectionLost {
+            conn,
+            lifecycle: self.lifecycle.clone(),
+            reason: reason.as_str_name(),
+        };
+        // Its own task: the teardown stops this loop.
+        let shared = self.shared.clone();
+        tokio::spawn(async move { shared.connection_lost(lost).await });
+    }
+
     fn handle(&self, event: RoomEvent) {
+        let shared = &self.shared;
         match event {
-            RoomEvent::TrackSubscribed { track, publication, .. } => {
-                self.track_subscribed(track, publication)
+            // Every video track is received; the core keeps the ones the
+            // robot's schema declares.
+            RoomEvent::TrackSubscribed {
+                track: RemoteTrack::Video(track),
+                publication,
+                participant,
+            } if shared.role() != Role::Robot => {
+                let (peer, name) = (participant.identity().to_string(), publication.name());
+                log::info!("subscribed to video track '{name}' of '{peer}'");
+                let receiver = VideoReceiver::spawn(VideoReceiverOptions {
+                    peer: peer.clone(),
+                    name: name.to_string(),
+                    stream: NativeVideoStream::new(track.rtc_track()),
+                    shared: shared.clone(),
+                    metrics: shared.metrics.track(&name),
+                });
+                shared.video_receivers.lock().insert((peer, name.to_string()), receiver);
             }
-            RoomEvent::DataReceived { payload, topic: Some(topic), participant, .. } => {
-                // Other applications' topics are theirs.
-                let Some(stream) = wire::stream(&topic) else {
+            RoomEvent::DataTrackPublished(track) => {
+                let Some(conn) = shared.conn() else {
                     return;
                 };
-                let from = participant.as_ref().map(|p| p.identity());
-                self.shared.step(Input::Data {
-                    stream,
-                    from: from.as_ref().map(|id| id.as_str()),
-                    payload: &payload,
+                let (peer, track, schema) = conn.io.published(track);
+                shared.step(Input::TrackPublished {
+                    peer: &peer,
+                    track: &track,
+                    schema: schema.as_deref(),
                 });
             }
-            RoomEvent::ByteStreamOpened { reader, topic, .. } => {
-                // Take only Portal's streams, so other applications using
-                // byte streams on unrelated topics are left untouched.
-                if topic != wire::FRAME_VIDEO_TOPIC || !self.shared.receives_frame_bytes() {
-                    return;
-                }
-                if let Some(reader) = reader.take() {
-                    spawn_receive(reader, self.shared.clone());
+            RoomEvent::DataTrackUnpublished(sid) => {
+                let unpublished = shared.conn().and_then(|conn| conn.io.unpublished(&sid));
+                if let Some((peer, track)) = unpublished {
+                    shared.step(Input::TrackUnpublished { peer: &peer, track: &track });
                 }
             }
-            // The attribute map may still be empty if the participant has
-            // not finished its own `set_attributes`; the attributes event
-            // that follows reclassifies it.
+            RoomEvent::DataReceived {
+                payload,
+                topic: Some(topic),
+                participant: Some(from),
+                ..
+            } => {
+                let Some(kind) = Packet::from_topic(&topic) else {
+                    return;
+                };
+                let from = from.identity();
+                shared.step(Input::Packet { kind, from: from.as_str(), payload: &payload });
+            }
+            // The attributes may still be empty here; the attributes event
+            // that follows reclassifies the peer.
             RoomEvent::ParticipantConnected(participant) => {
-                let identity = participant.identity();
-                let peer = identity.as_str();
-                self.shared.step(Input::PeerJoined { peer });
-                let presence = wire::presence(&participant.attributes());
-                self.shared.step(Input::PresenceChanged { peer, presence });
+                shared.presence_changed(&participant.identity(), &participant.attributes())
             }
             // Includes this peer's own updates, which the core ignores.
             RoomEvent::ParticipantAttributesChanged { participant, .. } => {
-                let identity = participant.identity();
-                let presence = wire::presence(&participant.attributes());
-                self.shared.step(Input::PresenceChanged { peer: identity.as_str(), presence });
+                shared.presence_changed(&participant.identity(), &participant.attributes())
             }
             RoomEvent::ParticipantDisconnected(participant) => {
                 let identity = participant.identity();
-                self.shared.step(Input::PeerLeft { peer: identity.as_str() });
+                if let Some(conn) = shared.conn() {
+                    conn.io.peer_left(identity.as_str());
+                }
+                shared.video_receivers.lock().retain(|(peer, _), _| peer != identity.as_str());
+                shared.step(Input::PeerLeft { peer: identity.as_str() });
             }
             RoomEvent::Reconnected => {
-                // Pre-reconnect data is stale by definition: getters read
-                // `None` until fresh packets arrive, matching the core's
-                // cleared sync buffer.
-                self.shared.sinks.clear_latest();
-                self.shared.step(Input::LinkRestored);
+                // What arrived before the outage is stale: getters read
+                // `None` until fresh data arrives.
+                shared.sinks.clear_latest();
+                // The SDK reports only what changed during the outage: the
+                // core is handed the room as it is now.
+                let Some(conn) = shared.conn() else {
+                    return;
+                };
+                let peers = conn
+                    .room
+                    .remote_participants()
+                    .into_values()
+                    .map(|p| (p.identity().to_string(), Presence::from_attributes(&p.attributes())))
+                    .collect();
+                shared.step(Input::LinkRestored { peers });
             }
             _ => {}
         }
-    }
-
-    fn track_subscribed(&self, track: RemoteTrack, publication: RemoteTrackPublication) {
-        if self.config.role() == Role::Robot {
-            return;
-        }
-        let RemoteTrack::Video(video_track) = track else {
-            return;
-        };
-        let name = publication.name();
-        if !self.config.video_tracks().iter().any(|s| s.name == name) {
-            return;
-        }
-        log::info!("[{}] subscribed to video track '{name}'", self.config.session());
-        let metrics =
-            self.shared.metrics.track(&name).expect("track metrics registered at construction");
-        let receiver = VideoReceiver::spawn(VideoReceiverOptions {
-            name: name.to_string(),
-            stream: NativeVideoStream::new(video_track.rtc_track()),
-            shared: self.shared.clone(),
-            metrics,
-        });
-        self.video_receivers.lock().insert(name.to_string(), receiver);
     }
 }

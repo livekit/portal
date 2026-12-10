@@ -12,39 +12,44 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! LiveKit Portal over the LiveKit Rust SDK: a `Robot`, an `Operator` or an `Observer` in a room.
+
 mod clock;
-pub mod codec;
 mod data;
 mod driver;
-mod frame_video;
-mod jpeg;
-mod portal;
+mod peer;
+mod remote;
+mod robot;
 pub mod rpc;
 mod sinks;
 mod video;
 
-pub use livekit_portal_core::{config, config_file, dtype, error, metrics, types};
+pub use livekit_portal_core::{error, keypoint, metrics, session, types, wire};
 
-pub use codec::Codec;
-pub use livekit_portal_core::config::{
-    DEFAULT_H264_MAX_BITRATE_KBPS, FieldSpec, PortalConfig, RESERVED_TELEMETRY_PREFIX, Resolution,
-    VideoOptions, VideoTrackSpec,
-};
-pub use livekit_portal_core::config_file::ConfigFileError;
-pub use livekit_portal_core::dtype::DType;
 pub use livekit_portal_core::error::{PortalError, PortalResult};
 pub use livekit_portal_core::keypoint::Keypoint;
-pub use livekit_portal_core::livekit::BYTE_STREAM_CHUNK_SIZE;
 pub use livekit_portal_core::metrics::{
-    BufferMetrics, PolicyMetrics, PortalMetrics, RttMetrics, SyncMetrics, TimeSyncMetrics,
-    TransportMetrics,
+    PolicyMetrics, PortalMetrics, RttMetrics, SyncMetrics, TimeSyncMetrics, TransportMetrics,
 };
 pub use livekit_portal_core::types::{
-    Action, ActionSubscription, FrameSource, Observation, Role, StallBehavior, StallConfig, State,
-    SyncConfig, Telemetry, TimeSyncSource, TypedValue, VideoFrameData,
+    Action, ActionSubscription, GroupSample, Observation, Options, Role, Source, State, Telemetry,
+    TimeSyncSource, TypedValue, Values, VideoFrameData,
 };
-pub use portal::{
-    ACTIVE_OPERATOR_ATTR_KEY, PROTOCOL_VERSION, PROTOCOL_VERSION_ATTR_KEY, Portal, ROLE_ATTR_KEY,
-    SET_ACTIVE_OPERATOR_RPC,
+pub use livekit_portal_core::{
+    AsOf, AsOfRow, AsOfSample, Codec, DEFAULT_RPC_TIMEOUT, DType, Field, Group, Meta,
+    PROTOCOL_VERSION, ParticipantSchema, RPC_APPLICATION_ERROR, RPC_NOT_AUTHORIZED, RobotSchema,
+    Rpc, SET_ACTIVE_OPERATOR_RPC, SchemaError, StallBehavior, Video, View, as_of,
 };
-pub use rpc::{RpcError, RpcHandler, RpcInvocationData};
+pub use peer::{Participant, Peer, PerformRpc, RpcMethod, SendKeypoint, SendTelemetry};
+pub use remote::{Observer, Operator, Remote, RobotParticipant, SendAction};
+pub use robot::{Robot, SendState, SendVideoFrame};
+pub use rpc::{RpcError, RpcHandler, RpcHandlerFuture, RpcInvocationData};
+
+/// A task that stops when its handle is dropped.
+pub(crate) struct AbortOnDrop(pub tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}

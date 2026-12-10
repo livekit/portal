@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.12"
 
 [[package]]
@@ -305,18 +305,13 @@ rerun = [
 [package.metadata]
 requires-dist = [
     { name = "lerobot", extras = ["dataset"], marker = "python_full_version >= '3.12' and extra == 'lerobot'", specifier = ">=0.5.0" },
-    { name = "livekit-api", marker = "extra == 'examples'", specifier = ">=0.7" },
-    { name = "livekit-api", marker = "extra == 'integration'", specifier = ">=0.7" },
     { name = "numpy", specifier = ">=1.24" },
     { name = "pillow", marker = "extra == 'lerobot'", specifier = ">=10" },
     { name = "pillow", marker = "extra == 'rerun'", specifier = ">=10" },
-    { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
-    { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23" },
-    { name = "python-dotenv", marker = "extra == 'examples'", specifier = ">=1" },
     { name = "rerun-sdk", marker = "extra == 'lerobot'", specifier = ">=0.38" },
     { name = "rerun-sdk", marker = "extra == 'rerun'", specifier = ">=0.24" },
 ]
-provides-extras = ["dev", "examples", "integration", "lerobot", "rerun"]
+provides-extras = ["lerobot", "rerun"]
 
 [[package]]
 name = "livekit-portal-basic-example"

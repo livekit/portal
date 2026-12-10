@@ -12,25 +12,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The video frame payload the core buffers and matches. The core reads
-//! only timestamps, so a driver can hand it decoded pixels (native) or an
-//! opaque handle (a browser `VideoFrame`).
-
 use crate::placeholder;
-use crate::types::{FrameSource, VideoFrameData};
+use crate::types::{Source, VideoFrameData};
 
 pub trait FramePayload: Clone {
-    /// Sender timestamp, from the track's frame metadata.
     fn timestamp_us(&self) -> u64;
 
-    /// Tag how the frame is used in an observation.
-    fn set_source(&mut self, source: FrameSource);
+    fn source(&self) -> Source;
 
-    /// A stand-in for a silent track under `StallBehavior::Omit`, shaped
-    /// like `self` (the track's last real frame) and carrying its
-    /// timestamp, tagged `FrameSource::Omitted`. `cached` is the previous
-    /// placeholder for the same track, to reuse when it still fits.
+    fn set_source(&mut self, source: Source);
+
+    /// What it holds in memory, for the sync's byte budget.
+    fn size_bytes(&self) -> usize;
+
+    /// Shaped like `self` with its timestamp, tagged `Source::Omitted`. `cached` is the track's
+    /// previous placeholder, reused when it still fits.
     fn placeholder(&self, track_name: &str, cached: Option<&Self>) -> Self;
+
+    /// For a track that never sent a frame. Timestamp 0.
+    fn blank(track_name: &str, width: u32, height: u32) -> Self;
 }
 
 impl FramePayload for VideoFrameData {
@@ -38,8 +38,16 @@ impl FramePayload for VideoFrameData {
         self.timestamp_us
     }
 
-    fn set_source(&mut self, source: FrameSource) {
+    fn source(&self) -> Source {
+        self.source
+    }
+
+    fn set_source(&mut self, source: Source) {
         self.source = source;
+    }
+
+    fn size_bytes(&self) -> usize {
+        self.data.len()
     }
 
     fn placeholder(&self, track_name: &str, cached: Option<&Self>) -> Self {
@@ -52,7 +60,17 @@ impl FramePayload for VideoFrameData {
             height: self.height,
             data,
             timestamp_us: self.timestamp_us,
-            source: FrameSource::Omitted,
+            source: Source::Omitted,
+        }
+    }
+
+    fn blank(track_name: &str, width: u32, height: u32) -> Self {
+        VideoFrameData {
+            width,
+            height,
+            data: placeholder::render(width, height, track_name),
+            timestamp_us: 0,
+            source: Source::Omitted,
         }
     }
 }
@@ -69,7 +87,7 @@ mod tests {
             height,
             data: Bytes::from(vec![0u8; (width * height * 3) as usize]),
             timestamp_us: ts,
-            source: FrameSource::Live,
+            source: Source::Live,
         }
     }
 
@@ -77,7 +95,7 @@ mod tests {
     fn placeholder_keeps_geometry_and_timestamp() {
         let p = frame(8, 6, 42).placeholder("cam", None);
         assert_eq!((p.width, p.height, p.timestamp_us), (8, 6, 42));
-        assert_eq!(p.source, FrameSource::Omitted);
+        assert_eq!(p.source, Source::Omitted);
         assert_eq!(p.data, placeholder::render(8, 6, "cam"));
     }
 

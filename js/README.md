@@ -7,7 +7,6 @@ It is the same Portal: `livekit-portal-core` compiled to WebAssembly
 ([`wasm/`](wasm)) makes every decision (sync, clock, control handoff, wire
 format), and a thin TypeScript driver ([`src/portal.ts`](src/portal.ts))
 connects it to [`livekit-client`](https://github.com/livekit/client-sdk-js).
-See [transports](../docs/transports.md#in-the-browser) for how it maps.
 
 ## Install
 
@@ -36,36 +35,56 @@ its attributes). Mint them on your server, never in the page.
 ## Use
 
 ```ts
-import { Operator, OperatorConfig } from '@livekit/portal';
-import contract from './portal.yaml?raw'; // the same file every role loads
+import { Operator } from '@livekit/portal';
 
-const op = new Operator(OperatorConfig.fromYaml(contract, 'my-room'));
+const op = new Operator({ meta: { policy: 'act' } }); // meta is optional, for other peers to read
 
 op.onObservation((obs) => {
-  // obs.frames.cam1.frame is a VideoFrame, obs.state the matched state
+  // obs.groups.arm.values, obs.frames.cam1.frame (a VideoFrame)
   op.sendAction(policy(obs), { inReplyToTsUs: obs.timestampUs });
 });
 
 await op.connect(url, token); // token from your server
-op.videoTrack('cam1')?.attach(videoElement); // show the camera
-await op.setActiveOperator(op.localIdentity!);
+await op.findRobotParticipant(); // the robot, its schema, and clock sync
+await op.setActiveOperator(op.identity!);
 ```
 
-The API mirrors Python's, in camelCase: `Robot`, `Operator` and `Observer`,
-`send*`, `on*` callbacks and `get*` latest values, `setActiveOperator`,
-`sendKeypoint`, `performRpc` / `registerRpcMethod`, `metrics()`. A config can
-also be built from an object with the YAML file's fields:
-`new OperatorConfig('my-room', { fps: 30, videos: [...], state: [...] })`.
+The API follows the Rust and Python API, in JS idiom: camelCase names,
+optional arguments in an options object, timeouts in milliseconds
+(`timeoutMs`). `new Robot(schemaYaml, options)` takes the robot's schema;
+`new Operator(options)` and `new Observer(options)` take no schema: an
+optional `meta` is stored as theirs, with the RPCs they register. Then `send*`,
+`on*` callbacks and `get*` latest values (`getAction(group)`, `getActions()`),
+views (`getViews`, `addView({ name, rate, include })`, `removeView`),
+`setActiveOperator`, `sendKeypoint`, RPCs (`registerRpc` before `connect`,
+`participant.call`, `getRpcToolSchemas`, `performRpc(method, payload, { destination, timeoutMs })`),
+the other operators and observers (`getParticipants`, `findParticipant`,
+`onParticipantsChanged`), `getTimeUs` and `getMetrics()`. See
+[JS in the API reference](../docs/reference/api.md#js).
+
+**Errors.** Portal throws `PortalError`, whose `kind` names the Rust
+`PortalError` variant (`NotConnected`, `NoRobot`, `TimeSyncTimeout`, ...). A
+failed call is kind `Rpc`, with the `code` and `data` it was answered with; an
+RPC handler answers with a code by throwing `RpcError`. Waits such as
+`findRobotParticipant` reject with `NotConnected` before `connect` and when
+the connection ends.
+
+**Disconnects.** When the server or the network ends the connection,
+`onDisconnected(reason)` fires with LiveKit's name for the reason, such as
+`PARTICIPANT_REMOVED`; the peer is torn down as by `disconnect()` and can
+`connect()` again.
 
 **Frames.** WebRTC tracks deliver browser `VideoFrame`s. Portal closes each
-one a few frames later; `clone()` it to keep it. RAW, PNG and MJPEG tracks
-deliver RGB24 bytes in `data`.
+one once the core no longer needs it and a few newer frames have arrived;
+`clone()` it to keep it.
 
-**Limits.** A browser robot can't publish WebRTC video yet: declare its
-tracks as RAW, PNG or MJPEG. With an E2EE key, pass
-`connect(url, token, { e2eeWorker })` with `livekit-client/e2ee-worker`.
-Video is read from the decoder with `MediaStreamTrackProcessor` (Chromium),
-or from a hidden `<video>` elsewhere, which adds about 20 ms.
+**Limits.** `livekit-client` cannot yet store or read Portal schemas in the
+room, nor tag a data track with its schema. Until it can, every browser peer
+fails to connect: each one stores its schema in the room. A browser robot can't publish
+video yet. With an E2EE key, pass `connect(url, token, { e2eeWorker })` with
+`livekit-client/e2ee-worker`. Video is read from the decoder with
+`MediaStreamTrackProcessor` (Chromium), or from a hidden `<video>` elsewhere,
+which adds about 20 ms.
 
 ## Develop
 
@@ -74,5 +93,6 @@ pnpm build      # wasm + TypeScript into dist/
 pnpm typecheck
 pnpm test       # the wasm binding, in Node
 pnpm exec playwright install chromium
-pnpm test:browser   # real peers in Chromium against `livekit-server --dev`
+pnpm test:browser   # real peers in Chromium against `livekit-server --dev`; scenarios
+                    # that need a connected browser peer are reported as skipped
 ```

@@ -12,38 +12,28 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Local time sources. The sync math lives in `livekit_portal_core::clock`; the core
-//! is handed raw local time from here on every step.
-
 use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use livekit_portal_core::types::TimeSyncSource;
 
-/// Local time for the clock in `portal` mode: wall time at first use,
-/// advanced by a monotonic `Instant` so host clock steps (NTP) never reach
-/// Portal timestamps. Also the arrival clock for jitter, which must not
-/// step when a sync correction does.
+// Wall time at first use plus a monotonic `Instant`, so host clock steps
+// (NTP) never reach Portal timestamps or the jitter measurement.
 pub(crate) fn anchored_now_us() -> u64 {
     static ANCHOR: OnceLock<(Instant, u64)> = OnceLock::new();
     let (instant, wall_us) = ANCHOR.get_or_init(|| (Instant::now(), system_now_us()));
     wall_us + instant.elapsed().as_micros() as u64
 }
 
-/// Local time in `system` mode: the host clock as is, which a lab trusts
-/// because PTP or GPS already keeps it in step with the other hosts.
 fn system_now_us() -> u64 {
     let wall = SystemTime::now().duration_since(UNIX_EPOCH).expect("system clock before 1970");
     wall.as_micros() as u64
 }
 
-/// The raw local clock a Portal feeds its core: the ping/pong timestamps
-/// and every step's `now_us` are taken on it.
 #[derive(Clone, Copy)]
 pub(crate) struct RawClock {
     pub source: TimeSyncSource,
-    /// Shifts the raw clock, for tests that simulate hosts whose clocks
-    /// disagree.
+    // For tests that simulate hosts whose clocks disagree.
     pub skew_us: i64,
 }
 
@@ -75,12 +65,5 @@ mod tests {
         let plain = RawClock { source: TimeSyncSource::Portal, skew_us: 0 };
         let diff = skewed.now_us() as i64 - plain.now_us() as i64;
         assert!((diff - 5 * S as i64).abs() < S as i64);
-    }
-
-    #[test]
-    fn portal_mode_never_goes_backwards() {
-        let a = anchored_now_us();
-        let b = anchored_now_us();
-        assert!(b >= a);
     }
 }

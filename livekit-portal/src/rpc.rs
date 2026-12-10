@@ -12,24 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! RPC types (see `livekit_portal_core::rpc`) plus their conversions to and from the
-//! LiveKit SDK's own types, used at the room boundary.
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
 
-pub use livekit_portal_core::rpc::*;
+pub use livekit_portal_core::rpc::RpcError;
 
-pub(crate) fn rpc_error_from_sdk(e: livekit::prelude::RpcError) -> RpcError {
-    RpcError { code: e.code, message: e.message, data: e.data }
+#[derive(Debug, Clone)]
+pub struct RpcInvocationData {
+    pub request_id: String,
+    pub caller_identity: String,
+    pub payload: String,
+    pub response_timeout: Duration,
 }
 
-pub(crate) fn rpc_error_to_sdk(e: RpcError) -> livekit::prelude::RpcError {
-    livekit::prelude::RpcError::new(e.code, e.message, e.data)
-}
+pub type RpcHandlerFuture =
+    Pin<Box<dyn Future<Output = Result<String, RpcError>> + Send + 'static>>;
 
-pub(crate) fn invocation_from_sdk(d: livekit::prelude::RpcInvocationData) -> RpcInvocationData {
-    RpcInvocationData {
-        request_id: d.request_id,
-        caller_identity: d.caller_identity.as_str().to_string(),
-        payload: d.payload,
-        response_timeout: d.response_timeout,
-    }
-}
+pub type RpcHandler = Arc<dyn Fn(RpcInvocationData) -> RpcHandlerFuture + Send + Sync + 'static>;

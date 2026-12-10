@@ -13,37 +13,89 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
 
-use bytes::Bytes;
-use livekit_portal_core::codec::Codec;
-use livekit_portal_core::frame_video::{FrameVideoTracks, RgbFrame, build_frame_payload};
-use livekit_portal_core::livekit;
-use livekit_portal_core::types::FrameSource;
+use livekit_portal_core::io::RPC_NOT_CONNECTED;
+use livekit_portal_core::session::parse_role;
+use livekit_portal_core::wire::Meta;
 use livekit_portal_core::{
-    Connect, CoreInit, Input, OpId, Output, PortalCore, RpcId, RpcRequest, SendAction,
-    SendKeypoint, SendState, SendTelemetry, SendVideoFrame, SetActiveOperator, Step,
-    VideoTransport,
+    ActionSubscription, Connect, DEFAULT_RPC_TIMEOUT, Input, OpId, Options, Packet, PerformRpc,
+    PortalCore, PortalError, Presence, RemoteCore, RemoteInit, RobotCore, RobotInit, Role, Rpc,
+    RpcId, RpcRequest, SET_ACTIVE_OPERATOR_RPC, SendAction, SendKeypoint, SendState, SendTelemetry,
+    SetActiveOperator, Source, Step, TimeSyncSource, View,
 };
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 use wasm_bindgen::prelude::*;
 
-use crate::config::Config;
-use crate::frame::{FrameHandle, WebFrame};
-use crate::js::{self, Metrics, RpcResult, Value, outputs};
+use crate::frame::{BrowserFrame, FrameHandle, Released, WebFrame};
+use crate::js::{self, InValues, JsAction, RpcResult, outputs};
 
 type Attributes = HashMap<String, String>;
 
-/// The sans-IO Portal core. Every method takes the local raw time and
-/// returns the outputs for the driver to carry out.
 #[wasm_bindgen]
 pub struct Core {
     inner: PortalCore<WebFrame>,
-    frame_video: FrameVideoTracks,
+    released: Released,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct Init {
+    role: String,
+    /// The robot's yaml.
+    schema: Option<String>,
+    #[serde(default)]
+    options: JsOptions,
+}
+
+// The E2EE key and clock skew are the driver's: the core does not read them.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct JsOptions {
+    time_sync_source: JsTimeSyncSource,
+    action_subscription: JsActionSubscription,
+    meta: Meta,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+enum JsTimeSyncSource {
+    #[default]
+    Portal,
+    System,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+enum JsActionSubscription {
+    #[default]
+    None,
+    Active,
+    All,
+}
+
+impl From<JsOptions> for Options {
+    fn from(o: JsOptions) -> Self {
+        Options {
+            time_sync_source: match o.time_sync_source {
+                JsTimeSyncSource::Portal => TimeSyncSource::Portal,
+                JsTimeSyncSource::System => TimeSyncSource::System,
+            },
+            action_subscription: match o.action_subscription {
+                JsActionSubscription::None => ActionSubscription::None,
+                JsActionSubscription::Active => ActionSubscription::Active,
+                JsActionSubscription::All => ActionSubscription::All,
+            },
+            meta: o.meta,
+            ..Options::default()
+        }
+    }
+}
+
+#[derive(Deserialize)]
 struct Peer {
     identity: String,
     attributes: Attributes,
@@ -58,72 +110,81 @@ struct ConnectInput {
     now_us: f64,
 }
 
+/// Presence comes as LiveKit attributes, a packet by its LiveKit topic.
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PeerInput {
-    identity: String,
-    #[serde(default)]
-    attributes: Attributes,
-    now_us: f64,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct DataInput {
-    topic: String,
-    from: Option<String>,
-    payload: ByteBuf,
-    now_us: f64,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct FrameBytesInput {
-    payload: ByteBuf,
-    now_us: f64,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct VideoFrameInput {
-    track: String,
-    handle: u32,
-    width: u32,
-    height: u32,
-    timestamp_us: f64,
-    now_us: f64,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RpcRequestInput {
-    id: u64,
-    method: String,
-    from: String,
-    payload: String,
-    now_us: f64,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RpcResponseInput {
-    id: u64,
-    result: RpcResult,
-    now_us: f64,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PresenceSetInput {
-    id: u64,
-    error: Option<String>,
-    now_us: f64,
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+enum JsInput {
+    PresenceChanged {
+        peer: String,
+        attributes: Attributes,
+    },
+    PeerLeft {
+        peer: String,
+    },
+    TrackPublished {
+        peer: String,
+        track: String,
+        schema: Option<String>,
+    },
+    TrackUnpublished {
+        peer: String,
+        track: String,
+    },
+    Frame {
+        peer: String,
+        track: String,
+        timestamp_us: Option<f64>,
+        payload: ByteBuf,
+    },
+    Packet {
+        topic: String,
+        from: String,
+        payload: ByteBuf,
+    },
+    Schema {
+        id: u64,
+        peer: String,
+        name: String,
+        yaml: Option<String>,
+        error: Option<String>,
+    },
+    /// A decoded frame the driver holds as `handle`.
+    VideoFrame {
+        peer: String,
+        track: String,
+        handle: u32,
+        width: u32,
+        height: u32,
+        timestamp_us: f64,
+    },
+    /// A call to `set_active_operator`; a `method` field is ignored.
+    RpcRequest {
+        id: u64,
+        from: String,
+        payload: String,
+    },
+    RpcResponse {
+        id: u64,
+        result: RpcResult,
+    },
+    PresenceSet {
+        id: u64,
+        error: Option<String>,
+    },
+    /// `peers`: everyone in the room now. Without it, everyone counts as having left, and
+    /// rejoins with the presences that follow.
+    LinkRestored {
+        #[serde(default)]
+        peers: Vec<Peer>,
+    },
+    Wake,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SendValuesInput {
-    values: HashMap<String, Value>,
+    values: InValues,
+    group: Option<String>,
     timestamp_us: Option<f64>,
     in_reply_to_ts_us: Option<f64>,
     now_us: f64,
@@ -134,21 +195,10 @@ struct SendValuesInput {
 struct SendKeypointInput {
     #[serde(rename = "type")]
     kind: String,
+    #[serde(default)]
     payload: serde_json::Map<String, serde_json::Value>,
     timestamp_us: Option<f64>,
     now_us: f64,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SendVideoFrameInput {
-    track: String,
-    timestamp_us: Option<f64>,
-    now_us: f64,
-    /// RGB24 pixels, read only for byte-frame tracks.
-    rgb: Option<ByteBuf>,
-    width: Option<u32>,
-    height: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -158,14 +208,31 @@ struct SetActiveOperatorInput {
     now_us: f64,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct VideoRouteOutput {
-    timestamp_us: u64,
-    /// `"transport"`: hand the frame to the published WebRTC track.
-    /// `"bytes"`: send `payload` on the frame-video byte stream.
-    transport: &'static str,
-    payload: Option<ByteBuf>,
+struct PerformRpcInput {
+    to: Option<String>,
+    method: String,
+    payload: String,
+    timeout_ms: Option<u32>,
+    now_us: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RpcInput {
+    name: String,
+    description: String,
+    params: serde_json::Value,
+    timeout_ms: Option<f64>,
+    #[serde(default)]
+    hidden: bool,
+}
+
+#[derive(Serialize)]
+struct OwnSchema {
+    yaml: Arc<str>,
+    schema: serde_json::Value,
 }
 
 fn us(t: f64) -> u64 {
@@ -179,194 +246,190 @@ fn err(e: impl std::fmt::Display) -> JsError {
 #[wasm_bindgen]
 impl Core {
     #[wasm_bindgen(constructor)]
-    pub fn new(config: &Config) -> Core {
-        let config = config.inner.clone();
-        Core {
-            frame_video: FrameVideoTracks::new(&config),
-            inner: PortalCore::new(CoreInit { config, caps: livekit::CAPS }),
-        }
+    pub fn new(init: JsValue) -> Result<Core, JsValue> {
+        let Init { role: name, schema, options } = js::from_value(init)?;
+        let role = parse_role(&name).ok_or_else(|| {
+            err(format!("unknown role '{name}' (expected robot, operator or observer)"))
+        })?;
+        let options = options.into();
+        let inner = match role {
+            Role::Robot => {
+                let yaml = schema.ok_or_else(|| err("a robot needs its schema"))?;
+                PortalCore::Robot(
+                    RobotCore::new(RobotInit { yaml, options }).map_err(js::portal_error)?,
+                )
+            }
+            role => PortalCore::Remote(
+                RemoteCore::new(RemoteInit { role, options }).map_err(js::portal_error)?,
+            ),
+        };
+        Ok(Core { inner, released: Released::default() })
     }
 
-    pub fn connect(&mut self, input: JsValue) -> Result<JsValue, JsError> {
+    pub fn connect(&mut self, input: JsValue) -> Result<JsValue, JsValue> {
         let ConnectInput { local_identity, local_attributes, peers, now_us } =
             js::from_value(input)?;
+        let peers =
+            peers.into_iter().map(|p| (p.identity, Presence::from_attributes(&p.attributes)));
         let out = self
             .inner
             .connect(Connect {
                 local_peer: local_identity,
-                active_operator: livekit::active_operator(&local_attributes),
-                peers: peers
-                    .into_iter()
-                    .map(|p| (p.identity, livekit::presence(&p.attributes)))
-                    .collect(),
+                active_operator: Presence::from_attributes(&local_attributes).active_operator,
+                peers: peers.collect(),
                 now_us: us(now_us),
             })
-            .map_err(err)?;
+            .map_err(js::portal_error)?;
         outputs(out)
     }
 
-    pub fn disconnect(&mut self) -> Result<JsValue, JsError> {
+    pub fn disconnect(&mut self) -> Result<JsValue, JsValue> {
         outputs(self.inner.disconnect())
     }
 
-    /// Attributes this peer sets on itself at connect.
-    #[wasm_bindgen(js_name = roleAttributes)]
-    pub fn role_attributes(&self) -> Result<JsValue, JsError> {
-        js::to_value(&livekit::role_attributes(self.inner.config().role()))
+    #[wasm_bindgen(js_name = connectAttributes)]
+    pub fn connect_attributes(&self) -> Result<JsValue, JsValue> {
+        js::to_value(&self.inner.local_presence().connect_attributes())
     }
 
-    /// A participant connected, with whatever attributes it has so far.
-    #[wasm_bindgen(js_name = peerJoined)]
-    pub fn peer_joined(&mut self, input: JsValue) -> Result<JsValue, JsError> {
-        let PeerInput { identity, attributes, now_us } = js::from_value(input)?;
-        let mut out = self.step(Input::PeerJoined { peer: &identity }, now_us);
-        let presence = livekit::presence(&attributes);
-        out.extend(self.step(Input::PresenceChanged { peer: &identity, presence }, now_us));
+    pub fn step(&mut self, input: JsValue, now_us: f64) -> Result<JsValue, JsValue> {
+        let input: JsInput = js::from_value(input)?;
+        let now_us = us(now_us);
+        let step = |input| Step { input, now_us };
+        let out = match input {
+            JsInput::PresenceChanged { peer, attributes } => {
+                let presence = Presence::from_attributes(&attributes);
+                self.inner.handle(step(Input::PresenceChanged { peer: &peer, presence }))
+            }
+            JsInput::PeerLeft { peer } => self.inner.handle(step(Input::PeerLeft { peer: &peer })),
+            JsInput::TrackPublished { peer, track, schema } => {
+                self.inner.handle(step(Input::TrackPublished {
+                    peer: &peer,
+                    track: &track,
+                    schema: schema.as_deref(),
+                }))
+            }
+            JsInput::TrackUnpublished { peer, track } => {
+                self.inner.handle(step(Input::TrackUnpublished { peer: &peer, track: &track }))
+            }
+            JsInput::Frame { peer, track, timestamp_us, payload } => {
+                self.inner.handle(step(Input::Frame {
+                    peer: &peer,
+                    track: &track,
+                    timestamp_us: timestamp_us.map(us),
+                    payload: &payload,
+                }))
+            }
+            JsInput::Packet { topic, from, payload } => {
+                let Some(kind) = Packet::from_topic(&topic) else {
+                    return outputs(Vec::new());
+                };
+                self.inner.handle(step(Input::Packet { kind, from: &from, payload: &payload }))
+            }
+            JsInput::Schema { id, peer, name, yaml, error } => {
+                let result =
+                    yaml.as_deref().ok_or_else(|| error.unwrap_or_else(|| "no schema".into()));
+                self.inner.handle(step(Input::Schema {
+                    id: OpId(id),
+                    peer: &peer,
+                    name: &name,
+                    result,
+                }))
+            }
+            JsInput::VideoFrame { peer, track, handle, width, height, timestamp_us } => {
+                let timestamp_us = us(timestamp_us);
+                self.inner.metrics_registry().track(&track).record_received(timestamp_us, now_us);
+                let frame = BrowserFrame {
+                    id: handle,
+                    width,
+                    height,
+                    timestamp_us,
+                    released: self.released.clone(),
+                };
+                let frame =
+                    WebFrame::Handle(FrameHandle { frame: Rc::new(frame), source: Source::Live });
+                self.inner.handle(step(Input::VideoFrame { peer: &peer, track: &track, frame }))
+            }
+            JsInput::RpcRequest { id, from, payload } => {
+                let request = RpcRequest { id: RpcId(id), from: &from, payload: &payload };
+                self.inner.handle(step(Input::RpcRequest(request)))
+            }
+            JsInput::RpcResponse { id, result } => {
+                self.inner.handle(step(Input::RpcResponse { id: OpId(id), result: result.into() }))
+            }
+            JsInput::PresenceSet { id, error } => {
+                let result = error.map_or(Ok(()), Err);
+                self.inner.handle(step(Input::PresenceSet { id: OpId(id), result }))
+            }
+            JsInput::LinkRestored { peers } => {
+                let peers = peers
+                    .into_iter()
+                    .map(|p| (p.identity, Presence::from_attributes(&p.attributes)))
+                    .collect();
+                self.inner.handle(step(Input::LinkRestored { peers }))
+            }
+            JsInput::Wake => self.inner.handle(step(Input::Wake)),
+        };
         outputs(out)
-    }
-
-    #[wasm_bindgen(js_name = attributesChanged)]
-    pub fn attributes_changed(&mut self, input: JsValue) -> Result<JsValue, JsError> {
-        let PeerInput { identity, attributes, now_us } = js::from_value(input)?;
-        let presence = livekit::presence(&attributes);
-        outputs(self.step(Input::PresenceChanged { peer: &identity, presence }, now_us))
-    }
-
-    #[wasm_bindgen(js_name = peerLeft)]
-    pub fn peer_left(&mut self, input: JsValue) -> Result<JsValue, JsError> {
-        let PeerInput { identity, now_us, .. } = js::from_value(input)?;
-        outputs(self.step(Input::PeerLeft { peer: &identity }, now_us))
-    }
-
-    /// A data packet. Topics that aren't Portal's are ignored.
-    pub fn data(&mut self, input: JsValue) -> Result<JsValue, JsError> {
-        let DataInput { topic, from, payload, now_us } = js::from_value(input)?;
-        let Some(stream) = livekit::stream(&topic) else {
-            return outputs(Vec::new());
-        };
-        let input = Input::Data { stream, from: from.as_deref(), payload: &payload };
-        outputs(self.step(input, now_us))
-    }
-
-    /// One frame-video byte stream, read whole.
-    #[wasm_bindgen(js_name = frameBytes)]
-    pub fn frame_bytes(&mut self, input: JsValue) -> Result<JsValue, JsError> {
-        let FrameBytesInput { payload, now_us } = js::from_value(input)?;
-        let Some(received) = self.frame_video.decode(Bytes::from(payload.into_vec())) else {
-            return outputs(Vec::new());
-        };
-        let track = received.track_name;
-        if let Some(metrics) = self.inner.metrics_registry().track(&track) {
-            metrics.record_received_bytes(
-                received.frame.timestamp_us,
-                us(now_us),
-                received.wire_len,
-            );
-        }
-        let frame = WebFrame::Pixels(received.frame);
-        outputs(self.step(Input::VideoFrame { track: &track, frame }, now_us))
-    }
-
-    /// A decoded WebRTC frame the driver holds as `handle`, stamped with
-    /// the sender's timestamp from its packet trailer.
-    #[wasm_bindgen(js_name = videoFrame)]
-    pub fn video_frame(&mut self, input: JsValue) -> Result<JsValue, JsError> {
-        let VideoFrameInput { track, handle, width, height, timestamp_us, now_us } =
-            js::from_value(input)?;
-        let timestamp_us = us(timestamp_us);
-        if let Some(metrics) = self.inner.metrics_registry().track(&track) {
-            metrics.record_received(timestamp_us, us(now_us));
-        }
-        let frame = WebFrame::Handle(FrameHandle {
-            id: handle,
-            width,
-            height,
-            timestamp_us,
-            source: FrameSource::Live,
-        });
-        outputs(self.step(Input::VideoFrame { track: &track, frame }, now_us))
-    }
-
-    /// A call to one of Portal's own RPC methods.
-    #[wasm_bindgen(js_name = rpcRequest)]
-    pub fn rpc_request(&mut self, input: JsValue) -> Result<JsValue, JsError> {
-        let RpcRequestInput { id, method, from, payload, now_us } = js::from_value(input)?;
-        let request = RpcRequest { id: RpcId(id), method: &method, from: &from, payload: &payload };
-        outputs(self.step(Input::RpcRequest(request), now_us))
-    }
-
-    #[wasm_bindgen(js_name = rpcResponse)]
-    pub fn rpc_response(&mut self, input: JsValue) -> Result<JsValue, JsError> {
-        let RpcResponseInput { id, result, now_us } = js::from_value(input)?;
-        let input = Input::RpcResponse { id: OpId(id), result: result.into() };
-        outputs(self.step(input, now_us))
-    }
-
-    #[wasm_bindgen(js_name = presenceSet)]
-    pub fn presence_set(&mut self, input: JsValue) -> Result<JsValue, JsError> {
-        let PresenceSetInput { id, error, now_us } = js::from_value(input)?;
-        let result = error.map_or(Ok(()), Err);
-        outputs(self.step(Input::PresenceSet { id: OpId(id), result }, now_us))
-    }
-
-    #[wasm_bindgen(js_name = linkRestored)]
-    pub fn link_restored(&mut self, now_us: f64) -> Result<JsValue, JsError> {
-        outputs(self.step(Input::LinkRestored, now_us))
-    }
-
-    pub fn wake(&mut self, now_us: f64) -> Result<JsValue, JsError> {
-        outputs(self.step(Input::Wake, now_us))
     }
 
     #[wasm_bindgen(js_name = sendState)]
-    pub fn send_state(&mut self, input: JsValue) -> Result<JsValue, JsError> {
-        let SendValuesInput { values, timestamp_us, now_us, .. } = js::from_value(input)?;
-        let values = js::raw(values);
+    pub fn send_state(&mut self, input: JsValue) -> Result<JsValue, JsValue> {
+        let SendValuesInput { values, group, timestamp_us, now_us, .. } = js::from_value(input)?;
+        let values = js::typed(values);
         let out = self
             .inner
-            .send_state(SendState {
-                values: (&values).into(),
-                timestamp_us: timestamp_us.map(us),
-                now_us: us(now_us),
+            .robot()
+            .and_then(|robot| {
+                robot.send_state(SendState {
+                    values: &values,
+                    group: group.as_deref(),
+                    timestamp_us: timestamp_us.map(us),
+                    now_us: us(now_us),
+                })
             })
-            .map_err(err)?;
-        outputs(out)
-    }
-
-    #[wasm_bindgen(js_name = sendTelemetry)]
-    pub fn send_telemetry(&mut self, input: JsValue) -> Result<JsValue, JsError> {
-        let SendValuesInput { values, timestamp_us, now_us, .. } = js::from_value(input)?;
-        let values = js::raw(values);
-        let out = self
-            .inner
-            .send_telemetry(SendTelemetry {
-                values: (&values).into(),
-                timestamp_us: timestamp_us.map(us),
-                now_us: us(now_us),
-            })
-            .map_err(err)?;
+            .map_err(js::portal_error)?;
         outputs(out)
     }
 
     #[wasm_bindgen(js_name = sendAction)]
-    pub fn send_action(&mut self, input: JsValue) -> Result<JsValue, JsError> {
-        let SendValuesInput { values, timestamp_us, in_reply_to_ts_us, now_us } =
+    pub fn send_action(&mut self, input: JsValue) -> Result<JsValue, JsValue> {
+        let SendValuesInput { values, group, timestamp_us, in_reply_to_ts_us, now_us } =
             js::from_value(input)?;
-        let values = js::raw(values);
+        let values = js::typed(values);
         let out = self
             .inner
-            .send_action(SendAction {
-                values: (&values).into(),
+            .remote()
+            .and_then(|remote| {
+                remote.send_action(SendAction {
+                    values: &values,
+                    group: group.as_deref(),
+                    timestamp_us: timestamp_us.map(us),
+                    in_reply_to_ts_us: in_reply_to_ts_us.map(us),
+                    now_us: us(now_us),
+                })
+            })
+            .map_err(js::portal_error)?;
+        outputs(out)
+    }
+
+    #[wasm_bindgen(js_name = sendTelemetry)]
+    pub fn send_telemetry(&mut self, input: JsValue) -> Result<JsValue, JsValue> {
+        let SendValuesInput { values, timestamp_us, now_us, .. } = js::from_value(input)?;
+        let values = js::typed(values);
+        let out = self
+            .inner
+            .send_telemetry(SendTelemetry {
+                values: &values,
                 timestamp_us: timestamp_us.map(us),
-                in_reply_to_ts_us: in_reply_to_ts_us.map(us),
                 now_us: us(now_us),
             })
-            .map_err(err)?;
+            .map_err(js::portal_error)?;
         outputs(out)
     }
 
     #[wasm_bindgen(js_name = sendKeypoint)]
-    pub fn send_keypoint(&mut self, input: JsValue) -> Result<JsValue, JsError> {
+    pub fn send_keypoint(&mut self, input: JsValue) -> Result<JsValue, JsValue> {
         let SendKeypointInput { kind, payload, timestamp_us, now_us } = js::from_value(input)?;
         let out = self
             .inner
@@ -376,82 +439,124 @@ impl Core {
                 timestamp_us: timestamp_us.map(us),
                 now_us: us(now_us),
             })
-            .map_err(err)?;
+            .map_err(js::portal_error)?;
         outputs(out)
     }
 
-    /// Route one robot frame. For a byte-frame track, also encode `rgb`
-    /// into the payload to send.
-    #[wasm_bindgen(js_name = sendVideoFrame)]
-    pub fn send_video_frame(&mut self, input: JsValue) -> Result<JsValue, JsError> {
-        let SendVideoFrameInput { track, timestamp_us, now_us, rgb, width, height } =
-            js::from_value(input)?;
-        let route = self
-            .inner
-            .send_video_frame(SendVideoFrame {
-                track: &track,
-                timestamp_us: timestamp_us.map(us),
-                now_us: us(now_us),
-            })
-            .map_err(err)?;
-        let output = match route.transport {
-            VideoTransport::TransportEncoded => VideoRouteOutput {
-                timestamp_us: route.timestamp_us,
-                transport: "transport",
-                payload: None,
-            },
-            VideoTransport::ByteFrames { codec, quality } => {
-                let (Some(rgb), Some(width), Some(height)) = (rgb, width, height) else {
-                    return Err(JsError::new(&format!(
-                        "track '{track}' sends byte frames: pass rgb, width and height"
-                    )));
-                };
-                let payload = self.encode(EncodeFrame {
-                    track: &track,
-                    codec,
-                    quality,
-                    rgb: &rgb,
-                    width,
-                    height,
-                    timestamp_us: route.timestamp_us,
-                })?;
-                VideoRouteOutput {
-                    timestamp_us: route.timestamp_us,
-                    transport: "bytes",
-                    payload: Some(ByteBuf::from(payload)),
-                }
+    /// Returns `{ id, outputs }`; the outcome is the `rpcResult` event with that id.
+    #[wasm_bindgen(js_name = setActiveOperator)]
+    pub fn set_active_operator(&mut self, input: JsValue) -> Result<JsValue, JsValue> {
+        let SetActiveOperatorInput { identity, now_us } = js::from_value(input)?;
+        let input = SetActiveOperator { identity, now_us: us(now_us) };
+        let (id, out) = match &mut self.inner {
+            PortalCore::Robot(robot) => robot.set_active_operator(input),
+            PortalCore::Remote(remote) => remote.set_active_operator(input),
+        }
+        .map_err(js::portal_error)?;
+        js::call(id, out)
+    }
+
+    /// Returns `{ id, outputs }`; the outcome is the `rpcResult` event with that id.
+    #[wasm_bindgen(js_name = performRpc)]
+    pub fn perform_rpc(&mut self, input: JsValue) -> Result<JsValue, JsValue> {
+        let PerformRpcInput { to, method, payload, timeout_ms, now_us } = js::from_value(input)?;
+        let timeout = timeout_ms.map(|ms| Duration::from_millis(ms.into()));
+        let input = PerformRpc { to, method, payload, timeout, now_us: us(now_us) };
+        let (id, out) = self.inner.perform_rpc(input).map_err(js::portal_error)?;
+        js::call(id, out)
+    }
+
+    #[wasm_bindgen(js_name = addView)]
+    pub fn add_view(&mut self, view: JsValue) -> Result<JsValue, JsValue> {
+        let view: View = js::from_value(view)?;
+        outputs(
+            self.inner
+                .remote()
+                .and_then(|remote| remote.add_view(view))
+                .map_err(js::portal_error)?,
+        )
+    }
+
+    #[wasm_bindgen(js_name = removeView)]
+    pub fn remove_view(&mut self, name: &str) -> Result<JsValue, JsValue> {
+        outputs(
+            self.inner
+                .remote()
+                .and_then(|remote| remote.remove_view(name))
+                .map_err(js::portal_error)?,
+        )
+    }
+
+    #[wasm_bindgen(js_name = setRawState)]
+    pub fn set_raw_state(&mut self, raw_state: bool) -> Result<JsValue, JsValue> {
+        outputs(self.inner.remote().map_err(js::portal_error)?.set_raw_state(raw_state))
+    }
+
+    /// The robot's newest action of `group`, `null` once it is older than the group's `max_age`.
+    #[wasm_bindgen(js_name = getAction)]
+    pub fn get_action(&mut self, group: &str, now_us: f64) -> Result<JsValue, JsValue> {
+        let action = self.inner.robot().map_err(js::portal_error)?.action(group, us(now_us));
+        js::to_value(&action.as_deref().map(JsAction::from))
+    }
+
+    /// The robot's newest action of each group; a group older than its `max_age` is left out.
+    #[wasm_bindgen(js_name = getActions)]
+    pub fn get_actions(&mut self, now_us: f64) -> Result<JsValue, JsValue> {
+        let actions = self.inner.robot().map_err(js::portal_error)?.actions(us(now_us));
+        let actions: HashMap<&str, JsAction> =
+            actions.iter().map(|(group, a)| (group.as_str(), JsAction::from(&**a))).collect();
+        js::to_value(&actions)
+    }
+
+    #[wasm_bindgen(js_name = getViews)]
+    pub fn get_views(&mut self) -> Result<JsValue, JsValue> {
+        let views = self.inner.remote().map_err(js::portal_error)?.views();
+        js::to_value(&views.iter().map(js::view).collect::<Vec<_>>())
+    }
+
+    #[wasm_bindgen(js_name = ownSchema)]
+    pub fn own_schema(&self) -> Result<JsValue, JsValue> {
+        let (yaml, schema) = match &self.inner {
+            PortalCore::Robot(robot) => {
+                let schema = robot.schema();
+                (robot.yaml().clone(), js::schema(schema.to_json(), &schema.rpcs))
             }
-            VideoTransport::DriverEncoded { codec } => {
-                return Err(JsError::new(&format!("no driver-side {codec:?} encoder on LiveKit")));
+            PortalCore::Remote(remote) => {
+                let (yaml, schema) = remote.own_schema();
+                (yaml, js::schema(schema.to_json(), &schema.rpcs))
             }
         };
-        js::to_value(&output)
+        js::to_value(&OwnSchema { yaml, schema })
     }
 
-    #[wasm_bindgen(js_name = setActiveOperator)]
-    pub fn set_active_operator(&mut self, input: JsValue) -> Result<JsValue, JsError> {
-        let SetActiveOperatorInput { identity, now_us } = js::from_value(input)?;
-        let (_, out) = self
-            .inner
-            .set_active_operator(SetActiveOperator { identity, now_us: us(now_us) })
-            .map_err(err)?;
-        outputs(out)
+    /// Before the first `connect`: unless hidden, the RPC is added to the schema this peer stores.
+    #[wasm_bindgen(js_name = declareRpc)]
+    pub fn declare_rpc(&mut self, rpc: JsValue) -> Result<(), JsValue> {
+        let RpcInput { name, description, params, timeout_ms, hidden } = js::from_value(rpc)?;
+        let timeout = match timeout_ms {
+            Some(ms) => Duration::try_from_secs_f64(ms / 1000.0).map_err(|_| {
+                let message = format!("RPC `{name}`: `timeoutMs` must be above 0");
+                js::portal_error(PortalError::InvalidRpc(message))
+            })?,
+            None => DEFAULT_RPC_TIMEOUT,
+        };
+        self.inner
+            .declare_rpc(Rpc { name, description, params, timeout, hidden })
+            .map_err(js::portal_error)
     }
 
-    /// Now on the robot's clock, given the raw local time.
-    #[wasm_bindgen(js_name = nowUs)]
-    pub fn now_us(&mut self, raw_us: f64) -> f64 {
-        self.inner.now_us(us(raw_us)) as f64
+    /// The RPCs this peer declared, hidden ones included, each with its `timeoutMs`.
+    #[wasm_bindgen(js_name = declaredRpcs)]
+    pub fn declared_rpcs(&self) -> Result<JsValue, JsValue> {
+        js::to_value(&self.inner.declared_rpcs().iter().map(js::rpc).collect::<Vec<_>>())
     }
 
-    #[wasm_bindgen(js_name = timeSynced)]
-    pub fn time_synced(&self) -> bool {
-        self.inner.time_synced()
+    pub fn participants(&self) -> Result<JsValue, JsValue> {
+        js::to_value(&js::participants(&self.inner.participants()))
     }
 
-    #[wasm_bindgen(js_name = receivesFrameBytes)]
-    pub fn receives_frame_bytes(&self) -> bool {
-        self.inner.receives_frame_bytes()
+    pub fn identity(&self) -> Option<String> {
+        self.inner.identity().map(str::to_string)
     }
 
     #[wasm_bindgen(js_name = activeOperator)]
@@ -459,85 +564,42 @@ impl Core {
         self.inner.active_operator()
     }
 
-    pub fn operators(&self) -> Vec<String> {
-        self.inner.operators()
-    }
-
     pub fn observers(&self) -> Vec<String> {
         self.inner.observers()
     }
 
-    #[wasm_bindgen(js_name = robotIdentity)]
-    pub fn robot_identity(&self) -> Option<String> {
-        self.inner.robot_identity()
+    #[wasm_bindgen(js_name = getTimeUs)]
+    pub fn get_time_us(&mut self, raw_us: f64) -> f64 {
+        self.inner.time_us(us(raw_us)) as f64
     }
 
-    #[wasm_bindgen(js_name = defaultPeer)]
-    pub fn default_peer(&self) -> Option<String> {
-        self.inner.default_peer()
+    #[wasm_bindgen(js_name = isTimeSynced)]
+    pub fn is_time_synced(&self) -> bool {
+        self.inner.is_time_synced()
     }
 
-    #[wasm_bindgen(js_name = localIdentity)]
-    pub fn local_identity(&self) -> Option<String> {
-        self.inner.local_identity().map(String::from)
+    pub fn metrics(&self) -> Result<JsValue, JsValue> {
+        js::to_value(&js::metrics(self.inner.metrics()))
     }
 
-    pub fn metrics(&self) -> Result<JsValue, JsError> {
-        js::to_value(&Metrics::from(self.inner.metrics()))
-    }
-
-    #[wasm_bindgen(js_name = resetMetrics)]
-    pub fn reset_metrics(&mut self) {
-        self.inner.reset_metrics();
-    }
-}
-
-struct EncodeFrame<'a> {
-    track: &'a str,
-    codec: Codec,
-    quality: u8,
-    rgb: &'a [u8],
-    width: u32,
-    height: u32,
-    timestamp_us: u64,
-}
-
-impl Core {
-    fn step(&mut self, input: Input<'_, WebFrame>, now_us: f64) -> Vec<Output<WebFrame>> {
-        self.inner.handle(Step { input, now_us: us(now_us) })
-    }
-
-    fn encode(&self, frame: EncodeFrame<'_>) -> Result<Vec<u8>, JsError> {
-        let EncodeFrame { track, codec, quality, rgb, width, height, timestamp_us } = frame;
-        let payload = build_frame_payload(RgbFrame {
-            track_name: track,
-            codec,
-            width,
-            height,
-            timestamp_us,
-            rgb,
-            quality,
-        })
-        .map_err(err)?;
-        if let Some(metrics) = self.inner.metrics_registry().track(track) {
-            metrics.record_sent_bytes(payload.len());
-        }
-        Ok(payload)
+    /// The frame handles the core let go of since the last call: the driver may close them.
+    #[wasm_bindgen(js_name = releasedFrames)]
+    pub fn released_frames(&self) -> Vec<u32> {
+        self.released.take()
     }
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct WireNames {
-    frame_video_topic: &'static str,
     set_active_operator_rpc: &'static str,
+    rpc_not_connected: u32,
 }
 
-/// LiveKit names the driver uses directly.
 #[wasm_bindgen(js_name = wireNames)]
-pub fn wire_names() -> Result<JsValue, JsError> {
+pub fn wire_names() -> Result<JsValue, JsValue> {
     js::to_value(&WireNames {
-        frame_video_topic: livekit::FRAME_VIDEO_TOPIC,
-        set_active_operator_rpc: livekit_portal_core::SET_ACTIVE_OPERATOR_RPC,
+        set_active_operator_rpc: SET_ACTIVE_OPERATOR_RPC,
+        rpc_not_connected: RPC_NOT_CONNECTED,
     })
 }

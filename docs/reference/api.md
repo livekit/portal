@@ -764,7 +764,7 @@ argument struct; a `&Values` converts into `SendState`, `SendAction` and
 | `Operator(meta={...})` | `Operator::new(Options { meta, ..Options::default() })`, `meta` a `Meta` (a JSON map) |
 | Keyword arguments | `Options { e2ee_key, time_sync_source, action_subscription, .. }` |
 | `send_state`, `send_action`, `send_telemetry` | `SendState`, `SendAction`, `SendTelemetry` |
-| `send_video_frame(name, frame, ...)` | `send_video_frame(SendVideoFrame { video, rgb, width, height, timestamp_us })` |
+| `send_video_frame(video, frame, ...)` | `send_video_frame(SendVideoFrame { video, rgb, width, height, timestamp_us })` |
 | `send_keypoint(type, payload)` | `send_keypoint(SendKeypoint { kind, payload, timestamp_us })` |
 | `perform_rpc(method, payload, destination=, timeout=)` | `perform_rpc(PerformRpc { method, payload, destination, timeout })` |
 | Timeouts in seconds | `Duration` |
@@ -773,7 +773,7 @@ argument struct; a `&Values` converts into `SendState`, `SendAction` and
 | `participant.call(method, **arguments)` | `participant.call(method, serde_json::json!({ .. }))`, returning a `serde_json::Value`. |
 | `get_rpc_tool_schemas(prefix="")` | `get_rpc_tool_schemas(prefix)`, a `Vec<serde_json::Value>`. |
 | `add_view(name, rate, include, tick=...)` | `add_view(View { name, rate, include, tick })` |
-| `on_video_frame(name, cb)`, `cb(name, frame)` | `on_video_frame(name, cb)`, `cb(&frame)` |
+| `on_video_frame(video, cb)`, `cb(video, frame)` | `on_video_frame(video, cb)`, `cb(&frame)`; `off_video_frame(video)` removes it |
 | `frame.data` | `frame.data`, a `Bytes` |
 | `bool`, `int`, `float` values | `TypedValue`, in a `Values` map (an `IndexMap`, in schema order). `TypedValue::F64` goes into any numeric field, whole for an integer one. |
 | `RpcError` | `PortalError::Rpc(RpcError { code, message, data })` |
@@ -802,6 +802,6 @@ in its [README](../../js/README.md). Browser peers cannot connect yet.
 | `participant.call(method, **arguments)` | `participant.call(method, args)`, resolving to the parsed reply. |
 | `perform_rpc(method, payload, destination=, timeout=)` | `performRpc(method, payload, { destination, timeoutMs })` |
 | `add_view(name, rate, include, tick=)` | `addView({ name, rate, include, tick })` |
-| `on_video_frame(name, cb)`, `cb(name, frame)` | `onVideoFrame(name, cb)`, `cb(frame)` |
+| `on_video_frame(video, cb)`, `cb(video, frame)` | `onVideoFrame(video, cb)`, `cb(frame)` |
 | `PortalError.NoRobot`, `RpcError` | `PortalError` with `kind` `'NoRobot'`, or `'Rpc'` with `code` and `data` |
 | `record_to`, `send_video_frame` on a robot | Not in the browser. |

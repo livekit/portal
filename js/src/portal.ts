@@ -1052,18 +1052,18 @@ export class Remote extends Portal<ParticipantSchemaJson> {
   onAction(cb: (a: Action) => void): void {
     this.cb.action = cb;
   }
-  getVideoFrame(track: string): VideoFrameData | undefined {
-    return this.latest.video.get(track);
+  getVideoFrame(video: string): VideoFrameData | undefined {
+    return this.latest.video.get(video);
   }
-  onVideoFrame(track: string, cb: (f: VideoFrameData) => void): void {
-    this.cb.video.set(track, cb);
+  onVideoFrame(video: string, cb: (f: VideoFrameData) => void): void {
+    this.cb.video.set(video, cb);
   }
 
   /** The subscribed WebRTC track, to show it in a `<video>` with `attach()`. */
-  videoTrack(name: string): RemoteVideoTrack | undefined {
+  videoTrack(video: string): RemoteVideoTrack | undefined {
     const robot = this.robot?.identity;
     const p = robot === undefined ? undefined : this.livekitRoom?.remoteParticipants.get(robot);
-    return p?.getTrackPublicationByName(name)?.videoTrack as RemoteVideoTrack | undefined;
+    return p?.getTrackPublicationByName(video)?.videoTrack as RemoteVideoTrack | undefined;
   }
 }
 

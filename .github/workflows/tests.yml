@@ -128,7 +128,7 @@ jobs:
 
       # TODO: consider moving to separate job
       - name: Lint
-        uses: clechasseur/rs-clippy-check@1f566b8b39778a3778838ac8350a1c1effd7b91c # v6.1.2
+        uses: clechasseur/rs-clippy-check@84e5f3ef2abf9165cee0ec59f0776c61137f9cbc # v6.1.3
 
       - name: cargo test --workspace
         run: cargo test --workspace --locked

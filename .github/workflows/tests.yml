@@ -86,7 +86,7 @@ jobs:
         run: pnpm test
 
       - name: Start LiveKit dev server
-        uses: livekit/dev-server-action@5d4d5337a875e2d1afd37bed03c601d159dab002 # v1.1.1
+        uses: livekit/dev-server-action@4db7c8a7a98cc5d600f65652bf1a45bbeb6440b2 # v1.1.2
         with:
           github-token: ${{ github.token }}
           version: v1.13.5
@@ -185,7 +185,7 @@ jobs:
       # server is what turns them on.
       - name: Start LiveKit dev server
         id: livekit
-        uses: livekit/dev-server-action@5d4d5337a875e2d1afd37bed03c601d159dab002 # v1.1.1
+        uses: livekit/dev-server-action@4db7c8a7a98cc5d600f65652bf1a45bbeb6440b2 # v1.1.2
         with:
           github-token: ${{ github.token }}
           version: v1.13.5
